@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.9.4
+-- 无限千金（WuxianCraft）0.9.5
 -- 数据：WuxianCraft_Data.lua（配方结构 + 物品表咕咕兜底价 + 咕咕成交活跃数据，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低）：
 --   1) 你在拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -1961,41 +1961,108 @@ local function RefreshAHButton()
 	end
 end
 
--- 屏幕右上角（小地图左侧）常驻小按钮：不打开拍卖行也能开/关窗口
+-- 小地图圆环按钮（圈圈样式参照无限工坊 WoWBridge/Minimap.lua）：不打开拍卖行也能开/关窗口。
+-- 左键开/关；按住左键拖动可绕小地图移动，角度存 WuxianCraftDB.minimapAngle。
+local LAUNCHER_DEFAULT_ANGLE = 180
+local LAUNCHER_ICON = "Interface\\Icons\\INV_Misc_Coin_01"
+local launcherAtan2 = math.atan2 or math.atan
+
+local function LauncherAngle()
+	local db = rawget(_G, "WuxianCraftDB")
+	local a = type(db) == "table" and tonumber(db.minimapAngle) or nil
+	if not a then return LAUNCHER_DEFAULT_ANGLE end
+	return a
+end
+
+local function PlaceLauncher(btn, angleDeg)
+	local mm = rawget(_G, "Minimap")
+	if type(mm) ~= "table" or type(btn) ~= "table" then return end
+	local angle = math.rad(angleDeg or LauncherAngle())
+	local radius = mm:GetWidth() / 2 + 5
+	btn:ClearAllPoints()
+	btn:SetPoint("CENTER", mm, "CENTER", math.cos(angle) * radius, math.sin(angle) * radius)
+end
+
+local function LauncherDragging(btn)
+	local mm = rawget(_G, "Minimap")
+	if type(mm) ~= "table" or not mm.GetCenter or not mm.GetEffectiveScale then return end
+	local mx, my = mm:GetCenter()
+	local px, py = GetCursorPosition()
+	local scale = mm:GetEffectiveScale()
+	if not (mx and my and px and py and scale and scale > 0) then return end
+	local angle = math.deg(launcherAtan2(py / scale - my, px / scale - mx)) % 360
+	local db = GetDB()
+	db.minimapAngle = math.floor(angle + 0.5)
+	PlaceLauncher(btn, db.minimapAngle)
+end
+
 function ns.EnsureLauncher()
+	local mm = rawget(_G, "Minimap")
+	if type(mm) ~= "table" then return nil end
+	-- 旧版红色「利」按钮（0.9.4 及以前，父级 UIParent）热加载时就地隐藏
+	local old = rawget(_G, "WuxianCraftLauncher")
+	if type(old) == "table" and old.Hide and old.GetParent and old:GetParent() == UIParent then
+		pcall(old.Hide, old)
+	end
 	local btn = ns.launcher
-	if btn and btn.GetParent then
-		local p = btn:GetParent()
-		if p == UIParent or p == nil then return btn end
+	if btn and btn.GetParent and (btn:GetParent() ~= mm or not btn.back) then
+		if btn.Hide then pcall(btn.Hide, btn) end
 		btn = nil
+		ns.launcher = nil
 	end
 	if not btn then
-		local ok, b = pcall(_G.CreateFrame, "Button", "WuxianCraftLauncher", UIParent, "UIPanelButtonTemplate")
+		local ex = rawget(_G, "WuxianCraftMinimapButton")
+		if type(ex) == "table" and ex.GetParent and ex:GetParent() == mm and ex.back then
+			btn = ex
+			ns.launcher = btn
+		end
+	end
+	if not btn then
+		local ok, b = pcall(_G.CreateFrame, "Button", "WuxianCraftMinimapButton", mm)
 		if not ok or type(b) ~= "table" then return nil end
 		btn = b
 		ns.launcher = btn
-		btn:SetSize(30, 24)
-		btn:SetText("利")
+		btn:SetSize(31, 31)
 		btn:SetFrameStrata("MEDIUM")
-		btn:SetFrameLevel(10)
-		local mm = rawget(_G, "Minimap")
-		if type(mm) == "table" then
-			btn:SetPoint("TOPRIGHT", mm, "TOPLEFT", -2, -4)
-		else
-			btn:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -190, -8)
-		end
+		btn:SetFrameLevel(8)
 		btn:RegisterForClicks("LeftButtonUp")
+		btn:RegisterForDrag("LeftButton")
+		btn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+		local back = btn:CreateTexture(nil, "BACKGROUND")
+		back:SetSize(20, 20)
+		back:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+		back:SetPoint("TOPLEFT", btn, "TOPLEFT", 7, -5)
+		local icon = btn:CreateTexture(nil, "ARTWORK")
+		icon:SetSize(20, 20)
+		icon:SetTexture(LAUNCHER_ICON)
+		icon:SetPoint("CENTER", back, "CENTER")
+		local border = btn:CreateTexture(nil, "OVERLAY")
+		border:SetSize(53, 53)
+		border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+		border:SetPoint("TOPLEFT", btn, "TOPLEFT")
+		btn.back = back
+		btn.icon = icon
+		btn.border = border
 		btn:SetScript("OnClick", function()
 			if ns.window then ToggleWindow() end
 		end)
 		btn:SetScript("OnEnter", function(self)
-			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+			GameTooltip:SetOwner(self, "ANCHOR_LEFT")
 			GameTooltip:AddLine("无限千金")
-			GameTooltip:AddLine("已学专业制造配方的实时利润表\n点击打开 / 关闭窗口（也可 /zzlr）", 0.85, 0.85, 0.85, true)
+			GameTooltip:AddLine("已学专业制造配方的实时利润表\n点击打开 / 关闭窗口（也可 /zzlr）\n按住拖动可绕小地图移动", 0.85, 0.85, 0.85, true)
 			GameTooltip:Show()
 		end)
 		btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		btn:SetScript("OnDragStart", function(self)
+			GameTooltip:Hide()
+			self:SetScript("OnUpdate", LauncherDragging)
+		end)
+		btn:SetScript("OnDragStop", function(self)
+			self:SetScript("OnUpdate", nil)
+		end)
 	end
+	PlaceLauncher(btn, LauncherAngle())
+	btn:Show()
 	return btn
 end
 

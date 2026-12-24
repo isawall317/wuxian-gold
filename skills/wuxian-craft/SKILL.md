@@ -113,7 +113,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 - `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.9.1（窗口 1010×546，悬停卡片 480 宽、`WuxianCraftCardV4`，全部 14 专业两行标签）。
 - 窗口**不会自己弹出**。打开/关闭：
-  - 屏幕右上角小地图左侧常驻小按钮「利」（`WuxianCraftLauncher`）；
+  - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
   - 拍卖行标题栏按钮「无限千金」（`WuxianCraftAHButton`，在无限副本手册「行情扫描」按钮左边）；
   - 窗口右上角 X；或 `/zzlr`、`/wuxiancraft`。
 - 命令：`/zzlr` 开关；`/zzlr 数据` 打印实时价覆盖 + 同步记录数；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
