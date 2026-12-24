@@ -1,4 +1,4 @@
--- 制造利润（WuxianCraft）0.9.3
+-- 无限千金（WuxianCraft）0.9.4
 -- 数据：WuxianCraft_Data.lua（配方结构 + 物品表咕咕兜底价 + 咕咕成交活跃数据，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低）：
 --   1) 你在拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -25,7 +25,7 @@ local WB = WoWBridge and WoWBridge.Bind and WoWBridge.Bind(addonName) or {
 ns.WB = WB
 
 local function Print(...)
-	print("|cffffd100制造利润|r", ...)
+	print("|cffffd100无限千金|r", ...)
 end
 ns.Print = Print
 
@@ -1478,7 +1478,7 @@ local function MakeWindow()
 
 	local title = w.TitleText or w:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
 	title:SetPoint("TOP", w, "TOP", 0, -6)
-	title:SetText("制造利润 · 实时行情")
+	title:SetText("无限千金 · 实时行情")
 	if w.CloseButton then
 		w.CloseButton:SetScript("OnClick", function()
 			if ns.ToggleWindow then ns.ToggleWindow(false) end
@@ -1899,7 +1899,7 @@ end
 ns.ToggleWindow = ToggleWindow
 
 -- ============================ 拍卖行标题栏按钮（开关窗口） ============================
--- 窗口不会自己弹出：拍卖行标题栏有「制造利润」按钮，点一下开、再点一下关；关窗口也可以点窗口右上角 X。
+-- 窗口不会自己弹出：拍卖行标题栏有「无限千金」按钮，点一下开、再点一下关；关窗口也可以点窗口右上角 X。
 local function PositionAHButton(btn)
 	local ah = rawget(_G, "AuctionHouseFrame")
 	if type(ah) ~= "table" or not btn then return end
@@ -1935,14 +1935,14 @@ function ns.EnsureAHButton()
 		btn = b
 		ns.ahButton = btn
 		btn:SetSize(92, 24)
-		btn:SetText("制造利润")
+		btn:SetText("无限千金")
 		if type(btn.SetMotionScriptsWhileDisabled) == "function" then pcall(btn.SetMotionScriptsWhileDisabled, btn, true) end
 		btn:SetScript("OnClick", function()
 			if ns.window then ToggleWindow() end
 		end)
 		btn:SetScript("OnEnter", function(self)
 			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-			GameTooltip:AddLine("制造利润")
+			GameTooltip:AddLine("无限千金")
 			GameTooltip:AddLine("已学专业制造配方的实时利润表\n点击打开 / 关闭窗口", 0.85, 0.85, 0.85, true)
 			GameTooltip:Show()
 		end)
@@ -1990,7 +1990,7 @@ function ns.EnsureLauncher()
 		end)
 		btn:SetScript("OnEnter", function(self)
 			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-			GameTooltip:AddLine("制造利润")
+			GameTooltip:AddLine("无限千金")
 			GameTooltip:AddLine("已学专业制造配方的实时利润表\n点击打开 / 关闭窗口（也可 /zzlr）", 0.85, 0.85, 0.85, true)
 			GameTooltip:Show()
 		end)
@@ -2124,7 +2124,7 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 			Print("没能开始同步：" .. (reasons[why] or tostring(why)))
 		end
 	else
-		Print("用法：点拍卖行标题栏「制造利润」按钮或 /zzlr 开关窗口 · /zzlr 数据 看实时价/同步记录 · /zzlr 同步 立即整服扫描（拍卖行要开着）")
+		Print("用法：点拍卖行标题栏「无限千金」按钮或 /zzlr 开关窗口 · /zzlr 数据 看实时价/同步记录 · /zzlr 同步 立即整服扫描（拍卖行要开着）")
 	end
 end
 
@@ -2132,7 +2132,7 @@ end
 WB:Expose("toggle", function()
 	ToggleWindow()
 	return { shown = ns.window:IsShown() }
-end, "开关制造利润窗口，返回现在开着没有")
+end, "开关无限千金窗口，返回现在开着没有")
 
 WB:Expose("report", function()
 	local d = EnsureData()
@@ -2154,7 +2154,7 @@ WB:Expose("report", function()
 			priceChg = e.tr and e.tr.priceChg or nil, qtyChg = e.tr and e.tr.qtyChg or nil }
 	end
 	return out
-end, "制造利润摘要：当前专业/排序下的前 10 条（实时价重算后的成本/售价/净利润/利润率/价源/趋势）")
+end, "无限千金摘要：当前专业/排序下的前 10 条（实时价重算后的成本/售价/净利润/利润率/价源/趋势）")
 
 WB:Expose("live", function()
 	local d = EnsureData()
@@ -2302,7 +2302,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
 				StartAutoTicker()
 				ns.AutoSyncNow(false)
 			end
-			Print(("已加载 · %d 条配方（兜底咕咕 %s）· 实时价取 无限副本手册扫描 / 拍卖行搜索 / Auctionator，打开拍卖行自动同步并记录趋势。输入 /zzlr 或点拍卖行标题栏「制造利润」按钮开窗口"):format(
+			Print(("已加载 · %d 条配方（兜底咕咕 %s）· 实时价取 无限副本手册扫描 / 拍卖行搜索 / Auctionator，打开拍卖行自动同步并记录趋势。输入 /zzlr 或点拍卖行标题栏「无限千金」按钮开窗口"):format(
 				#d.rows, tostring(d.observedCst or "?")))
 			WB:Emit("login", { rows = #d.rows })
 		else
