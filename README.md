@@ -1,4 +1,4 @@
-# 魔兽世界插件（无限国服）· wuxian-addons
+# 无限千金（WuxianGold）
 
 《魔兽世界：无限》国服 `D:\World of Warcraft\_forever_` 自研插件与行情/配方数据脚本。
 
