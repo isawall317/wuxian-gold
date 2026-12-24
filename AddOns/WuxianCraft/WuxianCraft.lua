@@ -353,6 +353,11 @@ RefreshVendorCatalog = function()
 		local source = measurement and "measured" or "estimate"
 		local sell = tonumber(o and o.sell) or tonumber(s.sell) or 0
 		local original = tonumber(o and o.original) or tonumber(s.original) or sell * 4
+		-- 信息为空或卖店价为 0 不可覆盖种子：仍展示其估算原始价，不编值为 0 铜。
+		if sell <= 0 or original <= 0 then
+			sell = tonumber(s.sell) or 0
+			original = tonumber(s.original) or sell * 4
+		end
 		local v = {
 			item = id, name = (o and o.name) or s.name or ("物品#" .. id),
 			q = tonumber(o and o.q) or tonumber(s.q) or 1,
@@ -3014,7 +3019,10 @@ function ns.CollectMerchant()
 		return { ok = false, reason = "api_unavailable" }
 	end
 	local npc = rawget(_G, "UnitName")
-	local okNPC, merchantName = type(npc) == "function" and pcall(npc, "npc") or false
+	local okNPC, merchantName = false, nil
+	if type(npc) == "function" then
+		okNPC, merchantName = pcall(npc, "npc")
+	end
 	merchantName = okNPC and merchantName or "商人"
 	local items = {}
 	-- 当前客户端没有公开数量 API：只读当前页空位为止，最多 100 次，不翻页/购买。
@@ -3039,7 +3047,7 @@ function ns.CollectMerchant()
 			ns.vendorCollectStatus = { ok = false, reason = "read_failed", at = time() }
 			return { ok = false, reason = "read_failed" }
 		end
-		local okItem, _, _, quality, _, _, _, maxStack, _, _, sellPrice = pcall(infoItemFn, link)
+		local okItem, _, _, quality, _, _, _, _, maxStack, _, _, sellPrice = pcall(infoItemFn, link)
 		local stack = math.max(1, math.floor(okItem and tonumber(maxStack) or buyStack))
 		local sell = okItem and tonumber(sellPrice) or 0
 		if not available then available = -1 end
