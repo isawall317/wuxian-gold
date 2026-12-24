@@ -48,6 +48,8 @@ PROFESSIONS = {
 KNOWN_PROFESSIONS = {171, 165, 185}
 # 专业标签顺序：主制造专业在前，采集/次要专业在后
 PROF_ORDER = [171, 165, 197, 164, 202, 333, 185, 129, 40, 186, 182, 393, 356, 3012]
+# 商人套利种子：成本原价按图鉴 sell×4 估算；实际折后价由游戏内只读采集覆盖。
+VENDOR_SEED_IDS = [8925, 14341, 3371, 3372, 4291, 8343, 2320, 2321, 2604, 2605, 6260, 4340]
 # 制皮专精：游戏里 IsPlayerSpell(10656)=true → 龙鳞制皮（部族/元素未学，对应配方不可做）
 KNOWN_SPEC_SPELLS = {10656}
 
@@ -223,6 +225,7 @@ def build(tables, market_data, skills, fee_rate, spec_map=None):
             item_ids.add(p[0])
         for p in r["prods"]:
             item_ids.add(p[0])
+    item_ids.update(VENDOR_SEED_IDS)
     items = {}
     for iid in sorted(item_ids):
         m = mkt.get(iid) or {}
@@ -247,6 +250,20 @@ def build(tables, market_data, skills, fee_rate, spec_map=None):
             item["tv"] = int(round(float(tv.get("amount") or 0)))
         items[str(iid)] = item
 
+    vendors = []
+    for iid in VENDOR_SEED_IDS:
+        w = wk_items[iid]
+        sell = int(w.get("sell") or 0)
+        vendors.append({
+            "item": iid,
+            "name": items[str(iid)]["name"],
+            "q": items[str(iid)]["q"],
+            "icon": int(w.get("icon") or 0),
+            "stack": max(1, int(w.get("stack") or 1)),
+            "sell": sell,
+            "original": sell * 4,
+        })
+
     return {
         "market": market_data.get("market"),
         "observedCst": market_data.get("observedCst"),
@@ -256,6 +273,7 @@ def build(tables, market_data, skills, fee_rate, spec_map=None):
         "excluded": excluded,
         "items": items,
         "rows": rows,
+        "vendors": vendors,
     }
 
 
@@ -340,6 +358,13 @@ def write_lua(data, addons_dir):
             "reags={%s},prods={%s}}," % (
                 r["item"], clean(r["name"]), clean(r["recipe"]), r["q"], r["skill"], clean(r["prof"]),
                 r.get("sp", 0), r["yellow"], r["gray"], r["out"], clean(r["spec"]), reags, prods))
+    w.append("\t},")
+    w.append("\t-- vendors: 商人套利种子, sell=原始卖店价, original=sell×4 估算原价, stack=购买组大小")
+    w.append("\t-- 运行时折扣、实测商人折后价和限量库存不写死在这里")
+    w.append("\tvendors = {")
+    for v in data["vendors"]:
+        w.append('\t\t{item=%d,name="%s",q=%d,icon=%d,stack=%d,sell=%d,original=%d},' % (
+            v["item"], clean(v["name"]), v["q"], v["icon"], v["stack"], v["sell"], v["original"]))
     w.append("\t},")
     w.append("}")
     with io.open(path, "w", encoding="utf-8") as f:

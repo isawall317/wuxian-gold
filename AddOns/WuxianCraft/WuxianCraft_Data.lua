@@ -1,11 +1,11 @@
 -- 无限千金 · 数据（自动生成，请勿手改）
--- 生成于 2026-12-24 17:14 (UTC+8) · 兜底行情（咕咕快照）2026-12-24 10:41 · 来源: 无限图鉴配方 + 咕咕交易所
+-- 生成于 2026-12-25 02:32 (UTC+8) · 兜底行情（咕咕快照）2026-12-24 10:41 · 来源: 无限图鉴配方 + 咕咕交易所
 -- 已排除无行情配方 {"no_product": 217, "no_reagent": 0, "unnamed": 35, "other_spec": 43, "unpriced_kept": 1199}
 -- 实时价不写在这里：插件运行时取 无限副本手册扫描 / 拍卖行搜索捕获 / Auctionator，缺实时价的物品才用本文件的咕咕快照价兜底
 WuxianCraftData = {
 	market = "forever.pvp.horde.cn",
 	observedCst = "2026-12-24 10:41",
-	generatedCst = "2026-12-24 17:14",
+	generatedCst = "2026-12-25 02:32",
 	feeRate = 0.05,
 	-- items: 物品表（咕咕快照兜底价+活跃数据）: name=名, q=品质, p=现价(铜), qty=在售, ch=24h涨跌%, ref=7日参考, mv=库存市值(market_value), ilvl=物品等级,
 	--   tr=咕咕流动性排名(0-100，0=无成交), tv=咕咕24h成交额(铜，来自 turnover 接口，缺省=未抓到)
@@ -5015,5 +5015,21 @@ WuxianCraftData = {
 		{item=285280,name="秘银铁匠锤",recipe="秘银铁匠锤",q=2,sk=164,prof="锻造",sp=1317963,y=200,g=205,out=1,spec="",reags={{3860,10},{3577,2},{7910,1}},prods={{285280,1}}},
 		{item=285281,name="奥金铁匠锤",recipe="奥金铁匠锤",q=3,sk=164,prof="锻造",sp=1317964,y=275,g=280,out=1,spec="",reags={{11371,4},{12360,1},{12361,1}},prods={{285281,1}}},
 		{item=286152,name="板鳞鱼",recipe="板鳞鱼",q=1,sk=185,prof="烹饪",sp=1319313,y=245,g=255,out=1,spec="",reags={{13890,1},{3713,1}},prods={{286152,1}}},
+	},
+	-- vendors: 商人套利种子, sell=原始卖店价, original=sell×4 估算原价, stack=购买组大小
+	-- 运行时折扣、实测商人折后价和限量库存不写死在这里
+	vendors = {
+		{item=8925,name="水晶瓶",q=1,icon=134866,stack=20,sell=125,original=500},
+		{item=14341,name="符文线",q=1,icon=136120,stack=20,sell=1250,original=5000},
+		{item=3371,name="空瓶",q=1,icon=134864,stack=20,sell=1,original=4},
+		{item=3372,name="铅瓶",q=1,icon=134865,stack=20,sell=10,original=40},
+		{item=4291,name="丝线",q=1,icon=132906,stack=20,sell=125,original=500},
+		{item=8343,name="粗丝线",q=1,icon=132906,stack=20,sell=500,original=2000},
+		{item=2320,name="粗线",q=1,icon=132891,stack=20,sell=2,original=8},
+		{item=2321,name="细线",q=1,icon=132912,stack=20,sell=25,original=100},
+		{item=2604,name="红色染料",q=1,icon=134732,stack=20,sell=12,original=48},
+		{item=2605,name="绿色染料",q=1,icon=134743,stack=20,sell=25,original=100},
+		{item=6260,name="蓝色染料",q=1,icon=134776,stack=20,sell=12,original=48},
+		{item=4340,name="灰色染料",q=1,icon=132797,stack=20,sell=87,original=348},
 	},
 }
