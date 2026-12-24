@@ -1,0 +1,2364 @@
+-- 制造利润（WuxianCraft）0.9.3
+-- 数据：WuxianCraft_Data.lua（配方结构 + 物品表咕咕兜底价 + 咕咕成交活跃数据，由 skills/wuxian-craft/build_craft.py 生成）
+-- 实时价（游戏内运行时取，优先级从高到低）：
+--   1) 你在拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
+--   2) 无限副本手册 的整服扫描快照（DF_NS.ProfAuctionScanner，打开拍卖行自动触发扫描，全服实时价）
+--   3) Auctionator 本地价格库（你扫过的价）
+--   4) 咕咕快照（只在上面都没有时兜底，界面标“咕咕”）
+-- 自动同步：打开拍卖行时若快照超过 AUTO_SYNC_AGE 秒就自动开一次整服扫描；拍卖行开着期间每 AUTO_TICK 秒
+--           检查一次（受无限副本手册 15 分钟冷却限制）。每次新快照对关注物品（配方产物+材料）记一条历史
+--           {时间, 最低价, 在售量}，保留最新 + 前 10 次共 HIST_MAX 条，用来算趋势（价/量 较上次、较前 10 次均值）。
+-- 活跃度（0.4.0）：物品表里的 tr=咕咕流动性排名(0-100)、tv=咕咕24h成交额(铜，fetch_turnover.py 抓的 turnover 接口)。
+--           日成交量估 = tv / 咕咕价；库存天 = 在售量 / 日成交量估；日利潜 = 单件利润 × 日成交量估（乐观）。
+--           「只看活跃」= 咕咕流动性排名 ≥ ACTIVE_RANK(90)。数据来自外部统计（非实时），价格仍以游戏内实时为准。
+-- 0.5.0：加烹饪(185，已学)；「只看我会做的」= IsPlayerSpell(配方 spell) 为真（r.sp 来自无限图鉴 recipes.json 的 spell）。
+-- 用无限工坊开发：AGENTS.md 写了怎么热加载、看报错、截图。
+local addonName, ns = ...
+WoWBridgeNS = WoWBridgeNS or {}                -- 让无限工坊热加载时把这个插件自己的命名空间交给文件
+WoWBridgeNS[addonName] = ns
+local WB = WoWBridge and WoWBridge.Bind and WoWBridge.Bind(addonName) or {
+	Emit = function() return false, "unavailable" end,
+	Listening = function() return false end,
+	Expose = function() end,
+	Request = function(_, _, _, callback) C_Timer.After(0, function() callback(nil, "unavailable") end) end,
+}
+ns.WB = WB
+
+local function Print(...)
+	print("|cffffd100制造利润|r", ...)
+end
+ns.Print = Print
+
+-- ============================ 小工具 ============================
+local QUALITY_RGB = {
+	[0] = { 0.62, 0.62, 0.62 },
+	[1] = { 1.00, 1.00, 1.00 },
+	[2] = { 0.12, 1.00, 0.00 },
+	[3] = { 0.00, 0.44, 0.87 },
+	[4] = { 0.64, 0.21, 0.93 },
+	[5] = { 1.00, 0.50, 0.00 },
+}
+
+local function QualityColor(q)
+	local c = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
+	if c and c.r then return c.r, c.g, c.b end
+	local p = QUALITY_RGB[q] or QUALITY_RGB[1]
+	return p[1], p[2], p[3]
+end
+
+local function MoneyStr(c)
+	c = math.floor((tonumber(c) or 0) + 0.5)
+	if c < 0 then
+		return "-" .. MoneyStr(-c)
+	end
+	local g = math.floor(c / 10000)
+	local s = math.floor((c % 10000) / 100)
+	local co = c % 100
+	if g > 0 then
+		if s > 0 then return ("%d金%d银"):format(g, s) end
+		return ("%d金"):format(g)
+	elseif s > 0 then
+		if co > 0 then return ("%d银%d铜"):format(s, co) end
+		return ("%d银"):format(s)
+	end
+	return ("%d铜"):format(co)
+end
+ns.MoneyStr = MoneyStr
+
+local function PctStr(v)
+	v = tonumber(v) or 0
+	if v > 0 then return ("+%.1f%%"):format(v) end
+	return ("%.1f%%"):format(v)
+end
+
+local function ShortPct(v)
+	if not v then return "—" end
+	local av = math.abs(v)
+	if av >= 1e8 then return ("%+.1f亿%%"):format(v / 1e8) end
+	if av >= 1e4 then return ("%+.1f万%%"):format(v / 1e4) end
+	if av >= 10 then
+		return ("%+d%%"):format(math.floor(v + (v >= 0 and 0.5 or -0.5)))
+	end
+	return ("%+.1f%%"):format(v)
+end
+
+-- 件数（每日成交量估）紧凑显示
+local function ShortQty(n)
+	n = tonumber(n) or 0
+	if n >= 1e8 then return ("%.1f亿"):format(n / 1e8) end
+	if n >= 10000 then return ("%.1f万"):format(n / 10000) end
+	if n >= 100 then return ("%d"):format(math.floor(n + 0.5)) end
+	if n >= 10 then return ("%.0f"):format(n) end
+	return ("%.1f"):format(n)
+end
+
+-- 铜钱紧凑显示（日利潜等大数）
+local function ShortMoney(c)
+	c = tonumber(c) or 0
+	local g = c / 10000
+	if g >= 1e8 then return ("%.1f亿金"):format(g / 1e8) end
+	if g >= 10000 then return ("%.1f万金"):format(g / 10000) end
+	if g >= 100 then return ("%d金"):format(math.floor(g + 0.5)) end
+	if g >= 1 then return ("%.1f金"):format(g) end
+	return MoneyStr(c)
+end
+
+-- 库存天数
+local function DaysStr(d)
+	if not d then return "—" end
+	if d >= 10 then return ("%.0f"):format(d) end
+	if d >= 1 then return ("%.1f"):format(d) end
+	return ("%.2f"):format(d)
+end
+
+local function AgeStr(t)
+	if not t then return "时间未知" end
+	local s = math.max(0, time() - t)
+	if s < 45 then return "刚刚" end
+	if s < 3600 then return ("%d分钟前"):format(math.floor(s / 60)) end
+	if s < 86400 then return ("%d小时前"):format(math.floor(s / 3600)) end
+	return ("%d天前"):format(math.floor(s / 86400))
+end
+
+local function AgeShort(s)
+	if s < 45 then return "刚刚" end
+	if s < 3600 then return ("%d分"):format(math.floor(s / 60)) end
+	if s < 86400 then return ("%d时"):format(math.floor(s / 3600)) end
+	return ("%d天"):format(math.floor(s / 86400))
+end
+
+local function TimeHM(t)
+	if not t then return "?" end
+	local ok, v = pcall(date, "%H:%M", t)
+	return ok and v or "?"
+end
+
+local function ColorHex(c)
+	return ("|cff%02x%02x%02x"):format(math.floor(c[1] * 255 + 0.5), math.floor(c[2] * 255 + 0.5), math.floor(c[3] * 255 + 0.5))
+end
+
+local GREEN = { 0.30, 0.95, 0.45 }
+local RED = { 0.95, 0.40, 0.40 }
+local GREY = { 0.70, 0.70, 0.70 }
+local GOLD = { 1.00, 0.82, 0.25 }
+local ORANGE = { 1.00, 0.60, 0.25 }
+local SOFT = { 0.78, 0.95, 0.55 }
+
+-- ============================ 数据 ============================
+-- WuxianCraftData:
+--   items[id] = {name, q, p(咕咕兜底价，铜), qty, ch, ref, mv, ilvl, tr=咕咕活跃排名, tv=咕咕24h成交额(铜，可缺)}
+--   rows[i]   = {item, name, recipe, q, sk, prof, sp=配方法术ID, y, g, out, spec, reags={{id,n},...}, prods={{id,n},...}}
+local cache = ns.cache or {}
+ns.cache = cache
+ns.tracked = ns.tracked or {}
+
+local PROF_ORDER = { 171, 165, 197, 164, 202, 333, 185, 129, 40, 186, 182, 393, 356, 3012 }  -- 全部专业（制造在前，采集/次要/理解在后）
+local OWN_MAX_AGE = 24 * 3600       -- 自己搜索捕获超过 24 小时就不再用
+local HIST_MAX = 11                 -- 最新 1 次 + 前面 10 次
+local AUTO_SYNC_AGE = 300           -- 打开拍卖行时，快照比这更旧就自动扫一次（实际受无限副本手册冷却限制）
+local AUTO_TICK = 60                -- 拍卖行开着时每 60 秒检查一次
+local ACTIVE_RANK = 90              -- 「只看活跃」：咕咕流动性排名 ≥ 90
+
+local function EnsureData()
+	local d = WuxianCraftData
+	if not d or not d.rows then return nil end
+	if cache.data ~= d then
+		cache.data = d
+		local bySk = {}
+		local profs = {}
+		for _, r in ipairs(d.rows) do
+			local list = bySk[r.sk]
+			if not list then
+				list = {}
+				bySk[r.sk] = list
+			end
+			list[#list + 1] = r
+		end
+		local seen = {}
+		for _, sk in ipairs(PROF_ORDER) do
+			if bySk[sk] then
+				profs[#profs + 1] = { sk = sk, name = (bySk[sk][1] and bySk[sk][1].prof) or tostring(sk) }
+				seen[sk] = true
+			end
+		end
+		for _, r in ipairs(d.rows) do
+			if not seen[r.sk] then
+				seen[r.sk] = true
+				profs[#profs + 1] = { sk = r.sk, name = r.prof or tostring(r.sk) }
+			end
+		end
+		cache.bySk = bySk
+		cache.profs = profs
+		-- 关注物品集合：所有配方的材料 + 产物
+		ns.tracked = {}
+		local list = {}
+		for _, r in ipairs(d.rows) do
+			for _, p in ipairs(r.reags or {}) do
+				local id = p[1]
+				if not ns.tracked[id] then ns.tracked[id] = true; list[#list + 1] = id end
+			end
+			for _, p in ipairs(r.prods or {}) do
+				local id = p[1]
+				if not ns.tracked[id] then ns.tracked[id] = true; list[#list + 1] = id end
+			end
+		end
+		cache.trackedList = list
+	end
+	return d
+end
+
+local function ItemInfo(id)
+	local d = cache.data
+	return d and d.items and d.items[id] or nil
+end
+
+local function ItemName(id)
+	local it = ItemInfo(id)
+	return it and it.name or ("物品#" .. tostring(id))
+end
+
+-- 把一段文字截到 maxW 像素内（按 UTF-8 字符边界截，尾部加 …）；直接用 fs 自身测量
+local function FitText(fs, text, maxW)
+	text = text or ""
+	if maxW <= 0 then return "" end
+	fs:SetText(text)
+	if (fs:GetStringWidth() or 0) <= maxW then return text end
+	local bounds = {}
+	local i, n = 1, #text
+	while i <= n do
+		bounds[#bounds + 1] = i
+		local b = string.byte(text, i)
+		local step = 1
+		if b then
+			if b >= 240 then step = 4
+			elseif b >= 224 then step = 3
+			elseif b >= 192 then step = 2 end
+		end
+		i = i + step
+	end
+	local lo, hi, best = 1, #bounds, 0
+	while lo <= hi do
+		local mid = math.floor((lo + hi) / 2)
+		fs:SetText(string.sub(text, 1, bounds[mid] - 1) .. "…")
+		if (fs:GetStringWidth() or 0) <= maxW then
+			best = mid
+			lo = mid + 1
+		else
+			hi = mid - 1
+		end
+	end
+	if best <= 0 then return "…" end
+	return string.sub(text, 1, bounds[best] - 1) .. "…"
+end
+
+-- ============================ 实时价格层 ============================
+-- 每条价格记录: { p=价格(铜)|nil, q=在售数量, src="ah"|"scan"|"scan0"|"auct"|"gg",
+--                t=实时观测时间(秒), absent=true 表示最新整服扫描里没有挂单, pfrom="auct"|"gg" }
+local function GetScanner()
+	local df = rawget(_G, "DF_NS")
+	local S = df and df.ProfAuctionScanner
+	if S and type(S.GetAuctionQuote) == "function" then return S end
+	return nil
+end
+
+local function GetAuctionatorDB()
+	local A = rawget(_G, "Auctionator")
+	local D = A and A.Database
+	if D and type(D.GetPrice) == "function" then return D end
+	return nil
+end
+
+local function GetDB()
+	local db = WuxianCraftDB
+	if type(db) ~= "table" then
+		db = (ns.db and type(ns.db) == "table") and ns.db or {}
+		WuxianCraftDB = db
+	end
+	db.live = db.live or {}
+	ns.db = db
+	return db
+end
+
+local function RecordLive(id, p, q)
+	if not (p and p > 0) then return end
+	if ns.tracked and not ns.tracked[id] then return end
+	local db = GetDB()
+	local rec = db.live[id]
+	if not rec then
+		db.live[id] = { p = p, q = q or 0, t = time() }
+	else
+		rec.p, rec.q, rec.t = p, q or 0, time()
+	end
+end
+
+local function CaptureCommodity(itemID)
+	local A = rawget(_G, "C_AuctionHouse")
+	if not A or type(A.GetNumCommoditySearchResults) ~= "function" then return end
+	local ok, n = pcall(A.GetNumCommoditySearchResults, itemID)
+	if not ok or type(n) ~= "number" or n <= 0 then return end
+	local best, qty = nil, 0
+	local limit = math.min(n, 200)
+	for i = 1, limit do
+		local ok2, info = pcall(A.GetCommoditySearchResultInfo, itemID, i)
+		if ok2 and type(info) == "table" then
+			local up = tonumber(info.unitPrice)
+			if up and up > 0 then
+				if not best or up < best then best = up end
+				qty = qty + (tonumber(info.quantity) or 0)
+			end
+		end
+	end
+	if best then RecordLive(itemID, best, qty) end
+end
+
+local function CaptureItemKey(itemKey)
+	if type(itemKey) ~= "table" then return end
+	local id = tonumber(itemKey.itemID)
+	if not id then return end
+	if ns.tracked and not ns.tracked[id] then return end
+	local A = rawget(_G, "C_AuctionHouse")
+	if not A or type(A.GetNumItemSearchResults) ~= "function" then return end
+	local ok, n = pcall(A.GetNumItemSearchResults, itemKey)
+	if not ok or type(n) ~= "number" or n <= 0 then return end
+	local best, qty = nil, 0
+	local limit = math.min(n, 200)
+	for i = 1, limit do
+		local ok2, info = pcall(A.GetItemSearchResultInfo, itemKey, i)
+		if ok2 and type(info) == "table" then
+			local q = tonumber(info.quantity) or 1
+			local b = tonumber(info.buyoutAmount) or 0
+			if q > 0 and b > 0 then
+				local unit = b / q
+				if not best or unit < best then best = unit end
+				qty = qty + q
+			end
+		end
+	end
+	if best then RecordLive(id, best, qty) end
+end
+
+-- 为所有关注物品算一份价格表（每次 Render 重算；数据量 ~500 种，很快）
+local function BuildPriceMap()
+	local d = cache.data
+	local pm = { meta = {}, df = {} }
+	if not d or not d.items then return pm end
+	local S = GetScanner()
+	local AuD = GetAuctionatorDB()
+	local own = (ns.db and ns.db.live) or nil
+	local now = time()
+	local meta = pm.meta
+	local dfmap = pm.df
+	for id, it in pairs(d.items) do
+		local liveT, liveP, liveQ, liveSrc, absent
+		if own then
+			local o = own[id]
+			if type(o) == "table" and o.t and (now - o.t) <= OWN_MAX_AGE and (tonumber(o.p) or 0) > 0 then
+				liveT, liveP, liveQ, liveSrc = o.t, tonumber(o.p), tonumber(o.q) or 0, "ah"
+			end
+		end
+		if S then
+			local ok, p, q, _book, valid, smeta = pcall(S.GetAuctionQuote, id)
+			if ok and valid == true then
+				local t = type(smeta) == "table" and tonumber(smeta.observedAt) or nil
+				if t then
+					local qn = tonumber(q) or 0
+					local up = (p and p > 0 and qn > 0) and p or 0
+					dfmap[id] = { t = t, p = up, q = qn }
+					if not liveT or t > liveT then
+						if up > 0 then
+							liveT, liveP, liveQ, liveSrc, absent = t, up, qn, "scan", false
+						else
+							liveT, liveP, liveQ, liveSrc, absent = t, nil, 0, "scan0", true
+						end
+					end
+				end
+			end
+		end
+		local rec
+		if liveT then
+			rec = { p = liveP, q = liveQ or 0, t = liveT, src = liveSrc, absent = absent }
+		end
+		if AuD then
+			local okp, ap = pcall(AuD.GetPrice, AuD, tostring(id))
+			if okp and type(ap) == "number" and ap > 0 then
+				local age
+				if type(AuD.GetPriceAge) == "function" then
+					local oka, av = pcall(AuD.GetPriceAge, AuD, tostring(id))
+					if oka and type(av) == "number" then age = av end
+				end
+				if not rec then
+					rec = { p = ap, q = 0, src = "auct", age = age }
+				elseif not rec.p then
+					rec.p = ap
+					rec.pfrom = "auct"
+					rec.age = age
+				end
+			end
+		end
+		if not rec then
+			rec = { p = it.p, q = it.qty or 0, src = "gg" }
+		elseif not rec.p then
+			rec.p = it.p
+			if not rec.pfrom then rec.pfrom = "gg" end
+		end
+		pm[id] = rec
+		if rec.t then
+			if rec.src == "ah" then
+				if not meta.ownT or rec.t > meta.ownT then meta.ownT = rec.t end
+			else
+				if not meta.scanT or rec.t > meta.scanT then meta.scanT = rec.t end
+			end
+		end
+	end
+	return pm
+end
+
+-- 把整服扫描快照记入每个关注物品的历史（最新 + 前 10 次，HIST_MAX 条）
+local function UpdateHistory(pm)
+	local db = GetDB()
+	db.hist = db.hist or {}
+	local dfm = pm and pm.df
+	if not dfm then return false end
+	local changed = false
+	for id, rec in pairs(dfm) do
+		local t = rec.t
+		if t and t > 0 then
+			local h = db.hist[id]
+			if not h then
+				h = {}
+				db.hist[id] = h
+			end
+			local last = h[#h]
+			if not last or last.t < t then
+				h[#h + 1] = { t = t, p = rec.p or 0, q = rec.q or 0 }
+				while #h > HIST_MAX do table.remove(h, 1) end
+				changed = true
+			elseif last.t == t then
+				local np = rec.p or 0
+				if np > 0 and (last.p or 0) ~= np then
+					last.p = np
+					changed = true
+				end
+			end
+		end
+	end
+	return changed
+end
+
+-- 趋势：最新一次 vs 前面最多 10 次（价格=最低挂单价，量=在售量）
+local function TrendOf(id)
+	local db = GetDB()
+	local h = db.hist and db.hist[id]
+	if not h or #h < 2 then return nil end
+	local latest = h[#h]
+	local prev = h[#h - 1]
+	local n = #h - 1
+	local sumP, sumQ, validP = 0, 0, 0
+	local pmin, pmax
+	for i = 1, n do
+		local e = h[i]
+		if (e.p or 0) > 0 then
+			sumP = sumP + e.p
+			validP = validP + 1
+			if not pmin or e.p < pmin then pmin = e.p end
+			if not pmax or e.p > pmax then pmax = e.p end
+		end
+		sumQ = sumQ + (e.q or 0)
+	end
+	local avgP = validP > 0 and (sumP / validP) or nil
+	local avgQ = n > 0 and (sumQ / n) or nil
+	local lp, pp = latest.p or 0, prev.p or 0
+	local lq, pq = latest.q or 0, prev.q or 0
+	local priceChg = (lp > 0 and pp > 0) and ((lp - pp) / pp * 100) or nil
+	local priceVsAvg = (lp > 0 and avgP and avgP > 0) and ((lp - avgP) / avgP * 100) or nil
+	local qtyChg = (pq > 0) and ((lq - pq) / pq * 100) or nil
+	local qtyVsAvg = (avgQ and avgQ > 0) and ((lq - avgQ) / avgQ * 100) or nil
+	local ups, downs = 0, 0
+	for i = 2, #h do
+		local a, b = h[i - 1].p or 0, h[i].p or 0
+		if a > 0 and b > 0 then
+			if b > a then ups = ups + 1 elseif b < a then downs = downs + 1 end
+		end
+	end
+	return { latest = latest, prev = prev, n = n, avgP = avgP, avgQ = avgQ, pmin = pmin, pmax = pmax,
+		priceChg = priceChg, priceVsAvg = priceVsAvg, qtyChg = qtyChg, qtyVsAvg = qtyVsAvg, ups = ups, downs = downs }
+end
+
+local function PriceNote(rec)
+	if not rec then return "无价" end
+	if rec.src == "ah" then return "实时·搜索 " .. AgeStr(rec.t) end
+	if rec.src == "scan" then return "实时·整服扫描 " .. AgeStr(rec.t) end
+	if rec.src == "scan0" then
+		if rec.pfrom == "auct" then return "现在无挂单·用Auctionator价" end
+		return "现在无挂单·用咕咕价"
+	end
+	if rec.src == "auct" then
+		if rec.age then
+			return ("Auctionator（%s）"):format(rec.age <= 0 and "今天扫的" or ("%d天前扫的"):format(rec.age))
+		end
+		return "Auctionator 本地价"
+	end
+	return "咕咕快照"
+end
+
+-- ============================ 计算与排序 ============================
+local SORT_LABELS = { name = "物品", cost = "成本", price = "售价", profit = "利润", roi = "利润率", qty = "在售",
+	trend = "趋势", active = "活跃", potential = "日利潜" }
+
+local function SortDirText(key, desc)
+	if key == "name" then return desc and "Z→A" or "A→Z" end
+	return desc and "高→低" or "低→高"
+end
+
+local function EvalAll(pm)
+	local d = cache.data
+	local fee = tonumber(d.feeRate) or 0.05
+	local ev = {}
+	local function take(rec, acc)
+		acc.total = acc.total + 1
+		if rec then
+			local s = rec.src
+			if s == "ah" or s == "scan" then acc.live = acc.live + 1
+			elseif s == "scan0" then acc.absent = acc.absent + 1
+			elseif s == "auct" then acc.auct = acc.auct + 1
+			else acc.gg = acc.gg + 1 end
+			if rec.t then
+				if not acc.ts or rec.t < acc.ts then acc.ts = rec.t end
+				if not acc.tmax or rec.t > acc.tmax then acc.tmax = rec.t end
+			end
+		else
+			acc.gg = acc.gg + 1
+		end
+	end
+	for _, r in ipairs(d.rows) do
+		local acc = { live = 0, absent = 0, auct = 0, gg = 0, total = 0 }
+		local cost, rev, bad = 0, 0, false
+		for _, p in ipairs(r.reags or {}) do
+			local rec = pm[p[1]]
+			take(rec, acc)
+			local pr = rec and rec.p
+			if pr and pr > 0 then
+				cost = cost + pr * p[2]
+			else
+				bad = true
+			end
+		end
+		for _, p in ipairs(r.prods or {}) do
+			local rec = pm[p[1]]
+			take(rec, acc)
+			local pr = rec and rec.p
+			if pr and pr > 0 then
+				rev = rev + pr * p[2]
+			else
+				bad = true
+			end
+		end
+		local e = { r = r, total = acc.total, live = acc.live, absent = acc.absent, auct = acc.auct,
+			gg = acc.gg, ts = acc.ts, tmax = acc.tmax, bad = bad }
+		if not bad then
+			local profit = rev * (1 - fee) - cost
+			local prec = pm[r.item]
+			e.cost = cost
+			e.revenue = rev
+			e.profit = profit
+			e.roi = cost > 0 and (profit / cost * 100) or 0
+			e.price = prec and prec.p or 0
+			e.qty = prec and prec.q or 0
+		end
+		e.tr = TrendOf(r.item)
+		e.trend = (e.tr and e.tr.priceChg) or -1e15
+		-- 咕咕成交活跃数据（外部统计，可能缺 tv）
+		local it = d.items[r.item] or {}
+		local tv = tonumber(it.tv)
+		local gp = (it.p and it.p > 0) and it.p or (e.price or 0)
+		local du = (tv and tv > 0 and gp > 0) and (tv / gp) or nil
+		local stock = ((e.qty or 0) > 0) and e.qty or (tonumber(it.qty) or 0)
+		e.rank = tonumber(it.tr) or 0
+		e.tv = tv
+		e.du = du
+		e.actDays = (du and du > 0 and stock > 0) and (stock / du) or nil
+		e.pot = (du and du > 0 and (e.profit or 0) > 0) and (e.profit * du) or nil
+		e.active = du or -1e15
+		e.potential = e.pot or -1e15
+		-- 「只看我会做的」：配方里记录的配方法术（IsPlayerSpell）；没记 sp 的当会做（不误藏）
+		e.sp = tonumber(r.sp) or 0
+		e.known = (e.sp == 0) or (IsPlayerSpell(e.sp) and true or false)
+		ev[#ev + 1] = e
+	end
+	return ev
+end
+
+local function RowSource(e, now)
+	if e.bad then return "无价", "gg" end
+	if e.live >= e.total then
+		local age = now - (e.ts or now)
+		return AgeShort(age), age <= 300 and "fresh" or (age <= 3600 and "ok" or "old")
+	elseif e.absent >= e.total then
+		return "无挂单", "absent"
+	elseif e.live > 0 or e.absent > 0 then
+		return "部分", "part"
+	elseif e.auct >= e.total then
+		return "A", "old"
+	elseif e.auct > 0 then
+		return "部分", "part"
+	end
+	return "咕咕", "gg"
+end
+
+local SRC_COLOR = {
+	fresh = GREEN,
+	ok = SOFT,
+	old = GREY,
+	part = GOLD,
+	absent = ORANGE,
+	gg = { 0.62, 0.62, 0.62 },
+}
+
+local function TrendCellText(tr)
+	if not tr or not tr.prev then return "—" end
+	local lp = tr.latest.p or 0
+	local pstr, pcol
+	if lp <= 0 then
+		pstr, pcol = "价无", GREY
+	elseif tr.priceChg == nil then
+		pstr, pcol = "价新", GOLD
+	else
+		pstr = "价" .. ShortPct(tr.priceChg)
+		pcol = tr.priceChg > 0 and GREEN or (tr.priceChg < 0 and RED or GREY)
+	end
+	local qstr, qcol
+	if tr.qtyChg == nil then
+		if (tr.prev.q or 0) == 0 and (tr.latest.q or 0) > 0 then
+			qstr, qcol = "量新", SOFT
+		elseif (tr.latest.q or 0) == 0 and (tr.prev.q or 0) == 0 then
+			qstr, qcol = "量0", GREY
+		else
+			qstr, qcol = "量—", GREY
+		end
+	else
+		qstr = "量" .. ShortPct(tr.qtyChg)
+		qcol = tr.qtyChg < 0 and SOFT or (tr.qtyChg > 0 and ORANGE or GREY)
+	end
+	return ColorHex(pcol) .. pstr .. "|r " .. ColorHex(qcol) .. qstr .. "|r"
+end
+
+-- ============================ 视图状态 ============================
+ns.view = ns.view or { prof = nil, sort = "profit", desc = true, onlyProfit = false, onlyActive = false, onlyMine = false, page = 1 }
+
+local function Filtered(ev)
+	local view = ns.view
+	if not cache.bySk[view.prof] then
+		view.prof = cache.profs[1] and cache.profs[1].sk or nil
+	end
+	local rows, all = {}, {}
+	for _, e in ipairs(ev) do
+		if e.r.sk == view.prof then
+			all[#all + 1] = e
+			if ((not view.onlyProfit) or ((e.profit or -1) > 0))
+				and ((not view.onlyActive) or ((e.rank or 0) >= ACTIVE_RANK))
+				and ((not view.onlyMine) or e.known) then
+				rows[#rows + 1] = e
+			end
+		end
+	end
+	local key = view.sort
+	local desc = view.desc
+	table.sort(rows, function(a, b)
+		local av, bv
+		if key == "name" then
+			av, bv = tostring(a.r.name or ""), tostring(b.r.name or "")
+		else
+			av, bv = tonumber(a[key]), tonumber(b[key])
+			if av == nil then av = -1e15 end
+			if bv == nil then bv = -1e15 end
+		end
+		if av == bv then
+			return (tonumber(a.profit) or -1e18) > (tonumber(b.profit) or -1e18)
+		end
+		if desc then return av > bv end
+		return av < bv
+	end)
+	return rows, all
+end
+
+-- ============================ 窗口 ============================
+local ROWS_PER_PAGE = 15
+-- 列宽按实测文本最大宽 + 10px 间距排（窗口 1010 宽）；避免列与列文字相碰
+local COL = { name = 14, cost = 174, price = 268, profit = 362, roi = 456, qty = 528, trend = 588,
+	active = 722, potential = 860, src = 942 }
+local COL_W = { name = 150, cost = 84, price = 84, profit = 84, roi = 62, qty = 50, trend = 124,
+	active = 128, potential = 72 }
+local HEADER_Y = -112
+local ROW_START_Y = -134
+local ROW_PITCH = 23
+
+-- ============================ 悬停卡片（重点分块 + 表格化，防溢出） ============================
+local CARD_W = 480
+local CARD_PAD = 16
+local CARD_INNER = CARD_W - 2 * CARD_PAD
+local CARD_VER = "0.9.1"
+local C_DIM = { 0.64, 0.67, 0.72 }
+local C_TEXT = { 0.92, 0.94, 0.96 }
+local C_HEAD = { 0.98, 0.95, 0.86 }
+local C_WHITE = { 0.98, 0.98, 0.98 }
+local C_FAINT = { 0.52, 0.55, 0.60 }
+local C_FOOT = { 0.44, 0.47, 0.52 }
+
+local function SetFS(fs, font)
+	fs:SetFont(font.file, font.size, font.flags)
+end
+
+local function EnsureCard()
+	local c = ns.card
+	if c and c._cardVer == CARD_VER then return c end
+	if c then c:Hide() end
+	c = _G.WuxianCraftCardV4
+	if c and c._cardVer == CARD_VER then
+		ns.card = c
+		if c.measure then c.measure:SetAlpha(0) end
+		return c
+	end
+	c = CreateFrame("Frame", "WuxianCraftCardV4", UIParent)
+	c._cardVer = CARD_VER
+	ns.card = c
+	c:SetSize(CARD_W, 260)
+	c:SetFrameStrata("TOOLTIP")
+	c:SetFrameLevel(100)
+	c:EnableMouse(false)
+	c:SetClampedToScreen(true)
+	c:Hide()
+	local bg = c:CreateTexture(nil, "BACKGROUND")
+	bg:SetAllPoints()
+	bg:SetColorTexture(0.035, 0.04, 0.055, 0.97)
+	local hdr = c:CreateTexture(nil, "BACKGROUND", nil, 1)
+	hdr:SetPoint("TOPLEFT", c, "TOPLEFT")
+	hdr:SetPoint("TOPRIGHT", c, "TOPRIGHT")
+	hdr:SetHeight(36)
+	hdr:SetColorTexture(1, 1, 1, 0.035)
+	local bc = { 0.66, 0.54, 0.30, 0.95 }
+	local function btex()
+		local t = c:CreateTexture(nil, "BORDER")
+		t:SetColorTexture(bc[1], bc[2], bc[3], bc[4])
+		return t
+	end
+	local t1 = btex(); t1:SetPoint("TOPLEFT", c, "TOPLEFT"); t1:SetPoint("TOPRIGHT", c, "TOPRIGHT"); t1:SetHeight(2)
+	local t2 = btex(); t2:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT"); t2:SetPoint("BOTTOMRIGHT", c, "BOTTOMRIGHT"); t2:SetHeight(1)
+	local t3 = btex(); t3:SetPoint("TOPLEFT", c, "TOPLEFT"); t3:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT"); t3:SetWidth(1)
+	local t4 = btex(); t4:SetPoint("TOPRIGHT", c, "TOPRIGHT"); t4:SetPoint("BOTTOMRIGHT", c, "BOTTOMRIGHT"); t4:SetWidth(1)
+	c.title = c:CreateFontString(nil, "OVERLAY")
+	c.title:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, -10)
+	c.title:SetJustifyH("LEFT")
+	c.title:SetWordWrap(false)
+	c.badges = c:CreateFontString(nil, "OVERLAY")
+	c.badges:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, -15)
+	c.badges:SetJustifyH("RIGHT")
+	c.badges:SetWordWrap(false)
+	c.foot = c:CreateFontString(nil, "OVERLAY")
+	c.foot:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, -10)
+	c.foot:SetWidth(CARD_INNER)
+	c.foot:SetJustifyH("LEFT")
+	c.foot:SetWordWrap(true)
+	c.foot:SetTextColor(C_FOOT[1], C_FOOT[2], C_FOOT[3])
+	c.measure = c:CreateFontString(nil, "OVERLAY")
+	c.measure:SetPoint("TOPLEFT", c, "TOPLEFT", 0, 0)
+	c.measure:SetAlpha(0)
+	c.measure:Show()
+	-- 字号层级：标题 19 / 大数字 26 / 小节 13 / 正文 12 / 小字 11 / 脚注 10
+	local function spec(fontObj, size, flags)
+		c.measure:SetFontObject(fontObj)
+		local file, _, fl = c.measure:GetFont()
+		return { file = file, size = size, flags = flags or fl or "" }
+	end
+	c.fonts = {
+		title = spec(GameFontNormalLarge, 19),
+		huge = spec(GameFontNormalHuge, 26),
+		head = spec(GameFontNormal, 13),
+		body = spec(GameFontNormalSmall, 12),
+		small = spec(GameFontNormalSmall, 11),
+		foot = spec(GameFontNormalSmall, 10),
+	}
+	SetFS(c.title, c.fonts.title)
+	SetFS(c.badges, c.fonts.small)
+	c.badges:SetTextColor(0.9, 0.9, 0.9)
+	SetFS(c.foot, c.fonts.foot)
+	-- measure 用于测宽，必须不可见：SetFontObject 会把 SetAlpha 重置成 1，所以字号设完后再隐藏一次
+	c.measure:SetAlpha(0)
+	c.foot:SetText("咕咕活跃/成交额为外部统计（非实时）：日成交量估=24h成交额÷咕咕价；库存天=在售÷日成交；日利潜=利润×日成交（乐观）")
+	c.texts, c.bars, c.seps, c.sparks, c.tiles, c.ticks, c.stripes = {}, {}, {}, {}, {}, {}, {}
+	return c
+end
+
+function ns.HideRowCard()
+	if ns.card then ns.card:Hide() end
+end
+
+-- 把文字截到 maxW 像素内（按 UTF-8 字符边界，尾部加 …）
+local function Fits(c, font, text, maxW)
+	text = text or ""
+	if maxW <= 0 then return "" end
+	local m = c.measure
+	SetFS(m, font)
+	m:SetText(text)
+	if (m:GetStringWidth() or 0) <= maxW then return text end
+	local bounds = {}
+	local i, n = 1, #text
+	while i <= n do
+		bounds[#bounds + 1] = i
+		local b = string.byte(text, i)
+		local step = 1
+		if b then
+			if b >= 240 then step = 4
+			elseif b >= 224 then step = 3
+			elseif b >= 192 then step = 2 end
+		end
+		i = i + step
+	end
+	local lo, hi, best = 1, #bounds, 0
+	while lo <= hi do
+		local mid = math.floor((lo + hi) / 2)
+		m:SetText(string.sub(text, 1, bounds[mid] - 1) .. "…")
+		if (m:GetStringWidth() or 0) <= maxW then
+			best = mid
+			lo = mid + 1
+		else
+			hi = mid - 1
+		end
+	end
+	if best <= 0 then return "…" end
+	return string.sub(text, 1, bounds[best] - 1) .. "…"
+end
+
+local function cardSourceColor(rec, now)
+	if not rec then return RED end
+	if rec.src == "ah" then return GREEN end
+	if rec.src == "scan" then
+		local age = now - (rec.t or now)
+		if age <= 300 then return GREEN end
+		if age <= 3600 then return SOFT end
+		return GREY
+	end
+	if rec.src == "scan0" then return ORANGE end
+	if rec.src == "auct" then return GREY end
+	return { 0.62, 0.62, 0.62 }
+end
+
+local function cardPriceShort(rec, now)
+	if not rec then return "缺价" end
+	if rec.src == "ah" then return "搜索" .. AgeShort(math.max(0, now - (rec.t or now))) end
+	if rec.src == "scan" then return "扫描" .. AgeShort(math.max(0, now - (rec.t or now))) end
+	if rec.src == "scan0" then return rec.pfrom == "auct" and "无挂·A" or "无挂·咕咕" end
+	if rec.src == "auct" then return "Auctionator" end
+	return "咕咕"
+end
+
+function ns.ShowRowTooltip(row, e, pm)
+	if not e then return end
+	local c = EnsureCard()
+	local r = e.r
+	local now = time()
+	local fonts = c.fonts
+	c._ti, c._bi, c._si, c._spi, c._tli, c._tki, c._sti = 0, 0, 0, 0, 0, 0, 0
+	local y = -38
+
+	-- 放一段限定宽度的文字（超出自动截断加 …）
+	local function T(x, yy, w, font, col, text, align)
+		c._ti = c._ti + 1
+		local o = c.texts[c._ti]
+		if not o then
+			o = { fs = c:CreateFontString(nil, "OVERLAY") }
+			c.texts[c._ti] = o
+		end
+		local fs = o.fs
+		fs:Show()
+		SetFS(fs, font)
+		fs:ClearAllPoints()
+		fs:SetPoint("TOPLEFT", c, "TOPLEFT", x, yy)
+		fs:SetWidth(w)
+		fs:SetWordWrap(false)
+		fs:SetJustifyH(align or "LEFT")
+		fs:SetTextColor(col[1], col[2], col[3])
+		fs:SetText(Fits(c, font, text or "", w))
+		return fs
+	end
+
+	local function sep(yy, a)
+		c._si = c._si + 1
+		local t = c.seps[c._si]
+		if not t then t = c:CreateTexture(nil, "ARTWORK"); c.seps[c._si] = t end
+		t:Show(); t:ClearAllPoints()
+		t:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD - 4, yy)
+		t:SetSize(CARD_INNER + 8, 1)
+		t:SetColorTexture(1, 1, 1, a or 0.10)
+	end
+
+	-- 小节标题：细分隔线 + 金色竖标 + 亮色标题（可带右侧小字）
+	local function section(title, rightTxt)
+		sep(y, 0.10)
+		y = y - 11
+		c._tki = c._tki + 1
+		local tk = c.ticks[c._tki]
+		if not tk then tk = c:CreateTexture(nil, "ARTWORK"); c.ticks[c._tki] = tk end
+		tk:Show(); tk:ClearAllPoints()
+		tk:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, y - 3)
+		tk:SetSize(3, 14)
+		tk:SetColorTexture(0.86, 0.72, 0.36, 0.95)
+		T(CARD_PAD + 9, y - 3, CARD_INNER - 9, fonts.head, C_HEAD, title)
+		if rightTxt then
+			T(CARD_PAD + 9, y - 4, CARD_INNER - 9, fonts.small, C_FAINT, rightTxt, "RIGHT")
+		end
+		y = y - 24
+	end
+
+	local function tile(x, yy, w, h, accent)
+		c._tli = c._tli + 1
+		local t = c.tiles[c._tli]
+		if not t then
+			t = { bg = c:CreateTexture(nil, "ARTWORK"), accent = c:CreateTexture(nil, "ARTWORK") }
+			c.tiles[c._tli] = t
+		end
+		t.bg:Show(); t.bg:ClearAllPoints(); t.bg:SetPoint("TOPLEFT", c, "TOPLEFT", x, yy)
+		t.bg:SetSize(w, h); t.bg:SetColorTexture(1, 1, 1, 0.05)
+		t.accent:Show(); t.accent:ClearAllPoints(); t.accent:SetPoint("TOPLEFT", c, "TOPLEFT", x, yy)
+		t.accent:SetSize(w, 2); t.accent:SetColorTexture(accent[1], accent[2], accent[3], 0.92)
+	end
+
+	local function bar(yy, lbl, frac, col, valStr, valCol)
+		c._bi = c._bi + 1
+		local b = c.bars[c._bi]
+		if not b then
+			b = { track = c:CreateTexture(nil, "ARTWORK"), fill = c:CreateTexture(nil, "ARTWORK"),
+				lbl = c:CreateFontString(nil, "OVERLAY"), val = c:CreateFontString(nil, "OVERLAY") }
+			b.lbl:SetWordWrap(false)
+			b.val:SetWordWrap(false)
+			b.val:SetJustifyH("RIGHT")
+			c.bars[c._bi] = b
+		end
+		b.lbl:Show(); b.lbl:ClearAllPoints(); b.lbl:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, yy)
+		SetFS(b.lbl, fonts.small)
+		b.lbl:SetText(lbl); b.lbl:SetTextColor(C_DIM[1], C_DIM[2], C_DIM[3])
+		local tx, tw = 68, 300
+		b.track:Show(); b.track:ClearAllPoints(); b.track:SetPoint("TOPLEFT", c, "TOPLEFT", tx, yy - 4)
+		b.track:SetSize(tw, 8); b.track:SetColorTexture(1, 1, 1, 0.09)
+		local fw = math.max(0, math.min(1, frac or 0)) * tw
+		if fw > 0.5 then
+			b.fill:Show(); b.fill:ClearAllPoints(); b.fill:SetPoint("TOPLEFT", c, "TOPLEFT", tx, yy - 4)
+			b.fill:SetSize(fw, 8); b.fill:SetColorTexture(col[1], col[2], col[3], 0.95)
+		else
+			b.fill:Hide()
+		end
+		b.val:Show(); b.val:ClearAllPoints(); b.val:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, yy)
+		SetFS(b.val, fonts.body)
+		b.val:SetWidth(88); b.val:SetJustifyH("RIGHT")
+		b.val:SetText(Fits(c, fonts.body, valStr or "", 88))
+		b.val:SetTextColor(valCol[1], valCol[2], valCol[3])
+	end
+
+	local function sparkRow(getter, rowY, hist, upCol, downCol)
+		local n = #hist
+		local minV, maxV
+		for i = 1, n do
+			local v = getter(hist[i])
+			if v and v > 0 then
+				if not minV or v < minV then minV = v end
+				if not maxV or v > maxV then maxV = v end
+			end
+		end
+		local x0, bw, gap, hmax = 40, 11, 3, 13
+		local baseline = rowY - 16
+		local prevV
+		for i = 1, n do
+			c._spi = c._spi + 1
+			local t = c.sparks[c._spi]
+			if not t then t = c:CreateTexture(nil, "ARTWORK"); c.sparks[c._spi] = t end
+			local v = getter(hist[i])
+			t:Show(); t:ClearAllPoints()
+			local bx = x0 + (i - 1) * (bw + gap)
+			if not v or v <= 0 then
+				t:SetPoint("TOPLEFT", c, "TOPLEFT", bx, baseline + 2)
+				t:SetSize(bw, 2); t:SetColorTexture(0.62, 0.29, 0.29, 0.9)
+			else
+				local frac = (maxV and maxV > minV) and ((v - minV) / (maxV - minV)) or 0.5
+				local h = 3 + frac * (hmax - 3)
+				local col = GREY
+				if prevV and prevV > 0 then
+					if v > prevV then col = upCol elseif v < prevV then col = downCol end
+				end
+				t:SetPoint("TOPLEFT", c, "TOPLEFT", bx, baseline + h)
+				t:SetSize(bw, h)
+				t:SetColorTexture(col[1], col[2], col[3], i == n and 1.0 or 0.62)
+			end
+			prevV = v
+		end
+	end
+
+	-- 标题 + 徽标（标题按徽标宽度截断，避免相撞）
+	local badges = {}
+	if e.known then badges[#badges + 1] = ColorHex(GREEN) .. "[已学]|r"
+	else badges[#badges + 1] = ColorHex(ORANGE) .. "[未学]|r" end
+	if e.tv == 0 then
+		badges[#badges + 1] = ColorHex(RED) .. "[24h无成交]|r"
+	elseif e.rank and e.rank > 0 then
+		local rc = e.rank >= ACTIVE_RANK and GREEN or (e.rank >= 50 and SOFT or GREY)
+		badges[#badges + 1] = ColorHex(rc) .. ("[活跃 %.1f]|r"):format(e.rank)
+	end
+	c.badges:SetText(table.concat(badges, " "))
+	c.badges:ClearAllPoints(); c.badges:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, -15)
+	local bw = c.badges:GetStringWidth() or 0
+	local titleMax = CARD_INNER - bw - 12
+	c.title:SetWidth(math.max(60, titleMax))
+	c.title:SetText(Fits(c, fonts.title, r.name or "?", titleMax))
+	local cr, cg, cb = QualityColor(r.q or 1)
+	c.title:SetTextColor(cr, cg, cb)
+
+	-- ① 核心结论（两个并列指标块）
+	local profit = e.profit or 0
+	local pc = profit > 0 and GREEN or RED
+	if e.bad then
+		tile(CARD_PAD, y, CARD_INNER, 54, RED)
+		T(CARD_PAD + 12, y - 11, CARD_INNER - 24, fonts.body, RED, "有材料或产物缺价，算不出利润")
+		T(CARD_PAD + 12, y - 32, CARD_INNER - 24, fonts.small, C_DIM, "下方材料/售价中标红的行是缺价项")
+		y = y - 54 - 12
+	else
+		local tw = 219
+		tile(CARD_PAD, y, tw, 64, pc)
+		T(CARD_PAD + 12, y - 9, tw - 24, fonts.small, C_DIM, "单件净利润")
+		T(CARD_PAD + 12, y - 23, tw - 24, fonts.huge, pc, MoneyStr(profit))
+		T(CARD_PAD + 12, y - 51, tw - 24, fonts.small, pc,
+			"利润率 " .. ShortPct(e.roi or 0) .. " · 单价 " .. MoneyStr(e.price or 0))
+		local tx2 = CARD_PAD + tw + 10
+		local tw2 = CARD_INNER - tw - 10
+		local potCol = (e.pot and e.pot > 0) and GOLD or GREY
+		tile(tx2, y, tw2, 64, potCol)
+		T(tx2 + 12, y - 9, tw2 - 24, fonts.small, C_DIM, "日利潜（乐观上限）")
+		T(tx2 + 12, y - 23, tw2 - 24, fonts.huge, potCol, (e.pot and e.pot > 0) and ShortMoney(e.pot) or "—")
+		local subR, subRC
+		if e.tv == 0 then
+			subR, subRC = "24h无成交", RED
+		elseif e.du and e.du > 0 then
+			subR = ("日成交≈%s · 库存%s天"):format(ShortQty(e.du), DaysStr(e.actDays))
+			subRC = (e.actDays and e.actDays <= 1) and GREEN or ((e.actDays and e.actDays <= 3) and SOFT or C_DIM)
+		else
+			subR, subRC = "无咕咕成交数据", C_DIM
+		end
+		T(tx2 + 12, y - 51, tw2 - 24, fonts.small, subRC, subR)
+		y = y - 64 - 12
+	end
+
+	-- ② 活跃 / 库存天 条形
+	if not e.bad then
+		local drew = 0
+		if e.tv == 0 then
+			bar(y, "活跃", 0, GREY, "无成交", RED); drew = drew + 1; y = y - 19
+		elseif e.rank and e.rank > 0 then
+			local rc = e.rank >= ACTIVE_RANK and GREEN or (e.rank >= 50 and SOFT or GREY)
+			bar(y, "活跃", e.rank / 100, rc, ("%.1f / 100"):format(e.rank), rc); drew = drew + 1; y = y - 19
+		end
+		if e.actDays then
+			local dc = e.actDays <= 1 and GREEN or (e.actDays <= 3 and SOFT or ORANGE)
+			bar(y, "库存天", 1 - math.min(e.actDays, 7) / 7, dc, DaysStr(e.actDays) .. " 天", dc); drew = drew + 1; y = y - 19
+		elseif e.tv and e.tv > 0 then
+			bar(y, "库存天", 0, GREY, "—", GREY); drew = drew + 1; y = y - 19
+		end
+		if drew > 0 then y = y - 4 end
+	end
+
+	-- ③ 配方 + 字段网格
+	section("配方 / 概要")
+	local sl, sc = RowSource(e, now)
+	local srcCol = SRC_COLOR[sc] or GREY
+	local srcTxt
+	if sc == "fresh" or sc == "ok" then srcTxt = "全部实时 · " .. tostring(sl)
+	elseif sc == "old" then srcTxt = "实时较旧 · " .. tostring(sl)
+	elseif sc == "part" then srcTxt = "部分实时 / 缺价"
+	elseif sc == "absent" then srcTxt = "整服无挂单"
+	elseif sc == "gg" then srcTxt = "咕咕兜底价"
+	else srcTxt = "Auctionator 本地价" end
+	local function kv(x, yy, label, val, col, valW)
+		T(x, yy, 52, fonts.small, C_DIM, label)
+		T(x + 54, yy, valW or 146, fonts.body, col or C_WHITE, val)
+	end
+	local profTxt = tostring(r.prof or "")
+	if r.spec and r.spec ~= "" then profTxt = profTxt .. " · " .. r.spec end
+	T(CARD_PAD, y, 52, fonts.small, C_DIM, "配方")
+	T(CARD_PAD + 54, y, CARD_INNER - 54, fonts.body, C_WHITE,
+		(r.recipe and r.recipe ~= "" and r.recipe or r.name or "?") .. " · " .. profTxt)
+	y = y - 20
+	if not e.bad then
+		kv(CARD_PAD, y, "成本", MoneyStr(e.cost or 0)); kv(238, y, "总售价", MoneyStr(e.revenue or 0), nil, 170); y = y - 19
+		kv(CARD_PAD, y, "在售", ("%d 件"):format(e.qty or 0)); kv(238, y, "每次产出", ("%d 件"):format(r.out or 1), nil, 170); y = y - 19
+		kv(CARD_PAD, y, "技能", ("黄%d / 灰%d"):format(r.y or 0, r.g or 0)); kv(238, y, "价源", srcTxt, srcCol, 170); y = y - 19
+	else
+		kv(CARD_PAD, y, "技能", ("黄%d / 灰%d"):format(r.y or 0, r.g or 0)); kv(238, y, "价源", srcTxt, srcCol, 170); y = y - 19
+	end
+
+	-- ④ 材料 / 售价 表格（名称 | 数量 | 小计 | 价源 | 较上次）
+	section("材料 / 售价明细")
+	local M_NAME, M_QTY, M_SUM, M_SRC, M_CHG = CARD_PAD, 156, 196, 288, 384
+	local M_NAME_W, M_QTY_W, M_SUM_W, M_SRC_W, M_CHG_W = 136, 36, 86, 92, 80
+	T(M_NAME, y, M_NAME_W, fonts.small, C_FAINT, "物品")
+	T(M_QTY, y, M_QTY_W, fonts.small, C_FAINT, "数量", "RIGHT")
+	T(M_SUM, y, M_SUM_W, fonts.small, C_FAINT, "小计", "RIGHT")
+	T(M_SRC, y, M_SRC_W, fonts.small, C_FAINT, "价源", "RIGHT")
+	T(M_CHG, y, M_CHG_W, fonts.small, C_FAINT, "较上次", "RIGHT")
+	y = y - 18
+	local rowN = 0
+	local function tableRow(name, qtyTxt, money, recId, isProduct)
+		rowN = rowN + 1
+		if rowN % 2 == 0 then
+			c._sti = c._sti + 1
+			local t = c.stripes[c._sti]
+			if not t then t = c:CreateTexture(nil, "BACKGROUND"); c.stripes[c._sti] = t end
+			t:Show(); t:ClearAllPoints()
+			t:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD - 4, y + 2)
+			t:SetSize(CARD_INNER + 8, 16)
+			t:SetColorTexture(1, 1, 1, 0.026)
+		end
+		local rec = pm and pm[recId]
+		local pr = rec and rec.p or 0
+		if pr and pr > 0 then
+			T(M_NAME, y, M_NAME_W, fonts.body, isProduct and C_WHITE or { 0.82, 0.86, 0.90 }, name)
+			T(M_QTY, y, M_QTY_W, fonts.small, C_DIM, qtyTxt, "RIGHT")
+			T(M_SUM, y, M_SUM_W, fonts.body, C_WHITE, MoneyStr(money), "RIGHT")
+			T(M_SRC, y, M_SRC_W, fonts.small, cardSourceColor(rec, now), cardPriceShort(rec, now), "RIGHT")
+		else
+			T(M_NAME, y, M_NAME_W, fonts.body, RED, name)
+			T(M_QTY, y, M_QTY_W, fonts.small, RED, qtyTxt, "RIGHT")
+			T(M_SUM, y, M_SUM_W, fonts.body, RED, "无价", "RIGHT")
+			T(M_SRC, y, M_SRC_W, fonts.small, RED, cardPriceShort(rec, now), "RIGHT")
+		end
+		local treg = TrendOf(recId)
+		local chgTxt, chgCol = "—", C_FAINT
+		if treg and treg.priceChg then
+			chgTxt = ShortPct(treg.priceChg)
+			chgCol = treg.priceChg > 0 and GREEN or (treg.priceChg < 0 and RED or GREY)
+		end
+		T(M_CHG, y, M_CHG_W, fonts.body, chgCol, chgTxt, "RIGHT")
+		y = y - 18
+	end
+	for _, p in ipairs(r.reags or {}) do
+		local rec = pm and pm[p[1]]
+		local pr = rec and rec.p or 0
+		tableRow(ItemName(p[1]), "×" .. tostring(p[2]), pr * p[2], p[1], false)
+	end
+	for _, p in ipairs(r.prods or {}) do
+		local rec = pm and pm[p[1]]
+		local pr = rec and rec.p or 0
+		tableRow("售价 " .. ItemName(p[1]), "×" .. tostring(p[2]), pr * p[2], p[1], true)
+	end
+
+	-- ⑤ 趋势（最新 / 较上次 / 均值 / 区间 / 最近同步）
+	local db = GetDB()
+	local hist = db.hist and db.hist[r.item]
+	if hist and #hist >= 2 then
+		local tr = e.tr or TrendOf(r.item)
+		section(("趋势 · 最近 %d 次同步"):format(#hist))
+		T(200, y - 1, 128, fonts.small, C_FAINT, "最新", "RIGHT")
+		T(336, y - 1, 128, fonts.small, C_FAINT, "较上次", "RIGHT")
+		y = y - 19
+		local last = hist[#hist]
+		local lp, lq = last.p or 0, last.q or 0
+		local pChg = tr and tr.priceChg or nil
+		local qChg = tr and tr.qtyChg or nil
+		-- 价
+		local pTxt, pCol = "—", C_FAINT
+		if lp > 0 and pChg then
+			pTxt = ShortPct(pChg) .. (pChg > 0 and " ▲" or (pChg < 0 and " ▼" or ""))
+			pCol = pChg > 0 and GREEN or (pChg < 0 and RED or GREY)
+		end
+		T(CARD_PAD, y - 2, 22, fonts.body, C_DIM, "价")
+		T(200, y - 2, 128, fonts.body, lp > 0 and C_WHITE or RED, lp > 0 and MoneyStr(lp) or "无挂单", "RIGHT")
+		T(336, y - 2, 128, fonts.body, pCol, pTxt, "RIGHT")
+		sparkRow(function(h) return h.p end, y, hist, GREEN, RED)
+		y = y - 22
+		-- 量
+		local qTxt, qCol = "—", C_FAINT
+		if qChg then
+			qTxt = ShortPct(qChg) .. (qChg > 0 and " ▲" or (qChg < 0 and " ▼" or ""))
+			qCol = qChg > 0 and ORANGE or (qChg < 0 and SOFT or GREY)
+		end
+		T(CARD_PAD, y - 2, 22, fonts.body, C_DIM, "量")
+		T(200, y - 2, 128, fonts.body, C_WHITE, ("%d 件"):format(lq), "RIGHT")
+		T(336, y - 2, 128, fonts.body, qCol, qTxt, "RIGHT")
+		sparkRow(function(h) return h.q end, y, hist, ORANGE, SOFT)
+		y = y - 22
+		if tr then
+			local p1 = {}
+			if tr.priceVsAvg then p1[#p1 + 1] = "价 " .. ShortPct(tr.priceVsAvg) end
+			if tr.qtyVsAvg then p1[#p1 + 1] = "量 " .. ShortPct(tr.qtyVsAvg) end
+			if #p1 > 0 then
+				T(CARD_PAD, y, 76, fonts.small, C_FAINT, ("较前%d次均"):format(tr.n))
+				T(94, y, 370, fonts.small, C_DIM, table.concat(p1, " · "))
+				y = y - 18
+			end
+			local p2 = {}
+			if tr.pmin and tr.pmax then p2[#p2 + 1] = MoneyStr(tr.pmin) .. " ~ " .. MoneyStr(tr.pmax) end
+			if tr.ups + tr.downs > 0 then p2[#p2 + 1] = ("涨%d / 跌%d"):format(tr.ups, tr.downs) end
+			if #p2 > 0 then
+				T(CARD_PAD, y, 76, fonts.small, C_FAINT, "区间 / 涨跌")
+				T(94, y, 370, fonts.small, C_DIM, table.concat(p2, " · "))
+				y = y - 18
+			end
+		end
+		local parts, txt = {}, ""
+		for i = #hist, math.max(1, #hist - 2), -1 do
+			local h = hist[i]
+			local one = ("%s %s/%d"):format(AgeShort(math.max(0, now - (h.t or now))),
+				(h.p or 0) > 0 and MoneyStr(h.p) or "无", h.q or 0)
+			local cand = #parts == 0 and one or (txt .. " · " .. one)
+			if Fits(c, fonts.small, cand, 370) == cand then
+				parts[#parts + 1] = one
+				txt = cand
+			else
+				break
+			end
+		end
+		if txt ~= "" then
+			T(CARD_PAD, y, 76, fonts.small, C_FAINT, "最近同步")
+			T(94, y, 370, fonts.small, C_FAINT, txt)
+			y = y - 18
+		end
+	end
+
+	-- 隐藏未用池
+	for i = c._ti + 1, #c.texts do c.texts[i].fs:Hide() end
+	for i = c._bi + 1, #c.bars do
+		local b = c.bars[i]
+		b.track:Hide(); b.fill:Hide(); b.lbl:Hide(); b.val:Hide()
+	end
+	for i = c._si + 1, #c.seps do c.seps[i]:Hide() end
+	for i = c._spi + 1, #c.sparks do c.sparks[i]:Hide() end
+	for i = c._tli + 1, #c.tiles do
+		local t = c.tiles[i]
+		t.bg:Hide(); t.accent:Hide()
+	end
+	for i = c._tki + 1, #c.ticks do c.ticks[i]:Hide() end
+	for i = c._sti + 1, #c.stripes do c.stripes[i]:Hide() end
+
+	-- 脚注（10 号小字，自动换行）
+	c.foot:ClearAllPoints()
+	c.foot:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, y - 8)
+	local fh = c.foot:GetStringHeight() or 0
+	if fh <= 0 then fh = 26 end
+	y = y - 8 - fh
+	c:SetSize(CARD_W, -y + 12)
+	c:ClearAllPoints()
+	c:SetPoint("TOPLEFT", row, "TOPRIGHT", 10, 14)
+	c:Show()
+end
+
+-- ============================ 点击条目：拍卖行搜索产物 + 打开制作面板选中配方（0.9.2；0.9.3 修复搜索/未学误报） ============================
+local function ShownAHFrame()
+	local f = rawget(_G, "AuctionHouseFrame")
+	if f and f.IsShown and f:IsShown() then return f end
+	local old = rawget(_G, "AuctionFrame")
+	if old and old.IsShown and old:IsShown() then return old end
+	return nil
+end
+
+-- 原生浏览结果事件计数：确认原生搜索真的发出去了
+if not ns._ahEvtFrame then
+	local fr = CreateFrame("Frame")
+	fr:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+	fr:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
+	fr:RegisterEvent("AUCTION_HOUSE_BROWSE_FAILURE")
+	fr:SetScript("OnEvent", function(_, ev)
+		ns._ahEvt = (ns._ahEvt or 0) + 1
+		ns._ahEvtName = ev
+	end)
+	ns._ahEvtFrame = fr
+end
+
+-- Auctionator 的精确搜索（本服开着 Auctionator 的拍卖行标签页；原生搜索框可能被它的标签盖住）
+local function SearchAuctionator(name)
+	local A = rawget(_G, "Auctionator")
+	local v1 = A and A.API and A.API.v1
+	local fn = v1 and v1.MultiSearchExact
+	if type(fn) ~= "function" then return false end
+	local ok = pcall(fn, "WuxianCraft", { name })
+	return ok
+end
+
+-- 原生购买页搜索：填搜索框 + 触发搜索，返回走过的路径名（或 nil）
+local function SearchNativeAH(f, name)
+	local bar = f.SearchBar
+	if f.SetSearchText then pcall(f.SetSearchText, f, name) end
+	if bar and bar.SetSearchText then pcall(bar.SetSearchText, bar, name) end
+	local sb = bar and bar.SearchBox
+	if sb and sb.SetText then pcall(sb.SetText, sb, name) end
+	if bar and type(bar.StartSearch) == "function" then
+		local ok = pcall(bar.StartSearch, bar)
+		if ok then return "start" end
+	end
+	if sb and type(sb.OnEnterPressed) == "function" then
+		local ok, r = pcall(sb.OnEnterPressed, sb)
+		if ok and r ~= false then return "enter" end
+	end
+	if sb and type(sb.GetScript) == "function" then
+		local h = sb:GetScript("OnEnterPressed")
+		if type(h) == "function" then
+			local ok, r = pcall(h, sb)
+			if ok and r ~= false then return "script" end
+		end
+	end
+	if type(f.SendBrowseQuery) == "function" then
+		local ok = pcall(f.SendBrowseQuery, f, name, 0, 0, {})
+		if ok then return "send" end
+	end
+	local A = rawget(_G, "C_AuctionHouse")
+	if A and A.SendBrowseQuery then
+		local ok = pcall(A.SendBrowseQuery, { searchString = name, minLevel = 0, maxLevel = 0, filters = {}, itemClassFilters = {}, sorts = {} })
+		if ok then return "ch" end
+	end
+	return nil
+end
+
+-- 在拍卖行按物品名搜索；返回 true/false, 路径或原因
+local function SearchInAH(name)
+	if not name or name == "" then return false, "no_name" end
+	local f = ShownAHFrame()
+	if not f then return false, "ah_closed" end
+	-- 1) Auctionator API：切到它的 Shopping 标签并精确搜索（拍卖行开着时可用）
+	if SearchAuctionator(name) then return true, "ah_auctionator" end
+	-- 2) 原生购买页搜索（没装/没启用 Auctionator 时）
+	local dm = rawget(_G, "AuctionHouseFrameDisplayMode")
+	if dm and dm.Buy and f.SetDisplayMode then
+		local okM, mode = pcall(f.GetDisplayMode, f)
+		if not okM or mode ~= dm.Buy then pcall(f.SetDisplayMode, f, dm.Buy) end
+	end
+	local before = ns._ahEvt or 0
+	local path = SearchNativeAH(f, name)
+	if path then
+		-- 0.6 秒内没有原生浏览结果事件：退回 无限副本手册 的搜索（EasyAuction / Auctionator / 原生）
+		ns._ahTok = (ns._ahTok or 0) + 1
+		local tok = ns._ahTok
+		if C_Timer and C_Timer.After then
+			C_Timer.After(0.6, function()
+				if ns._ahTok ~= tok then return end
+				if (ns._ahEvt or 0) == before then
+					local DG = rawget(_G, "DF_NS") and rawget(_G, "DF_NS").DungeonDG
+					if DG and type(DG.AHSearchName) == "function" then pcall(DG.AHSearchName, name) end
+				end
+			end)
+		end
+		return true, "ah_" .. path
+	end
+	return false, "ah_fail"
+end
+ns.SearchInAH = SearchInAH
+
+local function CurrentCraftRecipeID()
+	local pf = rawget(_G, "ProfessionsFrame")
+	local cp = pf and pf.CraftingPage
+	local form = cp and cp.SchematicForm
+	if form and form.GetRecipeInfo then
+		local ok, info = pcall(form.GetRecipeInfo, form)
+		if ok and type(info) == "table" then return tonumber(info.recipeID) end
+	end
+	return nil
+end
+
+-- 在已打开的制作面板里选中配方（面板开着时 GetRecipeInfo 才是完整的）
+local function SelectCraftRecipe(sp)
+	local pf = rawget(_G, "ProfessionsFrame")
+	local cp = pf and pf.CraftingPage
+	local api = rawget(_G, "C_TradeSkillUI")
+	if not (pf and pf:IsShown() and cp and api) then return false end
+	if CurrentCraftRecipeID() == sp then return true end
+	if cp.SelectRecipe and api.GetRecipeInfo then
+		local okI, info = pcall(api.GetRecipeInfo, sp)
+		if okI and type(info) == "table" then pcall(cp.SelectRecipe, cp, info) end
+	end
+	return CurrentCraftRecipeID() == sp
+end
+
+-- 打开制作面板并选中配方（异步确认，最多约 4 秒）；返回 true 或 false, 原因
+local function OpenCraftRecipe(sk, sp)
+	local api = rawget(_G, "C_TradeSkillUI")
+	if not api then return false, "no_api" end
+	if type(sp) ~= "number" or sp <= 0 then return false, "no_sp" end
+	-- 0.9.3：学过没有只看 IsPlayerSpell（面板没开时 GetRecipeInfo(sp).learned 会是 false，曾误报「还没学会」）
+	if type(IsPlayerSpell) == "function" and not IsPlayerSpell(sp) then return false, "not_learned" end
+	local loadUI = rawget(_G, "ProfessionsFrame_LoadUI")
+	if type(loadUI) == "function" then pcall(loadUI) end
+	if SelectCraftRecipe(sp) then return true end
+	local opened = false
+	if api.OpenRecipe then
+		local ok, res = pcall(api.OpenRecipe, sp)
+		if ok and res ~= false then opened = true end
+	end
+	if not opened and sk and sk > 0 and api.OpenTradeSkill then
+		local ok, res = pcall(api.OpenTradeSkill, sk)
+		if ok and res == false then return false, "not_learned" end
+		if ok then opened = true end
+	end
+	if not opened then return false, "open_failed" end
+	-- 面板打开/切换可能要一两帧：轮询确认选中；OpenRecipe 没把面板打开时退回 OpenTradeSkill
+	ns._clickTok = (ns._clickTok or 0) + 1
+	local tok = ns._clickTok
+	local tries = 0
+	local triedSkill = false
+	local function tick()
+		if ns._clickTok ~= tok then return end
+		local pf = rawget(_G, "ProfessionsFrame")
+		if pf and pf:IsShown() and SelectCraftRecipe(sp) then return end
+		tries = tries + 1
+		if not triedSkill and tries >= 3 and sk and sk > 0 and api.OpenTradeSkill then
+			local pf2 = rawget(_G, "ProfessionsFrame")
+			if not (pf2 and pf2:IsShown()) then
+				triedSkill = true
+				pcall(api.OpenTradeSkill, sk)
+			end
+		end
+		if tries < 20 and C_Timer and C_Timer.After then
+			C_Timer.After(0.2, tick)
+		end
+	end
+	if C_Timer and C_Timer.After then C_Timer.After(0.15, tick) else SelectCraftRecipe(sp) end
+	return true
+end
+
+-- 点击条目：1) 拍卖行开着→切到购买并按物品名搜索；2) 已学→打开制作面板并选中该配方
+function ns.ClickRow(row, e)
+	if not e or not e.r then return end
+	local r = e.r
+	if ns.HideRowCard then ns.HideRowCard() end
+	local ahOk, ahWhy = SearchInAH(r.name or ItemName(r.item))
+	local sp = tonumber(r.sp) or 0
+	local sk = tonumber(r.sk) or 0
+	local craftOk, craftWhy
+	if sp <= 0 then
+		craftOk, craftWhy = false, "no_sp"
+	elseif not e.known then
+		craftOk, craftWhy = false, "not_learned"
+	else
+		craftOk, craftWhy = OpenCraftRecipe(sk, sp)
+	end
+	if not ahOk then
+		if ahWhy == "ah_closed" then
+			Print(("拍卖行没打开：打开拍卖行后再点条目，可搜索「%s」"):format(r.name or "?"))
+		elseif ahWhy == "ah_fail" then
+			Print(("拍卖行搜索没触发：「%s」"):format(r.name or "?"))
+		end
+	end
+	if not craftOk then
+		if craftWhy == "not_learned" then
+			Print(("「%s」还没学会（或没学这个专业），制作面板里选不到"):format(r.name or "?"))
+		elseif craftWhy == "no_sp" then
+			Print(("「%s」没有配方 ID，制作面板里选不到"):format(r.name or "?"))
+		elseif craftWhy == "open_failed" or craftWhy == "no_api" or craftWhy == "no_recipe" then
+			Print(("打开制作面板失败：「%s」"):format(r.name or "?"))
+		end
+	end
+end
+
+local WINDOW_VER = "0.9.0"
+local function MakeWindow()
+	local w = ns.window
+	if w and w._craftVer ~= WINDOW_VER then
+		-- 热加载时旧版窗口的控件结构可能不同：隐藏旧窗口重建
+		if w.Hide then w:Hide() end
+		w = nil
+		ns.window = nil
+	end
+	if not w then
+		w = CreateFrame("Frame", "WuxianCraftFrame", UIParent, "BasicFrameTemplateWithInset")
+		w._craftVer = WINDOW_VER
+		ns.window = w
+	end
+	w:SetSize(1010, 546)
+	w:SetFrameStrata("DIALOG")
+	w:ClearAllPoints()
+	w:SetPoint("CENTER")
+	w:SetMovable(true)
+	w:EnableMouse(true)
+	w:RegisterForDrag("LeftButton")
+	w:SetScript("OnDragStart", w.StartMoving)
+	w:SetScript("OnDragStop", w.StopMovingOrSizing)
+	w:SetClampedToScreen(true)
+
+	local title = w.TitleText or w:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	title:SetPoint("TOP", w, "TOP", 0, -6)
+	title:SetText("制造利润 · 实时行情")
+	if w.CloseButton then
+		w.CloseButton:SetScript("OnClick", function()
+			if ns.ToggleWindow then ns.ToggleWindow(false) end
+		end)
+	end
+
+	local sub = w.sub or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+	sub:ClearAllPoints()
+	sub:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -30)
+	sub:SetPoint("TOPRIGHT", w, "TOPRIGHT", -20, -30)
+	sub:SetJustifyH("LEFT")
+	sub:SetTextColor(0.78, 0.78, 0.78)
+	sub:SetText("")
+	w.sub = sub
+
+	-- 专业标签页
+	w.tabBar = w.tabBar or CreateFrame("Frame", nil, w)
+	w.tabBar:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -52)
+	w.tabBar:SetSize(760, 50)
+	w.tabs = w.tabs or {}
+	local function MakeTabs()
+		local profs = cache.profs or {}
+		for i, p in ipairs(profs) do
+			local b = w.tabs[i]
+			if not b then
+				b = CreateFrame("Button", nil, w.tabBar, "UIPanelButtonTemplate")
+				b:SetSize(72, 22)
+				local col = (i - 1) % 7
+				local row = math.floor((i - 1) / 7)
+				b:SetPoint("TOPLEFT", w.tabBar, "TOPLEFT", col * 76, -row * 26)
+				b:SetScript("OnClick", function()
+					ns.view.prof = p.sk
+					ns.view.page = 1
+					ns.Render()
+				end)
+				w.tabs[i] = b
+			end
+			b.sk = p.sk
+			b:SetText(p.name)
+			b:Show()
+		end
+		for i = #profs + 1, #w.tabs do
+			w.tabs[i]:Hide()
+		end
+	end
+	w.MakeTabs = MakeTabs
+
+	-- 只看盈利
+	if not w.filter then
+		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
+		cb:SetSize(20, 20)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -52)
+		cb:SetScript("OnClick", function(self)
+			ns.view.onlyProfit = self:GetChecked() == true
+			ns.view.page = 1
+			ns.Render()
+		end)
+		local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		lbl:SetPoint("RIGHT", cb, "LEFT", -2, 0)
+		lbl:SetText("只看盈利")
+		lbl:SetTextColor(0.9, 0.9, 0.9)
+		w.filter = cb
+		w.filterLabel = lbl
+	end
+
+	-- 只看活跃（咕咕流动性排名 ≥ ACTIVE_RANK）
+	if not w.filterActive then
+		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
+		cb:SetSize(20, 20)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -124, -52)
+		cb:SetScript("OnClick", function(self)
+			ns.view.onlyActive = self:GetChecked() == true
+			ns.view.page = 1
+			ns.Render()
+		end)
+		local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		lbl:SetPoint("RIGHT", cb, "LEFT", -2, 0)
+		lbl:SetText("只看活跃")
+		lbl:SetTextColor(0.9, 0.9, 0.9)
+		w.filterActive = cb
+		w.filterActiveLabel = lbl
+	end
+
+	-- 只看我会做的（IsPlayerSpell(配方 sp) 为真）
+	if not w.filterMine then
+		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
+		cb:SetSize(20, 20)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -226, -52)
+		cb:SetScript("OnClick", function(self)
+			ns.view.onlyMine = self:GetChecked() == true
+			ns.view.page = 1
+			ns.Render()
+		end)
+		local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		lbl:SetPoint("RIGHT", cb, "LEFT", -2, 0)
+		lbl:SetText("只看我会做")
+		lbl:SetTextColor(0.9, 0.9, 0.9)
+		w.filterMine = cb
+		w.filterMineLabel = lbl
+	end
+
+	-- 表头（可点击排序）
+	w.headers = w.headers or {}
+	for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "potential" }) do
+		local h = w.headers[key]
+		if not h then
+			h = CreateFrame("Button", nil, w)
+			h:SetSize(COL_W[key], 18)
+			h:SetPoint("TOPLEFT", w, "TOPLEFT", COL[key], HEADER_Y)
+			local fs = h:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+			fs:SetPoint("LEFT", h, "LEFT", 0, 0)
+			h.fs = fs
+			h.fs:SetText(SORT_LABELS[key])
+			h:SetScript("OnClick", function()
+				local view = ns.view
+				if view.sort == key then
+					view.desc = not view.desc
+				else
+					view.sort = key
+					view.desc = (key ~= "name")
+				end
+				view.page = 1
+				ns.Render()
+			end)
+			h:SetScript("OnEnter", function() h.hover = true; ns.RenderHeaders() end)
+			h:SetScript("OnLeave", function() h.hover = false; ns.RenderHeaders() end)
+			w.headers[key] = h
+		end
+	end
+	if not w.srcHeader then
+		local fs = w:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		fs:SetPoint("TOPLEFT", w, "TOPLEFT", COL.src, HEADER_Y)
+		fs:SetText("价源")
+		fs:SetTextColor(0.85, 0.85, 0.85)
+		w.srcHeader = fs
+	end
+
+	-- 数据行
+	w.rows = w.rows or {}
+	local fieldOf = { "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "potential", "src" }
+	for i = 1, ROWS_PER_PAGE do
+		local row = w.rows[i]
+		if not row then
+			row = CreateFrame("Button", nil, w)
+			row:SetPoint("TOPLEFT", w, "TOPLEFT", 8, ROW_START_Y - (i - 1) * ROW_PITCH)
+			row:SetSize(994, 22)
+			row.bg = row:CreateTexture(nil, "BACKGROUND")
+			row.bg:SetAllPoints()
+			row.bg:SetColorTexture(1, 1, 1, 0.08)
+			row.bg:Hide()
+			row.fs = {}
+			for _, key in ipairs(fieldOf) do
+				local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+				fs:SetPoint("LEFT", row, "LEFT", COL[key] - 8, 0)
+				fs:SetText("")
+				row.fs[key] = fs
+			end
+			row:SetScript("OnEnter", function(self)
+				if self.eval then
+					self.bg:Show()
+					ns.ShowRowTooltip(self, self.eval, ns._pm)
+				end
+			end)
+			row:SetScript("OnLeave", function(self)
+				self.bg:Hide()
+				GameTooltip:Hide()
+				if ns.HideRowCard then ns.HideRowCard() end
+			end)
+			w.rows[i] = row
+		end
+		-- 点击条目：拍卖行搜索产物 + 打开制作面板选中配方（0.9.2；旧行也补上脚本）
+		row:SetScript("OnClick", function(self)
+			if self.eval then ns.ClickRow(self, self.eval) end
+		end)
+	end
+
+	-- 翻页
+	if not w.prev then
+		local prev = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
+		prev:SetSize(70, 22)
+		prev:SetPoint("BOTTOMLEFT", w, "BOTTOMLEFT", 14, 14)
+		prev:SetText("上一页")
+		prev:SetScript("OnClick", function()
+			if ns.view.page > 1 then
+				ns.view.page = ns.view.page - 1
+				ns.Render()
+			end
+		end)
+		w.prev = prev
+	end
+	if not w.next then
+		local nextb = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
+		nextb:SetSize(70, 22)
+		nextb:SetPoint("BOTTOMRIGHT", w, "BOTTOMRIGHT", -14, 14)
+		nextb:SetText("下一页")
+		nextb:SetScript("OnClick", function()
+			if ns.view.page < (ns.view.pages or 1) then
+				ns.view.page = ns.view.page + 1
+				ns.Render()
+			end
+		end)
+		w.next = nextb
+	end
+	if not w.pageText then
+		local pt = w:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+		pt:SetPoint("BOTTOM", w, "BOTTOM", 0, 20)
+		pt:SetText("")
+		w.pageText = pt
+	end
+	if not w.note then
+		local note = w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+		note:SetPoint("BOTTOMLEFT", w, "BOTTOMLEFT", 14, 44)
+		note:SetPoint("BOTTOMRIGHT", w, "BOTTOMRIGHT", -14, 44)
+		note:SetJustifyH("LEFT")
+		note:SetTextColor(0.7, 0.7, 0.7)
+		note:SetText("")
+		w.note = note
+	end
+
+	w:EnableMouseWheel(true)
+	w:SetScript("OnMouseWheel", function(_, delta)
+		if delta > 0 then
+			if w.prev then w.prev:Click() end
+		else
+			if w.next then w.next:Click() end
+		end
+	end)
+
+	w:Hide()
+	return w
+end
+
+function ns.RenderHeaders()
+	local w = ns.window
+	if not w then return end
+	local view = ns.view
+	for key, h in pairs(w.headers) do
+		local fs = h and h.fs
+		if fs then
+			if view.sort == key then
+				fs:SetTextColor(1, 0.82, 0)
+			elseif h.hover then
+				fs:SetTextColor(1, 1, 1)
+			else
+				fs:SetTextColor(0.8, 0.8, 0.8)
+			end
+		end
+	end
+end
+
+local function LiveSummary(pm)
+	local tracked = cache.trackedList or {}
+	local liveN, scanN, ahN, absentN, auctN = 0, 0, 0, 0, 0
+	for _, id in ipairs(tracked) do
+		local rec = pm[id]
+		if rec then
+			if rec.src == "ah" then liveN = liveN + 1; ahN = ahN + 1
+			elseif rec.src == "scan" then liveN = liveN + 1; scanN = scanN + 1
+			elseif rec.src == "scan0" then absentN = absentN + 1
+			elseif rec.src == "auct" then auctN = auctN + 1 end
+		end
+	end
+	return liveN, #tracked, scanN, ahN, absentN, auctN
+end
+
+local function SyncCount(db)
+	local n = 0
+	for _, h in pairs(db.hist or {}) do
+		if #h > n then n = #h end
+	end
+	return n
+end
+
+function ns.Render()
+	local w = ns.window
+	if not w or not w:IsShown() then return end
+	if ns.HideRowCard then ns.HideRowCard() end
+	local d = EnsureData()
+	if not d then
+		w.sub:SetText("没有数据：在电脑上运行 skills/wuxian-craft/build_craft.py 生成 WuxianCraft_Data.lua 后重载")
+		return
+	end
+	w.MakeTabs()
+	w.filter:SetChecked(ns.view.onlyProfit == true)
+	if w.filterActive then w.filterActive:SetChecked(ns.view.onlyActive == true) end
+	if w.filterMine then w.filterMine:SetChecked(ns.view.onlyMine == true) end
+
+	local pm = BuildPriceMap()
+	UpdateHistory(pm)
+	ns._pm = pm
+	local ev = EvalAll(pm)
+	local rows, all = Filtered(ev)
+	local view = ns.view
+	local now = time()
+
+	local profName = tostring(view.prof or "")
+	for _, p in ipairs(cache.profs or {}) do
+		if p.sk == view.prof then profName = p.name end
+	end
+	local total = #all
+	local profitCount = 0
+	for _, e in ipairs(all) do
+		if (e.profit or -1) > 0 then profitCount = profitCount + 1 end
+	end
+	local liveN, trackedN, scanN, ahN = LiveSummary(pm)
+	local meta = pm.meta or {}
+	local parts = {}
+	if scanN > 0 and meta.scanT then parts[#parts + 1] = "扫描 " .. TimeHM(meta.scanT) end
+	if ahN > 0 and meta.ownT then parts[#parts + 1] = "搜索 " .. TimeHM(meta.ownT) end
+	local srcInfo = #parts > 0 and table.concat(parts, " · ") or ("咕咕 " .. tostring(d.observedCst or "?"))
+	local histN = SyncCount(GetDB())
+	w.sub:SetText(("%s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
+		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total))
+
+	for _, t in ipairs(w.tabs) do
+		local f = t and t:GetFontString()
+		if f then
+			if t.sk == view.prof then
+				f:SetTextColor(1, 0.82, 0)
+			else
+				f:SetTextColor(1, 1, 1)
+			end
+		end
+	end
+
+	local pages = math.max(1, math.ceil(#rows / ROWS_PER_PAGE))
+	if view.page > pages then view.page = pages end
+	if view.page < 1 then view.page = 1 end
+	view.pages = pages
+
+	local first = (view.page - 1) * ROWS_PER_PAGE
+	for i = 1, ROWS_PER_PAGE do
+		local row = w.rows[i]
+		local e = rows[first + i]
+		row.eval = e
+		local fs = row.fs
+		if e then
+			local r = e.r
+			local cr, cg, cb = QualityColor(r.q or 1)
+			fs.name:SetText(FitText(fs.name, r.name or "", COL.cost - COL.name - 6))
+			fs.name:SetTextColor(cr, cg, cb)
+			if e.bad then
+				fs.cost:SetText("?"); fs.cost:SetTextColor(0.85, 0.85, 0.85)
+				fs.price:SetText("?"); fs.price:SetTextColor(1, 1, 1)
+				fs.profit:SetText("?"); fs.profit:SetTextColor(RED[1], RED[2], RED[3])
+				fs.roi:SetText("?"); fs.roi:SetTextColor(RED[1], RED[2], RED[3])
+				fs.qty:SetText("?"); fs.qty:SetTextColor(0.85, 0.85, 0.85)
+			else
+				fs.cost:SetText(MoneyStr(e.cost))
+				fs.cost:SetTextColor(0.85, 0.85, 0.85)
+				fs.price:SetText(MoneyStr(e.price))
+				fs.price:SetTextColor(1, 1, 1)
+				local pr = e.profit or 0
+				local pc = pr > 0 and GREEN or RED
+				fs.profit:SetText(MoneyStr(pr))
+				fs.profit:SetTextColor(pc[1], pc[2], pc[3])
+				fs.roi:SetText(ShortPct(e.roi or 0))
+				fs.roi:SetTextColor(pc[1], pc[2], pc[3])
+				fs.qty:SetText(tostring(e.qty or 0))
+				fs.qty:SetTextColor(0.85, 0.85, 0.85)
+			end
+			fs.trend:SetText(TrendCellText(e.tr))
+			fs.trend:SetTextColor(1, 1, 1)
+			if e.active and e.active > 0 then
+				local atxt = "成" .. ShortQty(e.active)
+				if e.actDays then atxt = atxt .. " 库" .. DaysStr(e.actDays) end
+				fs.active:SetText(atxt)
+				local ac = GREY
+				if e.actDays then
+					if e.actDays <= 1 then ac = GREEN elseif e.actDays <= 3 then ac = SOFT end
+				end
+				fs.active:SetTextColor(ac[1], ac[2], ac[3])
+			elseif e.tv == 0 then
+				fs.active:SetText("无成交")
+				fs.active:SetTextColor(0.85, 0.5, 0.5)
+			else
+				fs.active:SetText("—")
+				fs.active:SetTextColor(GREY[1], GREY[2], GREY[3])
+			end
+			if e.potential and e.potential > 0 then
+				fs.potential:SetText(ShortMoney(e.potential))
+				fs.potential:SetTextColor(GOLD[1], GOLD[2], GOLD[3])
+			else
+				fs.potential:SetText("—")
+				fs.potential:SetTextColor(GREY[1], GREY[2], GREY[3])
+			end
+			local sl, sc = RowSource(e, now)
+			local scol = SRC_COLOR[sc] or GREY
+			fs.src:SetText(sl)
+			fs.src:SetTextColor(scol[1], scol[2], scol[3])
+		else
+			for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "potential", "src" }) do
+				fs[key]:SetText("")
+			end
+		end
+		if row.bg then row.bg:Hide() end
+	end
+
+	w.pageText:SetText(("第 %d / %d 页"):format(view.page, pages))
+	w.note:SetText(("排序：%s %s · 显示 %d / %d 条 · 只看活跃≥%d · 只看我会做 · 悬停看卡片 · 点条目=拍卖行搜索+制作面板"):format(
+		SORT_LABELS[view.sort] or tostring(view.sort), SortDirText(view.sort, view.desc), #rows, total, ACTIVE_RANK))
+	ns.RenderHeaders()
+end
+
+local function ToggleWindow(show)
+	local w = ns.window
+	if not w then return end
+	if show == nil then show = not w:IsShown() end
+	if show then
+		w:Show()
+		ns.Render()
+	else
+		GameTooltip:Hide()
+		if ns.HideRowCard then ns.HideRowCard() end
+		w:Hide()
+	end
+end
+ns.ToggleWindow = ToggleWindow
+
+-- ============================ 拍卖行标题栏按钮（开关窗口） ============================
+-- 窗口不会自己弹出：拍卖行标题栏有「制造利润」按钮，点一下开、再点一下关；关窗口也可以点窗口右上角 X。
+local function PositionAHButton(btn)
+	local ah = rawget(_G, "AuctionHouseFrame")
+	if type(ah) ~= "table" or not btn then return end
+	local dfBtn = rawget(_G, "DFProfAHScanButton")
+	btn:ClearAllPoints()
+	if type(dfBtn) == "table" and type(dfBtn.GetPoint) == "function" then
+		btn:SetPoint("RIGHT", dfBtn, "LEFT", -6, 0)
+	else
+		local cb = ah.CloseButton
+		if type(cb) == "table" then
+			btn:SetPoint("RIGHT", cb, "LEFT", -8, 0)
+		else
+			btn:SetPoint("TOPRIGHT", ah, "TOPRIGHT", -40, -4)
+		end
+	end
+	if btn.SetFrameLevel and ah.GetFrameLevel then
+		local lv = (ah:GetFrameLevel() or 1) + 12
+		local cb = ah.CloseButton
+		if type(cb) == "table" and cb.GetFrameLevel then lv = math.max(lv, cb:GetFrameLevel() or 0) end
+		if type(dfBtn) == "table" and dfBtn.GetFrameLevel then lv = math.max(lv, dfBtn:GetFrameLevel() or 0) end
+		pcall(btn.SetFrameLevel, btn, lv)
+	end
+end
+
+function ns.EnsureAHButton()
+	local ah = rawget(_G, "AuctionHouseFrame")
+	if type(ah) ~= "table" or type(_G.CreateFrame) ~= "function" then return nil end
+	local btn = ns.ahButton
+	if btn and btn:GetParent() ~= ah then btn = nil end
+	if not btn then
+		local ok, b = pcall(_G.CreateFrame, "Button", "WuxianCraftAHButton", ah, "UIPanelButtonTemplate")
+		if not ok or type(b) ~= "table" then return nil end
+		btn = b
+		ns.ahButton = btn
+		btn:SetSize(92, 24)
+		btn:SetText("制造利润")
+		if type(btn.SetMotionScriptsWhileDisabled) == "function" then pcall(btn.SetMotionScriptsWhileDisabled, btn, true) end
+		btn:SetScript("OnClick", function()
+			if ns.window then ToggleWindow() end
+		end)
+		btn:SetScript("OnEnter", function(self)
+			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+			GameTooltip:AddLine("制造利润")
+			GameTooltip:AddLine("已学专业制造配方的实时利润表\n点击打开 / 关闭窗口", 0.85, 0.85, 0.85, true)
+			GameTooltip:Show()
+		end)
+		btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+	end
+	PositionAHButton(btn)
+	btn:Show()
+	return btn
+end
+
+local function RefreshAHButton()
+	ns.EnsureAHButton()
+	if C_Timer and C_Timer.After then
+		-- 无限副本手册的扫描按钮可能晚一点才建好：再摆一次到它左边
+		C_Timer.After(0.6, function() pcall(ns.EnsureAHButton) end)
+	end
+end
+
+-- 屏幕右上角（小地图左侧）常驻小按钮：不打开拍卖行也能开/关窗口
+function ns.EnsureLauncher()
+	local btn = ns.launcher
+	if btn and btn.GetParent then
+		local p = btn:GetParent()
+		if p == UIParent or p == nil then return btn end
+		btn = nil
+	end
+	if not btn then
+		local ok, b = pcall(_G.CreateFrame, "Button", "WuxianCraftLauncher", UIParent, "UIPanelButtonTemplate")
+		if not ok or type(b) ~= "table" then return nil end
+		btn = b
+		ns.launcher = btn
+		btn:SetSize(30, 24)
+		btn:SetText("利")
+		btn:SetFrameStrata("MEDIUM")
+		btn:SetFrameLevel(10)
+		local mm = rawget(_G, "Minimap")
+		if type(mm) == "table" then
+			btn:SetPoint("TOPRIGHT", mm, "TOPLEFT", -2, -4)
+		else
+			btn:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -190, -8)
+		end
+		btn:RegisterForClicks("LeftButtonUp")
+		btn:SetScript("OnClick", function()
+			if ns.window then ToggleWindow() end
+		end)
+		btn:SetScript("OnEnter", function(self)
+			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+			GameTooltip:AddLine("制造利润")
+			GameTooltip:AddLine("已学专业制造配方的实时利润表\n点击打开 / 关闭窗口（也可 /zzlr）", 0.85, 0.85, 0.85, true)
+			GameTooltip:Show()
+		end)
+		btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+	end
+	return btn
+end
+
+-- ============================ 自动同步（整服扫描） ============================
+local function StopAutoTicker()
+	if ns._autoTicker then
+		ns._autoTicker:Cancel()
+		ns._autoTicker = nil
+	end
+end
+
+function ns.AutoSyncNow(manual)
+	local S = GetScanner()
+	if not S or type(S.StartScan) ~= "function" then return false, "no_scanner" end
+	-- 拍卖行没开就不触发（ReplicateItems 要拍卖行开着才有回包；否则白白占掉无限副本手册的冷却）
+	local ah = rawget(_G, "AuctionHouseFrame")
+	if not (type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown()) then
+		return false, "ah_closed"
+	end
+	if type(S.CanStartScan) == "function" then
+		local ok, why, left = S.CanStartScan()
+		if not ok then return false, why or "cannot" end
+	end
+	if not manual then
+		local st = type(S.FullScanStatus) == "function" and S.FullScanStatus() or nil
+		local obsT = type(st) == "table" and tonumber(st.observedAt) or nil
+		if obsT and (time() - obsT) < AUTO_SYNC_AGE then return false, "fresh" end
+	end
+	local ok, res = pcall(S.StartScan)
+	if ok and res ~= false then
+		Print(manual and "开始同步最新行情（整服扫描）…" or "拍卖行已开：自动同步最新行情（整服扫描）…")
+		return true
+	end
+	return false, ok and tostring(res) or "error"
+end
+
+local function StartAutoTicker()
+	if ns._autoTicker then return end
+	ns._autoTicker = C_Timer.NewTicker(AUTO_TICK, function()
+		local ah = rawget(_G, "AuctionHouseFrame")
+		if not (type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown()) then
+			StopAutoTicker()
+			return
+		end
+		ns.AutoSyncNow(false)
+	end)
+end
+
+-- 扫描快照变化 / 打开时：记录历史（窗口没开也记），开着就重画
+function ns.OnScanData(pm)
+	local d = EnsureData()
+	if not d then return end
+	pm = pm or BuildPriceMap()
+	UpdateHistory(pm)
+	ns._pm = pm
+	if ns.window and ns.window:IsShown() then ns.ScheduleRender(0.4) end
+end
+
+local function HookScanner()
+	EnsureData()
+	local S = GetScanner()
+	if S and type(S.OnChanged) == "function" and not ns._dfHooked then
+		local ok = pcall(S.OnChanged, function() ns.OnScanData() end)
+		if ok then ns._dfHooked = true end
+	end
+end
+
+-- ============================ 斜杠命令 ============================
+SLASH_WUXIANCRAFT1 = "/wuxiancraft"
+SLASH_WUXIANCRAFT2 = "/zzlr"
+SlashCmdList["WUXIANCRAFT"] = function(msg)
+	msg = string.match(msg or "", "^%s*(.-)%s*$")
+	local cmd = string.lower(msg or "")
+	if cmd == "" or cmd == "show" then
+		ToggleWindow()
+	elseif cmd == "status" or cmd == "数据" then
+		local d = EnsureData()
+		if d then
+			local pm = BuildPriceMap()
+			UpdateHistory(pm)
+			local liveN, trackedN, scanN, ahN, absentN, auctN = LiveSummary(pm)
+			local ev = EvalAll(pm)
+			local pos = 0
+			for _, e in ipairs(ev) do
+				if (e.profit or -1) > 0 then pos = pos + 1 end
+			end
+			local meta = pm.meta or {}
+			Print(("关注物品 %d 种 · 实时价 %d（扫描 %d / 搜索 %d）· 无挂单 %d · Auctionator %d · 剩咕咕 %d"):format(
+				trackedN, liveN, scanN, ahN, absentN, auctN, trackedN - liveN - absentN - auctN))
+			Print(("整服扫描 %s · 你搜索记录 %s · 咕咕快照 %s · 同步记录 %d/%d 次 · 配方 %d 条（盈利 %d）"):format(
+				meta.scanT and AgeStr(meta.scanT) or "无", meta.ownT and AgeStr(meta.ownT) or "无",
+				tostring(d.observedCst or "?"), SyncCount(GetDB()), HIST_MAX, #ev, pos))
+			local tvN, tvZero, actN = 0, 0, 0
+			for _, id in ipairs(cache.trackedList or {}) do
+				local it = d.items[id]
+				if it then
+					if it.tv ~= nil then tvN = tvN + 1 end
+					if it.tv == 0 then tvZero = tvZero + 1 end
+					if (it.tr or 0) >= ACTIVE_RANK then actN = actN + 1 end
+				end
+			end
+			Print(("咕咕活跃：排名≥%d 的 %d/%d 种 · 已抓成交额 %d 种（无成交 %d）· 可点表头「活跃」「日利潜」排序"):format(
+				ACTIVE_RANK, actN, #(cache.trackedList or {}), tvN, tvZero))
+			local kp, kstr = {}, {}
+			for _, e in ipairs(ev) do
+				local sk = e.r.sk
+				local b = kp[sk] or { 0, 0 }
+				b[2] = b[2] + 1
+				if e.known then b[1] = b[1] + 1 end
+				kp[sk] = b
+			end
+			for _, p in ipairs(cache.profs or {}) do
+				local b = kp[p.sk]
+				if b then kstr[#kstr + 1] = ("%s %d/%d"):format(p.name, b[1], b[2]) end
+			end
+			Print(("只看我会做的：已学配方 %s 条（按配方法术 IsPlayerSpell 判定；勾顶部「只看我会做」）"):format(table.concat(kstr, " · ")))
+		else
+			Print("没有数据：先在电脑上运行 skills/wuxian-craft/build_craft.py")
+		end
+	elseif cmd == "sync" or cmd == "同步" then
+		local ok, why = ns.AutoSyncNow(true)
+		if not ok then
+			local reasons = { cooldown = "冷却中（无限副本手册限 15 分钟一次）", inProgress = "正在扫描中",
+				no_scanner = "没有无限副本手册扫描器", fresh = "已经是最新", unavailable = "扫描接口不可用",
+				ah_closed = "拍卖行要先打开（开着拍卖行才能扫描）", buffer = "拍卖行缓存还没好" }
+			Print("没能开始同步：" .. (reasons[why] or tostring(why)))
+		end
+	else
+		Print("用法：点拍卖行标题栏「制造利润」按钮或 /zzlr 开关窗口 · /zzlr 数据 看实时价/同步记录 · /zzlr 同步 立即整服扫描（拍卖行要开着）")
+	end
+end
+
+-- ============================ 给 Agent 的入口 ============================
+WB:Expose("toggle", function()
+	ToggleWindow()
+	return { shown = ns.window:IsShown() }
+end, "开关制造利润窗口，返回现在开着没有")
+
+WB:Expose("report", function()
+	local d = EnsureData()
+	if not d then return { data = false } end
+	local pm = BuildPriceMap()
+	UpdateHistory(pm)
+	local ev = EvalAll(pm)
+	local rows = Filtered(ev)
+	local out = { data = true, observed = d.observedCst, total = #rows, prof = ns.view.prof, sort = ns.view.sort,
+		hist = SyncCount(GetDB()), top = {} }
+	for i, e in ipairs(rows) do
+		if i > 10 then break end
+		local r = e.r
+		local sl = RowSource(e, time())
+		out.top[i] = { item = r.item, name = r.name, cost = e.cost, price = e.price, profit = e.profit,
+			roi = e.roi, qty = e.qty, spec = r.spec, src = sl,
+			live = e.live, absent = e.absent, auct = e.auct, gg = e.gg, total = e.total,
+			rank = e.rank, tv = e.tv, du = e.du, actDays = e.actDays, pot = e.pot, sp = e.sp, known = e.known,
+			priceChg = e.tr and e.tr.priceChg or nil, qtyChg = e.tr and e.tr.qtyChg or nil }
+	end
+	return out
+end, "制造利润摘要：当前专业/排序下的前 10 条（实时价重算后的成本/售价/净利润/利润率/价源/趋势）")
+
+WB:Expose("live", function()
+	local d = EnsureData()
+	if not d then return { data = false } end
+	local pm = BuildPriceMap()
+	UpdateHistory(pm)
+	local liveN, trackedN, scanN, ahN, absentN, auctN = LiveSummary(pm)
+	local meta = pm.meta or {}
+	local S = GetScanner()
+	local db = GetDB()
+	local histItems, histMax = 0, 0
+	for id, h in pairs(db.hist or {}) do
+		if ns.tracked and ns.tracked[id] then
+			histItems = histItems + 1
+			if #h > histMax then histMax = #h end
+		end
+	end
+	local actRank, tvKnown, tvZero = 0, 0, 0
+	for id, it in pairs(d.items or {}) do
+		if ns.tracked and ns.tracked[id] then
+			if (it.tr or 0) >= ACTIVE_RANK then actRank = actRank + 1 end
+			if it.tv ~= nil then tvKnown = tvKnown + 1 end
+			if it.tv == 0 then tvZero = tvZero + 1 end
+		end
+	end
+	local knownN, totalN = 0, 0
+	for _, r in ipairs(d.rows or {}) do
+		totalN = totalN + 1
+		local sp = tonumber(r.sp) or 0
+		if sp == 0 or IsPlayerSpell(sp) then knownN = knownN + 1 end
+	end
+	return {
+		data = true, tracked = trackedN, live = liveN, scan = scanN, ah = ahN, absent = absentN, auct = auctN,
+		gg = trackedN - liveN - absentN - auctN,
+		scanT = meta.scanT, ownT = meta.ownT, observed = d.observedCst,
+		scanner = S ~= nil, auctionator = GetAuctionatorDB() ~= nil,
+		ownCount = (function() local n = 0 for _ in pairs(db.live or {}) do n = n + 1 end return n end)(),
+		histItems = histItems, histMax = histMax, histMaxAllowed = HIST_MAX,
+		activeRank = actRank, activeRankMin = ACTIVE_RANK, tvKnown = tvKnown, tvZero = tvZero,
+		mineKnown = knownN, mineTotal = totalN,
+	}
+end, "实时价覆盖情况：关注物品数、实时/扫描/搜索/无挂单/咕咕数量、同步历史次数与时间、咕咕活跃数据覆盖")
+
+WB:Expose("sync", function()
+	local ok, why = ns.AutoSyncNow(true)
+	return { started = ok, reason = why or "", now = time() }
+end, "立即开始一次整服行情扫描（无限副本手册；限冷却，拍卖行需要开着）")
+
+WB:Expose("trend", function(args)
+	local id = type(args) == "table" and tonumber(args.item) or nil
+	if not id then return { ok = false, why = "need args.item (item id)" } end
+	local db = GetDB()
+	local h = (db.hist and db.hist[id]) or {}
+	local out = { ok = true, item = id, name = ItemName(id), count = #h, hist = {} }
+	for i = 1, #h do
+		out.hist[i] = { t = h[i].t, p = h[i].p, q = h[i].q }
+	end
+	local tr = TrendOf(id)
+	if tr then
+		out.trend = { n = tr.n, priceChg = tr.priceChg, qtyChg = tr.qtyChg, priceVsAvg = tr.priceVsAvg,
+			qtyVsAvg = tr.qtyVsAvg, avgP = tr.avgP, avgQ = tr.avgQ, pmin = tr.pmin, pmax = tr.pmax,
+			ups = tr.ups, downs = tr.downs }
+	end
+	return out
+end, "某个物品的同步历史（最近最多 11 次：时间/最低价/在售量）与趋势（较上次、较前 10 次均值）")
+
+WB:Expose("active", function(args)
+	local d = EnsureData()
+	if not d then return { data = false } end
+	local pm = BuildPriceMap()
+	UpdateHistory(pm)
+	local ev = EvalAll(pm)
+	local minRank = type(args) == "table" and tonumber(args.minRank) or 0
+	local prof = type(args) == "table" and tonumber(args.prof) or nil
+	local mine = type(args) == "table" and args.mine and true or false
+	local limit = type(args) == "table" and tonumber(args.limit) or 15
+	local list = {}
+	for _, e in ipairs(ev) do
+		if (e.profit or -1) > 0 and (e.rank or 0) >= minRank and (not prof or e.r.sk == prof)
+			and ((not mine) or e.known) then
+			list[#list + 1] = e
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.potential == b.potential then return (a.profit or 0) > (b.profit or 0) end
+		return a.potential > b.potential
+	end)
+	local out = { data = true, total = #list, minRank = minRank, top = {} }
+	for i, e in ipairs(list) do
+		if i > limit then break end
+		out.top[i] = { item = e.r.item, name = e.r.name, prof = e.r.sk, spec = e.r.spec,
+			profit = e.profit, roi = e.roi, price = e.price, cost = e.cost, qty = e.qty,
+			rank = e.rank, tv = e.tv, du = e.du, actDays = e.actDays, pot = e.pot, known = e.known }
+	end
+	return out
+end, "按日利潜（单件利润×咕咕日成交量估）排的活跃盈利配方 args: {minRank, prof, mine, limit}")
+
+-- ============================ 渲染调度 ============================
+function ns.ScheduleRender(delay)
+	if ns._renderPend then return end
+	ns._renderPend = true
+	C_Timer.After(delay or 0.3, function()
+		ns._renderPend = nil
+		local w = ns.window
+		if w and w:IsShown() then ns.Render() end
+	end)
+end
+
+-- ============================ 事件与热加载 ============================
+local events = ns.events or CreateFrame("Frame")
+ns.events = events
+events:UnregisterAllEvents()
+events:RegisterEvent("ADDON_LOADED")
+events:RegisterEvent("PLAYER_LOGIN")
+events:RegisterEvent("AUCTION_HOUSE_SHOW")
+events:RegisterEvent("AUCTION_HOUSE_CLOSED")
+events:RegisterEvent("COMMODITY_SEARCH_RESULTS_UPDATED")
+events:RegisterEvent("COMMODITY_SEARCH_RESULTS_ADDED")
+events:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
+events:RegisterEvent("ITEM_SEARCH_RESULTS_ADDED")
+events:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
+events:SetScript("OnEvent", function(_, event, arg1)
+	if event == "ADDON_LOADED" then
+		if arg1 == addonName then
+			WuxianCraftDB = WuxianCraftDB or {}
+			WuxianCraftDB.live = WuxianCraftDB.live or {}
+			WuxianCraftDB.hist = WuxianCraftDB.hist or {}
+			ns.db = WuxianCraftDB
+			-- 清理超过 7 天的搜索记录
+			local now = time()
+			for id, o in pairs(ns.db.live) do
+				if type(o) ~= "table" or not o.t or (now - o.t) > 7 * 86400 then ns.db.live[id] = nil end
+			end
+		end
+		HookScanner()
+		ns.OnScanData()
+	elseif event == "PLAYER_LOGIN" then
+		HookScanner()
+		local d = EnsureData()
+		if d then
+			ns.OnScanData()
+			local ah = rawget(_G, "AuctionHouseFrame")
+			if type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown() then
+				RefreshAHButton()
+				StartAutoTicker()
+				ns.AutoSyncNow(false)
+			end
+			Print(("已加载 · %d 条配方（兜底咕咕 %s）· 实时价取 无限副本手册扫描 / 拍卖行搜索 / Auctionator，打开拍卖行自动同步并记录趋势。输入 /zzlr 或点拍卖行标题栏「制造利润」按钮开窗口"):format(
+				#d.rows, tostring(d.observedCst or "?")))
+			WB:Emit("login", { rows = #d.rows })
+		else
+			Print("已加载：没有数据文件 WuxianCraft_Data.lua，先运行 skills/wuxian-craft/build_craft.py")
+		end
+	elseif event == "AUCTION_HOUSE_SHOW" then
+		RefreshAHButton()
+		StartAutoTicker()
+		ns.AutoSyncNow(false)
+		ns.ScheduleRender(0.5)
+	elseif event == "AUCTION_HOUSE_CLOSED" then
+		GameTooltip:Hide()
+		StopAutoTicker()
+		ns.ScheduleRender(0.5)
+	elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "COMMODITY_SEARCH_RESULTS_ADDED" then
+		if type(arg1) == "number" and ns.tracked and ns.tracked[arg1] then
+			CaptureCommodity(arg1)
+			ns.ScheduleRender(0.3)
+		end
+	elseif event == "ITEM_SEARCH_RESULTS_UPDATED" or event == "ITEM_SEARCH_RESULTS_ADDED" then
+		if type(arg1) == "table" and ns.tracked and ns.tracked[tonumber(arg1.itemID) or -1] then
+			CaptureItemKey(arg1)
+			ns.ScheduleRender(0.3)
+		end
+	elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
+		ns.ScheduleRender(2.0)
+	end
+end)
+
+ns.window = MakeWindow()
+ns.EnsureLauncher()
+
+function ns.OnUnload()
+	StopAutoTicker()
+	if ns.window then ns.window:Hide() end
+	return { view = ns.view, db = ns.db }
+end
+
+function ns.OnReload(state)
+	if type(WuxianCraftDB) ~= "table" then
+		WuxianCraftDB = (state and type(state.db) == "table") and state.db or {}
+	end
+	ns.db = WuxianCraftDB
+	ns.db.live = ns.db.live or {}
+	ns.db.hist = ns.db.hist or {}
+	if state and state.view then ns.view = state.view end
+	cache.data = nil
+	ns._dfHooked = nil
+	ns.EnsureLauncher()
+	HookScanner()
+	pcall(ns.OnScanData)
+	local ah = rawget(_G, "AuctionHouseFrame")
+	if type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown() then
+		RefreshAHButton()
+		StartAutoTicker()
+		ns.AutoSyncNow(false)
+	end
+	Print("已热加载")
+end

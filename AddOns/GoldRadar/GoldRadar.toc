@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: 物价雷达
+## Notes: 关注清单物价扫描器：打开拍卖行时自动逐个查询清单商品，记录最低单价历史，标红低价扫货机会
+## Author: 
+## Version: 0.1.0
+## SavedVariables: GoldRadarDB
+## OptionalDeps: WoWBridge
+## X-Made-With: 无限工坊
+
+GoldRadar.lua

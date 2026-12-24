@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: 无限行情
+## Notes: 全服拍卖行行情：鼠标提示显示 现价/7日参考中位价/在售量/24h涨跌 + 捡漏·涨幅·跌幅·制造利润·冲级成本榜
+## Author: 魔兽世界插件大师
+## Version: 0.2.0
+## SavedVariables: WuxianMarketDB
+## OptionalDeps: WoWBridge
+## X-Made-With: 无限工坊
+
+WuxianMarket_Data.lua
+WuxianMarket.lua
