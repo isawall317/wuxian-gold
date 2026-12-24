@@ -1,11 +1,11 @@
--- 无限千金（WuxianCraft）0.9.6
+-- 无限千金（WuxianCraft）0.9.7
 -- 数据：WuxianCraft_Data.lua（配方结构 + 物品表咕咕兜底价 + 咕咕成交活跃数据，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低）：
 --   1) 你在拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
 --   2) 无限副本手册 的整服扫描快照（DF_NS.ProfAuctionScanner，打开拍卖行自动触发扫描，全服实时价）
 --   3) Auctionator 本地价格库（你扫过的价）
 --   4) 咕咕快照（只在上面都没有时兜底，界面标“咕咕”）
--- 自动同步：打开拍卖行时若快照超过 AUTO_SYNC_AGE 秒就自动开一次整服扫描；拍卖行开着期间每 AUTO_TICK 秒
+-- 自动同步：打开拍卖行后等待 AUTO_OPEN_DELAY 秒，若快照超过 AUTO_SYNC_AGE 秒就自动开一次整服扫描；拍卖行开着期间每 AUTO_TICK 秒
 --           检查一次（受无限副本手册 15 分钟冷却限制）。每次新快照对关注物品（配方产物+材料）记一条历史
 --           {时间, 最低价, 在售量}，保留最新 + 前 10 次共 HIST_MAX 条，用来算趋势（价/量 较上次、较前 10 次均值）。
 -- 活跃度（0.4.0）：物品表里的 tr=咕咕流动性排名(0-100)、tv=咕咕24h成交额(铜，fetch_turnover.py 抓的 turnover 接口)。
@@ -172,11 +172,17 @@ local SOFT = { 0.78, 0.95, 0.55 }
 local cache = ns.cache or {}
 ns.cache = cache
 ns.tracked = ns.tracked or {}
+-- 价格表与配方评估只保留一份，直到搜索/扫描/复制行情数据变化才重算。
+cache.priceMap = nil
+cache.evalMap = nil
+cache.eval = nil
 
 local PROF_ORDER = { 171, 165, 197, 164, 202, 333, 185, 129, 40, 186, 182, 393, 356, 3012 }  -- 全部专业（制造在前，采集/次要/理解在后）
 local OWN_MAX_AGE = 24 * 3600       -- 自己搜索捕获超过 24 小时就不再用
 local HIST_MAX = 11                 -- 最新 1 次 + 前面 10 次
 local AUTO_SYNC_AGE = 300           -- 打开拍卖行时，快照比这更旧就自动扫一次（实际受无限副本手册冷却限制）
+local AUTO_OPEN_DELAY = 3          -- 打开拍卖行后等界面稳定再自动同步，避免与开框同帧叠重活
+local SCAN_DATA_DELAY = 0.75       -- 扫描器的多次变化通知合并成一次价格重算/记历史
 local AUTO_TICK = 60                -- 拍卖行开着时每 60 秒检查一次
 local ACTIVE_RANK = 90              -- 「只看活跃」：咕咕流动性排名 ≥ 90
 local CONSERVATIVE_UNDERCUT = 0.95  -- 让价 5%：不假设永远卖在最低挂单价
@@ -313,6 +319,12 @@ local function GetDB()
 	return db
 end
 
+local function InvalidatePrices()
+	cache.priceMap = nil
+	cache.evalMap = nil
+	cache.eval = nil
+end
+
 -- p2 是该搜索时刻实际观测到的次低挂单，不用外部 7 日参考价冒充。
 local function RecordLive(id, p, q, p2)
 	if not (p and p > 0) then return end
@@ -325,6 +337,7 @@ local function RecordLive(id, p, q, p2)
 	end
 	rec.p, rec.q, rec.t = p, q or 0, time()
 	rec.p2 = (p2 and p2 > 0) and p2 or nil
+	InvalidatePrices()
 end
 
 local function CaptureCommodity(itemID)
@@ -375,7 +388,7 @@ local function CaptureItemKey(itemKey)
 	if best then RecordLive(id, best, qty, second) end
 end
 
--- 为所有关注物品算一份价格表（每次 Render 重算；数据量 ~500 种，很快）
+-- 为所有关注物品算一份价格表（由 GetPriceMap 缓存；行情变化时才重建）
 local function BuildPriceMap()
 	local d = cache.data
 	local pm = { meta = {}, df = {} }
@@ -459,6 +472,16 @@ local function BuildPriceMap()
 	return pm
 end
 
+-- 价格来源没变时复用同一份表：排序/翻页/重复渲染不再逐物品查询扫描器与 Auctionator。
+local function GetPriceMap()
+	if not cache.priceMap then
+		cache.priceMap = BuildPriceMap()
+		cache.evalMap = nil
+		cache.eval = nil
+	end
+	return cache.priceMap
+end
+
 -- 把整服扫描快照记入每个关注物品的历史（最新 + 前 10 次，HIST_MAX 条）
 local function UpdateHistory(pm)
 	local db = GetDB()
@@ -487,6 +510,16 @@ local function UpdateHistory(pm)
 				end
 			end
 		end
+	end
+	return changed
+end
+
+-- 历史有新增/修正时让配方评估失效；价格表本身不变。
+local function RecordHistory(pm)
+	local changed = UpdateHistory(pm)
+	if changed then
+		cache.evalMap = nil
+		cache.eval = nil
 	end
 	return changed
 end
@@ -732,6 +765,26 @@ end
 -- 纯计算入口供热加载后的离屏验证使用；不会打开窗口、搜索拍卖行或触发制作面板。
 ns.EvalAll = EvalAll
 ns.BuildPriceMap = BuildPriceMap
+
+-- 同一份价格表只评估全部配方一次；价格表或历史变化后 cache.evalMap 会被清掉。
+local function GetEval(pm)
+	local rebuild = cache.evalMap ~= pm or not cache.eval
+	if not rebuild then
+		-- 学会/遗忘配方不依赖行情事件；known 也参与保守日利与试单计算，变化时必须整体重估。
+		for _, e in ipairs(cache.eval) do
+			local known = (e.sp == 0) or (IsPlayerSpell(e.sp) and true or false)
+			if e.known ~= known then
+				rebuild = true
+				break
+			end
+		end
+	end
+	if rebuild then
+		cache.eval = EvalAll(pm)
+		cache.evalMap = pm
+	end
+	return cache.eval
+end
 
 local function RowSource(e, now)
 	if e.bad then return "无价", "gg" end
@@ -1960,10 +2013,10 @@ function ns.Render()
 	if w.filterTrial then w.filterTrial:SetChecked(ns.view.onlyTrial == true) end
 	if w.filterMine then w.filterMine:SetChecked(ns.view.onlyMine == true) end
 
-	local pm = BuildPriceMap()
-	UpdateHistory(pm)
+	local pm = GetPriceMap()
+	RecordHistory(pm)
 	ns._pm = pm
-	local ev = EvalAll(pm)
+	local ev = GetEval(pm)
 	local rows, all = Filtered(ev)
 	local view = ns.view
 	local now = time()
@@ -2294,6 +2347,25 @@ function ns.AutoSyncNow(manual)
 	return false, ok and tostring(res) or "error"
 end
 
+local function CancelAutoSync()
+	if ns._autoSyncTimer then
+		ns._autoSyncTimer:Cancel()
+		ns._autoSyncTimer = nil
+	end
+end
+
+-- 自动同步不是开框必需动作：等拍卖行界面稳定后再发整服扫描请求；手动同步仍立即执行。
+local function ScheduleAutoSync()
+	CancelAutoSync()
+	ns._autoSyncTimer = C_Timer.After(AUTO_OPEN_DELAY, function()
+		ns._autoSyncTimer = nil
+		local ah = rawget(_G, "AuctionHouseFrame")
+		if type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown() then
+			ns.AutoSyncNow(false)
+		end
+	end)
+end
+
 local function StartAutoTicker()
 	if ns._autoTicker then return end
 	ns._autoTicker = C_Timer.NewTicker(AUTO_TICK, function()
@@ -2310,17 +2382,30 @@ end
 function ns.OnScanData(pm)
 	local d = EnsureData()
 	if not d then return end
-	pm = pm or BuildPriceMap()
-	UpdateHistory(pm)
+	pm = pm or GetPriceMap()
+	cache.priceMap = pm
+	cache.evalMap = nil
+	cache.eval = nil
+	RecordHistory(pm)
 	ns._pm = pm
 	if ns.window and ns.window:IsShown() then ns.ScheduleRender(0.4) end
+end
+
+-- 扫描器可能在同一轮连续通知多次：合并成一次延后的价格重算/记历史。
+function ns.ScheduleScanData(delay)
+	if ns._scanDataTimer then ns._scanDataTimer:Cancel() end
+	ns._scanDataTimer = C_Timer.After(delay or SCAN_DATA_DELAY, function()
+		ns._scanDataTimer = nil
+		InvalidatePrices()
+		ns.OnScanData()
+	end)
 end
 
 local function HookScanner()
 	EnsureData()
 	local S = GetScanner()
 	if S and type(S.OnChanged) == "function" and not ns._dfHooked then
-		local ok = pcall(S.OnChanged, function() ns.OnScanData() end)
+		local ok = pcall(S.OnChanged, function() ns.ScheduleScanData() end)
 		if ok then ns._dfHooked = true end
 	end
 end
@@ -2336,10 +2421,10 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 	elseif cmd == "status" or cmd == "数据" then
 		local d = EnsureData()
 		if d then
-			local pm = BuildPriceMap()
-			UpdateHistory(pm)
+			local pm = GetPriceMap()
+			RecordHistory(pm)
 			local liveN, trackedN, scanN, ahN, absentN, auctN = LiveSummary(pm)
-			local ev = EvalAll(pm)
+			local ev = GetEval(pm)
 			local pos = 0
 			for _, e in ipairs(ev) do
 				if (e.profit or -1) > 0 then pos = pos + 1 end
@@ -2399,9 +2484,9 @@ end, "开关无限千金窗口，返回现在开着没有")
 WB:Expose("report", function()
 	local d = EnsureData()
 	if not d then return { data = false } end
-	local pm = BuildPriceMap()
-	UpdateHistory(pm)
-	local ev = EvalAll(pm)
+	local pm = GetPriceMap()
+	RecordHistory(pm)
+	local ev = GetEval(pm)
 	local rows = Filtered(ev)
 	local out = { data = true, observed = d.observedCst, total = #rows, prof = ns.view.prof, sort = ns.view.sort,
 		hist = SyncCount(GetDB()), top = {} }
@@ -2426,8 +2511,8 @@ end, "无限千金摘要：当前专业/排序下的前 10 条（实时价重算
 WB:Expose("live", function()
 	local d = EnsureData()
 	if not d then return { data = false } end
-	local pm = BuildPriceMap()
-	UpdateHistory(pm)
+	local pm = GetPriceMap()
+	RecordHistory(pm)
 	local liveN, trackedN, scanN, ahN, absentN, auctN = LiveSummary(pm)
 	local meta = pm.meta or {}
 	local S = GetScanner()
@@ -2500,9 +2585,9 @@ end, "某个物品的同步历史（最近最多 11 次：时间/最低价/在�
 WB:Expose("active", function(args)
 	local d = EnsureData()
 	if not d then return { data = false } end
-	local pm = BuildPriceMap()
-	UpdateHistory(pm)
-	local ev = EvalAll(pm)
+	local pm = GetPriceMap()
+	RecordHistory(pm)
+	local ev = GetEval(pm)
 	local minRank = type(args) == "table" and tonumber(args.minRank) or 0
 	local prof = type(args) == "table" and tonumber(args.prof) or nil
 	local mine = type(args) == "table" and args.mine and true or false
@@ -2605,7 +2690,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
 			if type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown() then
 				RefreshAHButton()
 				StartAutoTicker()
-				ns.AutoSyncNow(false)
+				ScheduleAutoSync()
 			end
 			Print(("已加载 · %d 条配方（兜底咕咕 %s）· 实时价取 无限副本手册扫描 / 拍卖行搜索 / Auctionator，打开拍卖行自动同步并记录趋势。输入 /zzlr 或点拍卖行标题栏「无限千金」按钮开窗口"):format(
 				#d.rows, tostring(d.observedCst or "?")))
@@ -2616,11 +2701,12 @@ events:SetScript("OnEvent", function(_, event, arg1)
 	elseif event == "AUCTION_HOUSE_SHOW" then
 		RefreshAHButton()
 		StartAutoTicker()
-		ns.AutoSyncNow(false)
+		ScheduleAutoSync()
 		ns.ScheduleRender(0.5)
 	elseif event == "AUCTION_HOUSE_CLOSED" then
 		GameTooltip:Hide()
 		StopAutoTicker()
+		CancelAutoSync()
 		ns.ScheduleRender(0.5)
 	elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "COMMODITY_SEARCH_RESULTS_ADDED" then
 		if type(arg1) == "number" and ns.tracked and ns.tracked[arg1] then
@@ -2633,6 +2719,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
 			ns.ScheduleRender(0.3)
 		end
 	elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
+		InvalidatePrices()
 		ns.ScheduleRender(2.0)
 	end
 end)
@@ -2642,6 +2729,11 @@ ns.EnsureLauncher()
 
 function ns.OnUnload()
 	StopAutoTicker()
+	CancelAutoSync()
+	if ns._scanDataTimer then
+		ns._scanDataTimer:Cancel()
+		ns._scanDataTimer = nil
+	end
 	if ns.window then ns.window:Hide() end
 	return { view = ns.view, db = ns.db }
 end
@@ -2655,6 +2747,7 @@ function ns.OnReload(state)
 	ns.db.hist = ns.db.hist or {}
 	if state and state.view then ns.view = state.view end
 	cache.data = nil
+	InvalidatePrices()
 	ns._dfHooked = nil
 	ns.EnsureLauncher()
 	HookScanner()
@@ -2663,7 +2756,7 @@ function ns.OnReload(state)
 	if type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown() then
 		RefreshAHButton()
 		StartAutoTicker()
-		ns.AutoSyncNow(false)
+		-- 热加载只是开发动作，不主动占用扫描冷却；正常开拍卖行/登录与 60 秒 ticker 仍会自动同步。
 	end
 	Print("已热加载")
 end
