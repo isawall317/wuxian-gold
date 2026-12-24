@@ -1,6 +1,10 @@
 # 无限千金（WuxianGold）
 
+[![ci](https://github.com/isawall317/wuxian-gold/actions/workflows/ci.yml/badge.svg)](https://github.com/isawall317/wuxian-gold/actions/workflows/ci.yml)
+
 《魔兽世界：无限》国服 `D:\World of Warcraft\_forever_` 自研插件与行情/配方数据脚本。
+
+协作流程（`main` 稳定、特性走分支 + PR）见 [CONTRIBUTING.md](CONTRIBUTING.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
 
@@ -14,6 +18,7 @@ skills/
   wuxian-market/ 行情同步：sync_market.py（咕咕交易所 / 千岛，生成 WuxianMarket_Data.lua）
 tools/
   sync_addons.py 在仓库 AddOns/ 与游戏 Interface/AddOns 之间复制文件
+  check_repo.py  静态检查（toc 文件齐全、Python 可编译、JSON 可解析；CI 同款）
 ```
 
 `AddOns/` 里是插件本体（`.toc` + Lua + 生成的数据 Lua）；`skills/*/data/` 是脚本的输入/输出 JSON。
