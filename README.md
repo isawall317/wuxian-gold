@@ -4,13 +4,13 @@
 
 《魔兽世界：无限》国服 `D:\World of Warcraft\_forever_` 自研插件与行情/配方数据脚本。
 
-协作流程（`main` 稳定、特性走分支 + PR）见 [CONTRIBUTING.md](CONTRIBUTING.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+协作流程（Issue 记 bug/需求 → 分支 → PR `Closes #n`）见 [CONTRIBUTING.md](CONTRIBUTING.md)，问题与需求请开 [Issues](https://github.com/isawall317/wuxian-gold/issues)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
 
 ```
 AddOns/
-  WuxianCraft/   无限千金（0.9.4）—— 14 专业制造利润表、实时价、趋势、点击条目搜拍卖行并选中配方
+  WuxianCraft/   无限千金（0.9.5）—— 14 专业制造利润表、实时价、趋势、点击条目搜拍卖行并选中配方、小地图圆环金币按钮
   WuxianMarket/  无限行情（0.2.0）—— 全服行情浏览
   GoldRadar/     物价雷达（0.1.0）—— 拍卖行扫描
 skills/
