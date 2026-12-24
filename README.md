@@ -6,11 +6,11 @@
 
 ```
 AddOns/
-  WuxianCraft/   制造利润（0.9.3）—— 14 专业制造利润表、实时价、趋势、点击条目搜拍卖行并选中配方
+  WuxianCraft/   无限千金（0.9.4）—— 14 专业制造利润表、实时价、趋势、点击条目搜拍卖行并选中配方
   WuxianMarket/  无限行情（0.2.0）—— 全服行情浏览
   GoldRadar/     物价雷达（0.1.0）—— 拍卖行扫描
 skills/
-  wuxian-craft/  制造利润数据流水线：build_craft.py（生成 WuxianCraft_Data.lua）、fetch_turnover.py
+  wuxian-craft/  无限千金数据流水线：build_craft.py（生成 WuxianCraft_Data.lua）、fetch_turnover.py
   wuxian-market/ 行情同步：sync_market.py（咕咕交易所 / 千岛，生成 WuxianMarket_Data.lua）
 tools/
   sync_addons.py 在仓库 AddOns/ 与游戏 Interface/AddOns 之间复制文件
@@ -33,7 +33,7 @@ tools/
 python skills/wuxian-market/sync_market.py --max-pages 20
 python skills/wuxian-market/sync_market.py --cache-only          # 只用缓存重建输出
 
-# 制造利润：用 recipes.json + market.json + turnover_cache.json 生成数据 Lua
+# 无限千金：用 recipes.json + market.json + turnover_cache.json 生成数据 Lua
 python skills/wuxian-craft/build_craft.py
 # 咕咕 24h 成交活跃度（抓取较慢，有缓存）
 python skills/wuxian-craft/fetch_turnover.py --max 100

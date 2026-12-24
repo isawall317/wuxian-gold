@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""为“已学专业”的制造配方生成 WuxianCraft（制造利润）插件的数据文件。
+"""为“已学专业”的制造配方生成 WuxianCraft（无限千金）插件的数据文件。
 
 数据源：
   - 配方/材料：无限图鉴 https://wuxianwow.com/data/page/recipes.json（2596 条配方）
@@ -304,7 +304,7 @@ def write_lua(data, addons_dir):
     items = data["items"]
     rows = data["rows"]
     w = []
-    w.append("-- 制造利润 · 数据（自动生成，请勿手改）")
+    w.append("-- 无限千金 · 数据（自动生成，请勿手改）")
     w.append("-- 生成于 %s (UTC+8) · 兜底行情（咕咕快照）%s · 来源: 无限图鉴配方 + 咕咕交易所" % (
         data["generatedCst"], data["observedCst"]))
     w.append("-- 已排除无行情配方 %s" % json.dumps(data["excluded"], ensure_ascii=False))
