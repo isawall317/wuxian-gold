@@ -1,6 +1,14 @@
 # 协作与发布流程（无限千金 / WuxianGold）
 
-目标：`main` 始终是可安装、经验证的稳定版；所有新特性、修复、数据/脚本改动都走**分支 → PR → 合入**。
+目标：`main` 始终是可安装、经验证的稳定版；所有新特性、修复、数据/脚本改动都走 **Issue → 分支 → PR → 合入（Closes #n）**。
+
+## Issue 驱动流程
+
+- 先记 Issue 再做：bug 用 `.github/ISSUE_TEMPLATE/bug_report.md`，新特性/需求用 `feature_request.md`；一条 Issue 对应一个可交付的改动（一个 PR 关闭一个 Issue）。
+- Issue 里写清现象/期望效果、验收方式、**游戏内验证要求**；能复现的先在游戏里确认。
+- 分支从最新 `main` 切，起名 `feat/<短名>`、`fix/<短名>`、`chore/<短名>`；也可在 Issue 页面用 Create a branch 关联。
+- PR 描述里写 `Closes #<issue 号>`（多个用逗号分隔）；PR 合并后 GitHub 会自动关闭对应 Issue。
+- 纯数据刷新（`chore/data-YYYY-MM-DD`）如无 bug/需求可不单独开 Issue，但 PR 里仍要写数据时间与来源。
 
 ## 分支约定
 
@@ -17,6 +25,7 @@
 git switch main && git pull --ff-only
 git switch -c feat/<短名>
 
+# 0) 先在 GitHub 建 Issue（或本地记下编号）
 # 1) 改代码（插件源码在 AddOns/<插件名>/，数据脚本在 skills/）
 # 2) 本地静态检查
 python tools/check_repo.py
@@ -28,7 +37,7 @@ git add <改动文件>
 git commit -m "feat(<范围>): <一句话>"
 git push -u origin feat/<短名>
 gh pr create --base main --fill
-# PR 描述按 .github/PULL_REQUEST_TEMPLATE.md 填全：改了什么、游戏内验证结果、未验证项、回滚
+# PR 描述按 .github/PULL_REQUEST_TEMPLATE.md 填全：改了什么、Closes #n、游戏内验证结果、未验证项、回滚
 ```
 
 - PR 检查通过（CI `check_repo.py` 通过）且游戏内验证结果写清楚后再合并：
