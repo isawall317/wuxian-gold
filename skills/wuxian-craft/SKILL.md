@@ -4,7 +4,7 @@
 
 ## 数据分工（重要）
 
-- **实时价在游戏里取，不靠外部脚本**（`WuxianCraft.lua` 运行时动态计算，每次打开/刷新/拍卖行动作后重算）：
+- **实时价在游戏里取，不靠外部脚本**（`WuxianCraft.lua` 运行时动态计算；行情未变化时复用缓存，搜索/扫描/复制行情数据变化才重算）：
   1. 无限副本手册整服扫描：`DF_NS.ProfAuctionScanner.GetAuctionQuote(id)` + `GetAuctionSupply(id).observedAt`（全服快照，`meta.observedAt` 时间；**打开拍卖行自动触发同步**，见下）。
   2. 拍卖行搜索捕获：监听 `COMMODITY_SEARCH_RESULTS_UPDATED/ADDED`、`ITEM_SEARCH_RESULTS_UPDATED/ADDED`，用 `C_AuctionHouse` 读取刚搜索物品的最低价、次低价和在售量，写入 `WuxianCraftDB.live[id]`（比扫描新才用；`p2` 缺失即没有可信次低价）。整服扫描的 `GetAuctionQuote` 价格簿同样只取实际返回的更高一档挂单价作 `p2`。
   3. Auctionator：`Auctionator.Database:GetPrice(tostring(id))`（本地库，价格缺失时兜底）。
@@ -14,10 +14,17 @@
 
 ## 自动同步与趋势（0.3.0）
 
-- **自动同步**：`AUCTION_HOUSE_SHOW` 时若最新扫描快照超过 `AUTO_SYNC_AGE=300` 秒就调用 `DF_NS.ProfAuctionScanner.StartScan()`；拍卖行开着期间每 `AUTO_TICK=60` 秒再检查（`CanStartScan()` 放行才扫）。拍卖行没开不触发（`ah_closed`）。受无限副本手册冷却 900 秒限制（它自己 `CooldownLeft()`），失败/冷却时静默，到点自动再试。手动：`/zzlr 同步` 或 `WB call sync`。
+- **自动同步**：`AUCTION_HOUSE_SHOW` 时先等 `AUTO_OPEN_DELAY=3` 秒让拍卖行界面稳定，再由 `AutoSyncNow` 判断最新扫描快照是否超过 `AUTO_SYNC_AGE=300` 秒，需要时才调用 `DF_NS.ProfAuctionScanner.StartScan()`；开框同帧不再发整服扫描请求。拍卖行开着期间每 `AUTO_TICK=60` 秒再检查（`CanStartScan()` 放行才扫）。关闭拍卖行会取消尚未执行的打开延时任务；拍卖行没开不触发（`ah_closed`）。受无限副本手册冷却 900 秒限制（它自己 `CooldownLeft()`），失败/冷却时静默，到点自动再试。手动：`/zzlr 同步` 或 `WB call sync` 仍立即执行。热加载不主动扫描，避免开发时占用冷却。
 - **历史**：每次新扫描快照（`meta.observedAt` 变化）对每个关注物品写 `WuxianCraftDB.hist[id]` 一条 `{t=时间, p=最低价(0=无挂单), q=在售量}`，保留最新 + 前面 10 次共 `HIST_MAX=11` 条（`UpdateHistory`，窗口没开也记：挂在 `S.OnChanged` + 登录/重载时）。
 - **趋势**（`TrendOf(id)`）：最新 vs 上一次（`priceChg`/`qtyChg` 百分比）和 vs 前 10 次均值（`priceVsAvg`/`qtyVsAvg`、区间 pmin~pmax、涨/跌次数）。界面「趋势」列显示如 `价+4% 量-62%`（价格涨绿跌红，在售减少浅绿增多橙），只有 1 次时显示 `—`。表头「趋势」可点击按价格变化排序。悬停 tooltip 列出最近最多 11 次同步（时间/最低价/在售）与趋势汇总。
 - **「量」的口径**：拍卖行能直接观测的是快照的在售挂单量（不是真实成交笔数）；价格+在售量一起看：价涨量缩=有人扫货/挂单不足，价跌量增=供给增加。
+
+## 开拍卖行性能（0.9.7）
+
+- **行情缓存**：`GetPriceMap` 复用同一份价格表，`GetEval` 复用同一份全配方评估；排序、翻页和重复渲染不再逐物品重复查询扫描器/Auctionator。搜索捕获、扫描器通知、`REPLICATE_ITEM_LIST_UPDATE` 会使价格缓存失效；新增/修正历史只让配方评估失效。每次取评估仍实时检查 `IsPlayerSpell`，不会把「只看我会做」冻结在旧状态。
+- **扫描通知去抖**：`S.OnChanged` 连续通知用可取消的 `SCAN_DATA_DELAY=0.75` 秒尾随计时器合并成一次重算与记历史，窗口可见时再延后 0.4 秒渲染。热加载/卸载会取消相关计时器，避免旧回调落在重载后的状态上。
+- **开框路径**：`AUCTION_HOUSE_SHOW` 只刷新标题栏按钮、启动 60 秒 ticker、安排 3 秒后的自动同步和 0.5 秒后的必要渲染；不在事件同帧调用 `StartScan`。关闭拍卖行会停止 ticker 并取消打开延时任务。
+- **验证口径**：用 `debugprofilestop()` 分别测事件处理（可 stub `AutoSyncNow`，不能真触发扫描）、冷/热 `Render` 和 `OnScanData`；不得从 `run`/`try` 主动开拍卖行、点行搜索或反复整服扫描。TOC 版本变更需完整重启游戏才显示，Lua 热加载可先验证逻辑。
 
 ## 只看我会做的（0.5.0）
 
@@ -117,7 +124,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.9.6（窗口仍 1010×546，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.9.7（窗口仍 1010×546，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
   - 拍卖行标题栏按钮「无限千金」（`WuxianCraftAHButton`，在无限副本手册「行情扫描」按钮左边）；
