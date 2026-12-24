@@ -9,7 +9,7 @@
   2. 拍卖行搜索捕获：监听 `COMMODITY_SEARCH_RESULTS_UPDATED/ADDED`、`ITEM_SEARCH_RESULTS_UPDATED/ADDED`，用 `C_AuctionHouse` 读取刚搜索物品的最低价、次低价和在售量，写入 `WuxianCraftDB.live[id]`（比扫描新才用；`p2` 缺失即没有可信次低价）。整服扫描的 `GetAuctionQuote` 价格簿同样只取实际返回的更高一档挂单价作 `p2`。
   3. Auctionator：`Auctionator.Database:GetPrice(tostring(id))`（本地库，价格缺失时兜底）。
   4. 咕咕快照（`WuxianCraft_Data.lua` 的 `items[id].p/qty/ch/ref/mv`）：只在上面都没有时兜底，界面「价源」列显示 `咕咕`。
-- 关注物品只限已学专业配方涉及的物品（当前 743 种：炼金/制皮/烹饪 所有产物 + 材料），不刷全服行情。
+- 关注物品包含配方涉及的物品（当前 2699 种）及商人目录，不刷全服行情。
 - `Observed`/`excluded` 在 `data/craft.json` 的 meta 里；`excluded.no_price` 是缺咕咕价被排除的配方（实时价也补不回来，因为数据文件里没有它们）。
 
 ## 自动同步与趋势（0.3.0）
@@ -91,6 +91,23 @@
 - 界面：活跃列仍显示 `成12万 库0.1天`；原「日利潜」列位复用为「保守日利」（不改窗口/列宽），单元格如 `108金试3`，表头可按保守日利排序；新增第二行右侧「只看可试」。旧乐观值仍在悬停卡片明确标为「日利潜（乐观上限）」，并新增「保守估算 / 建议试单」区、保守售价来源与低可信原因。
 - exposes：旧 `pot/du/actDays` 不变；`report`/`active` 新增 `conservativePrice/conservativePriceSource/conservativeProfit/conservativeUnits/conservativeDaily/trial/trialItems/lowConfidence/conservativeReason`，`active` 可传 `sort="conservative"`；新 `conservative {prof,mine,limit}` 只返回可信且可试单的配方；`live` 返回保守常数与覆盖数。
 
+## 商人套利（0.10.0）
+
+- 同一 `WuxianCraftFrame` 的「制造配方 / 商人套利」模式，不新增窗口/Lua 文件。`/zzlr 商人`、`/zzlr 制造` 切模式并显示；普通 `/zzlr`、小地图和 AH 标题栏仍开关当前模式，载入和事件都不会自动开窗。
+- 种子 ID 为 `[8925,14341,3371,3372,4291,8343,2320,2321,2604,2605,6260,4340]`。`build_craft.py` 生成 `vendors={item,name,q,icon,stack,sell,original}`，其中 `original=sell×4`；保持 2301 配方/2699 物品。折扣、实测价与库存不写死进生成数据。
+- 仅由 `MERCHANT_SHOW` 调用 `CollectMerchant`，要求 `MerchantFrame:IsShown()`。查 `C_MerchantFrame.GetItemInfo(index)`（`MerchantItemInfo` 的 name/texture/price/stackCount/numAvailable）、`GetMerchantItemLink` 和 `C_Item`，完整读取成功后才提交，不翻页、不购买、不拾取、不确认。保存到 `WuxianCraftDB.vendors.items[id]` 后进入关注集合；动态条目没有咕咕价/排名/成交时不伪造。
+  - 当前页按商品链接读到第一个空位，最多 100 个位置。非铜币价、无效价或错误读取返回状态，不提交该次记录。手册没有公开本客户端数量 API。
+  - `price/rawPrice÷buyStack`、`numAvailable<0 = 不限量` 是根据 API 结构实现的归一化假设；**未实测商人采集，需玩家打开炼金/裁缝供应商一次验证实际折后价与是否限量**。之前这些条目标「估算·未测」，不是假称不限量。
+- 设置存 `WuxianCraftDB.vendorSettings`：`capital=10000000`（1000G，铜）、`discount=0.81`、`minMargin=5`（铜）、固定 `fee=0.05`；在控件中分别输入本金(G)、折扣和最低安全垫(铜)。实测成本永远优先，否则 `C=original×discount`。
+- 公式：`P=既有价格表最低价`，`edge=P-1`，`profit=edge×0.95-C`，`ROI=profit/C×100`，`breakEven=C/0.95`，`padding=edge-breakEven`，正贴边价时 `paddingPct=padding/edge×100`。价源仍依次为 AH 搜索捕获、扫描器、Auctionator、咕咕兜底。
+- `du=tv/咕咕价`；可信需成交、咕咕价、在售、排名均有效且 `stockDays=qty/du≥0.2`。`units=floor(min(du×10%,qty×25%)×min(1,rank/90))`；`daily=units×profit`（仅非红）、`capacity=units×cost`、`dailyGroups=units/stack`。缺可信数据不给日利。
+- 红灯：利润无效/不正或 `padding<minMargin`；黄灯：低可信，或 `padding<max(2×minMargin,minMargin+1)` 且未红；其余绿。整组可负担才可试单；可信需求上限 `max(1,floor(units/(2×stack)))` 封顶 2 组，低可信最多 1 组；实测限量再受 `floor(available/stack)` 约束，不足一组为 0。
+- 汇总统计非红且有建议组的可做数、非红有效日利、首批成本、可信容量/操作组数和非负 `gap=max(0,10000000-daily)`。筛选：可做=非红且组数>0；活跃=`rank≥90`；**只看实测且不限量**=实测且 `limited==false`；操作量可控=有可信 `units` 且 `dailyGroups≤100`。
+- 8 组列为：物品(组/估实限量)｜折后/原价｜最低/贴边｜净利/ROI（两个子排序）｜保本/安全垫%｜日销/在售｜保守日利｜批量/风险。卡片有实际价源、次低价、额外 1/5/10 铜净利、公式输入、低可信原因、首批成本和风险说明。商业行只复用 `SearchInAH`，不走 `OpenCraftRecipe`。
+- `WB:Expose("vendor")` 支持 `{item,limit=1..100,sort,desc}`，返回 settings/summary 和数值索引 top；sort=`consDaily/profit/roi/padding/units/cost/price`。`ns.CalculateVendor`、`ns.GetVendorEval`、`ns.FilteredVendors` 供只读验证。商人页不调用扫描、搜索或记录行情历史；价格缓存失效时一起失效商人评估缓存。
+- 首批是验证成交，不是满仓、资本分配或复利；不含押金/上架费/撤单损耗，外部成交不是销售承诺。也不包含压价提醒、自有挂单追踪、真实账本校准。
+- 验证：`python tools/check_repo.py`、`git diff --check`、绝对路径 `mcp__wuxian__check`；游戏在线才同步/load 并测试纯函数/expose/隐藏布局。本轮游戏离线，未执行 Lua 运行、真实采集与离屏验证；不能以静态检查替代它们。TOC 版本显示需完整重启游戏。
+
 ## 什么时候用
 
 - 玩家问「哪个配方赚钱 / 制造利润 / 实时价 / 刷新利润表 / 趋势 / 哪些卖得快、成交活跃」。
@@ -124,12 +141,12 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.9.7（窗口仍 1010×546，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.10.0（窗口仍 1010×546，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
   - 拍卖行标题栏按钮「无限千金」（`WuxianCraftAHButton`，在无限副本手册「行情扫描」按钮左边）；
   - 窗口右上角 X；或 `/zzlr`、`/wuxiancraft`。
-- 命令：`/zzlr` 开关；`/zzlr 数据` 打印实时价覆盖 + 同步记录数；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
+- 命令：`/zzlr` 开关；`/zzlr 商人` / `/zzlr 制造` 切模式并显示；`/zzlr 数据` 打印实时价覆盖、同步记录数和商人汇总；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
 - 交互：专业标签（炼金术/制皮/烹饪）、表头排序（物品/成本/售价/利润/利润率/在售/趋势/活跃/保守日利，同列再点反转）、只看盈利、只看活跃、只看可试、只看我会做、翻页/滚轮、悬停重点卡片（见上）、价格来源、咕咕活跃与最近 11 次同步趋势。
-- `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report`、`live`、`sync`、`trend {item=id}`、`active {minRank, prof, mine, limit, sort}`、`conservative {prof, mine, limit}`。
+- `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report`、`live`、`sync`、`trend {item=id}`、`active {minRank, prof, mine, limit, sort}`、`conservative {prof, mine, limit}`、`vendor {item, limit, sort, desc}`。
 - 热加载小坑：`ns` 命名空间对象跨热加载保留，`MakeWindow` 用 `_craftVer` 判断版本不符时重建窗口；`WuxianCraftDB` 用 `GetDB()` 确保始终指向全局表。

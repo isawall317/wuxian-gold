@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.9.7
+-- 无限千金（WuxianCraft）0.10.0：同窗口支持制造配方 / 商人套利
 -- 数据：WuxianCraft_Data.lua（配方结构 + 物品表咕咕兜底价 + 咕咕成交活跃数据，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低）：
 --   1) 你在拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -66,6 +66,7 @@ local function MoneyStr(c)
 	return ("%d铜"):format(co)
 end
 ns.MoneyStr = MoneyStr
+local VendorMoney
 
 local function PctStr(v)
 	v = tonumber(v) or 0
@@ -176,6 +177,10 @@ ns.tracked = ns.tracked or {}
 cache.priceMap = nil
 cache.evalMap = nil
 cache.eval = nil
+cache.vendorEvalMap = nil
+cache.vendorEval = nil
+ns.vendorRevision = (ns.vendorRevision or 0) + 1
+local RefreshVendorCatalog
 
 local PROF_ORDER = { 171, 165, 197, 164, 202, 333, 185, 129, 40, 186, 182, 393, 356, 3012 }  -- 全部专业（制造在前，采集/次要/理解在后）
 local OWN_MAX_AGE = 24 * 3600       -- 自己搜索捕获超过 24 小时就不再用
@@ -202,7 +207,7 @@ ns.conservativeConfig = CONSERVATIVE
 local function EnsureData()
 	local d = WuxianCraftData
 	if not d or not d.rows then return nil end
-	if cache.data ~= d then
+	if cache.data ~= d or cache.vendorRevision ~= ns.vendorRevision then
 		cache.data = d
 		local bySk = {}
 		local profs = {}
@@ -243,13 +248,15 @@ local function EnsureData()
 			end
 		end
 		cache.trackedList = list
+		cache.vendorRevision = ns.vendorRevision
+		if RefreshVendorCatalog then RefreshVendorCatalog() end
 	end
 	return d
 end
 
 local function ItemInfo(id)
 	local d = cache.data
-	return d and d.items and d.items[id] or nil
+	return d and d.items and d.items[id] or cache.extraItems and cache.extraItems[id] or nil
 end
 
 local function ItemName(id)
@@ -287,8 +294,9 @@ local function FitText(fs, text, maxW)
 			hi = mid - 1
 		end
 	end
-	if best <= 0 then return "…" end
-	return string.sub(text, 1, bounds[best] - 1) .. "…"
+	local result = best <= 0 and "…" or string.sub(text, 1, bounds[best] - 1) .. "…"
+	fs:SetText(result)
+	return result
 end
 
 -- ============================ 实时价格层 ============================
@@ -323,7 +331,69 @@ local function InvalidatePrices()
 	cache.priceMap = nil
 	cache.evalMap = nil
 	cache.eval = nil
+	cache.vendorEvalMap = nil
+	cache.vendorEval = nil
 end
+
+-- 实测商人记录只补目录和价格关注集合，不虚构咕咕成交价、活跃排名或在售量。
+RefreshVendorCatalog = function()
+	local d = cache.data
+	if not d then return end
+	local db = type(WuxianCraftDB) == "table" and WuxianCraftDB or ns.db
+	local observations = db and type(db.vendors) == "table" and type(db.vendors.items) == "table"
+		and db.vendors.items or {}
+	local catalog, extras = {}, {}
+	local byID = {}
+	local function put(id, seed, observed)
+		id = tonumber(id)
+		if not id or id <= 0 then return end
+		local o = type(observed) == "table" and observed or nil
+		local s = type(seed) == "table" and seed or {}
+		local measurement = (o and (tonumber(o.price) or 0) > 0) and o.price or nil
+		local source = measurement and "measured" or "estimate"
+		local sell = tonumber(o and o.sell) or tonumber(s.sell) or 0
+		local original = tonumber(o and o.original) or tonumber(s.original) or sell * 4
+		-- 信息为空或卖店价为 0 不可覆盖种子：仍展示其估算原始价，不编值为 0 铜。
+		if sell <= 0 or original <= 0 then
+			sell = tonumber(s.sell) or 0
+			original = tonumber(s.original) or sell * 4
+		end
+		local v = {
+			item = id, name = (o and o.name) or s.name or ("物品#" .. id),
+			q = tonumber(o and o.q) or tonumber(s.q) or 1,
+			icon = tonumber(o and o.icon) or tonumber(s.icon) or 0,
+			stack = math.max(1, tonumber(o and o.stack) or tonumber(s.stack) or 1),
+			sell = sell, original = original, source = source,
+			price = tonumber(measurement and o.price) or nil,
+			rawPrice = tonumber(o and o.rawPrice) or nil,
+			buyStack = tonumber(o and o.buyStack) or nil,
+			available = tonumber(o and o.available) or nil,
+			limited = source == "measured" and o.limited == true or false,
+			vendor = o and o.vendor, observedAt = o and o.observedAt,
+		}
+		if not byID[id] then
+			byID[id] = true
+			catalog[#catalog + 1] = v
+		end
+		if not d.items[id] then
+			extras[id] = { name = v.name, q = v.q, icon = v.icon, p = 0, qty = 0, tr = 0 }
+		end
+		if not ns.tracked[id] then
+			ns.tracked[id] = true
+			cache.trackedList[#cache.trackedList + 1] = id
+		end
+	end
+	for _, seed in ipairs(d.vendors or {}) do put(seed.item, seed, observations[seed.item]) end
+	for id, observed in pairs(observations) do
+		if not byID[tonumber(id)] then put(id, nil, observed) end
+	end
+	table.sort(catalog, function(a, b) return a.item < b.item end)
+	cache.vendorCatalog = catalog
+	cache.extraItems = extras
+	cache.vendorEvalMap = nil
+	cache.vendorEval = nil
+end
+ns.RefreshVendorCatalog = RefreshVendorCatalog
 
 -- p2 是该搜索时刻实际观测到的次低挂单，不用外部 7 日参考价冒充。
 local function RecordLive(id, p, q, p2)
@@ -399,7 +469,10 @@ local function BuildPriceMap()
 	local now = time()
 	local meta = pm.meta
 	local dfmap = pm.df
-	for id, it in pairs(d.items) do
+	local priceItems = {}
+	for id, it in pairs(d.items) do priceItems[id] = it end
+	for id, it in pairs(cache.extraItems or {}) do priceItems[id] = it end
+	for id, it in pairs(priceItems) do
 		local liveT, liveP, liveQ, liveP2, liveSrc, absent
 		if own then
 			local o = own[id]
@@ -454,13 +527,15 @@ local function BuildPriceMap()
 				end
 			end
 		end
-		if not rec then
-			rec = { p = it.p, q = it.qty or 0, src = "gg" }
-		elseif not rec.p then
-			rec.p = it.p
-			if not rec.pfrom then rec.pfrom = "gg" end
+		if d.items[id] then
+			if not rec then
+				rec = { p = it.p, q = it.qty or 0, src = "gg" }
+			elseif not rec.p then
+				rec.p = it.p
+				if not rec.pfrom then rec.pfrom = "gg" end
+			end
 		end
-		pm[id] = rec
+		pm[id] = rec or { p = 0, q = 0, src = "none" }
 		if rec.t then
 			if rec.src == "ah" then
 				if not meta.ownT or rec.t > meta.ownT then meta.ownT = rec.t end
@@ -657,6 +732,87 @@ local function CalculateConservative(input)
 end
 ns.CalculateConservative = CalculateConservative
 
+-- 商人套利只使用传入数字，不查询界面、商人或拍卖行，也不写 DB。
+-- 成本为实测单价，未采集时才是 sell×4×折扣；挂价是当前最低价再贴边 1 铜。
+function ns.CalculateVendor(input)
+	input = input or {}
+	local measured = tonumber(input.measured)
+	local cost = measured and measured > 0 and measured
+		or (tonumber(input.original) or 0) * (tonumber(input.discount) or 0.81)
+	local fee = tonumber(input.fee) or 0.05
+	local price = math.max(0, tonumber(input.price) or 0)
+	local edge = math.max(0, price - 1)
+	local qty = math.max(0, tonumber(input.qty) or 0)
+	local stack = math.max(1, math.floor(tonumber(input.stack) or 20))
+	local capital = math.max(0, tonumber(input.capital) or 0)
+	local tv = tonumber(input.tv)
+	local ggPrice = tonumber(input.guguPrice) or 0
+	local du = (tv and tv > 0 and ggPrice > 0) and tv / ggPrice or nil
+	local rank = math.max(0, tonumber(input.rank) or 0)
+	local rankFactor = math.min(1, rank / ACTIVE_RANK)
+	local stockDays = (du and du > 0 and qty > 0) and qty / du or nil
+	local trusted = (tv or 0) > 0 and du and du > 0 and qty > 0 and rankFactor > 0
+		and stockDays and stockDays >= MIN_TRUST_STOCK_DAYS or false
+	local units = trusted and math.floor(math.min(du * CONSERVATIVE_DEMAND_SHARE,
+		qty * CONSERVATIVE_STOCK_SHARE) * rankFactor + 1e-9) or nil
+	local breakEven = cost > 0 and fee < 1 and cost / (1 - fee) or nil
+	local profit = cost > 0 and price > 0 and breakEven and edge * (1 - fee) - cost or nil
+	local padding = profit ~= nil and edge - breakEven or nil
+	local minMargin = math.max(0, tonumber(input.minMargin) or 5)
+	local risk = "yellow"
+	if not profit or profit <= 0 or not padding or padding < minMargin then
+		risk = "red"
+	elseif not trusted or not padding or padding < math.max(minMargin * 2, minMargin + 1) then
+		risk = "yellow"
+	else
+		risk = "green"
+	end
+	local available = tonumber(input.available)
+	local limited = measured ~= nil and measured > 0 and input.limited == true
+		and available ~= nil and available >= 0
+	local affordGroups = (cost > 0 and stack > 0) and math.floor(capital / (cost * stack) + 1e-9) or 0
+	if limited then affordGroups = math.min(affordGroups, math.floor(available / stack)) end
+	local trialGroups = 0
+	if risk ~= "red" and affordGroups > 0 then
+		local cap = 1
+		if trusted and units then
+			cap = math.min(2, math.max(1, math.floor(units / (2 * stack))))
+		end
+		trialGroups = math.min(cap, affordGroups)
+	end
+	local daily = risk ~= "red" and profit and profit > 0 and trusted and units and units > 0
+		and profit * units or nil
+	local reason
+	if not profit then reason = "缺价"
+	elseif profit <= 0 then reason = "贴边后不盈利"
+	elseif padding < minMargin then reason = "安全垫不足"
+	elseif qty <= 0 then reason = "当前无挂单"
+	elseif tv == 0 then reason = "咕咕24h无成交"
+	elseif (tv or 0) <= 0 then reason = "缺咕咕成交数据"
+	elseif rank <= 0 then reason = "缺咕咕活跃排名"
+	elseif not trusted then reason = "库存天<0.2"
+	elseif units and units <= 0 then reason = "保守日销量不足1件"
+	end
+	return {
+		cost = cost, original = tonumber(input.original) or 0,
+		source = measured and measured > 0 and "measured" or "estimate",
+		discount = measured and measured > 0 and nil or tonumber(input.discount) or 0.81,
+		fee = fee, price = price, secondPrice = tonumber(input.nextPrice), edge = edge, qty = qty,
+		profit = profit, roi = profit and cost > 0 and profit / cost * 100 or nil,
+		breakEven = breakEven, padding = padding,
+		paddingPct = padding and edge > 0 and padding / edge * 100 or nil,
+		stockDays = stockDays, rank = rank, rankFactor = rankFactor, tv = tv, du = du, units = units,
+		guguPrice = ggPrice, minMargin = minMargin, trusted = trusted,
+		daily = daily, dailyProfit = daily, conservativeDaily = daily,
+		capacity = units and cost > 0 and units * cost or 0,
+		dailyGroups = units and units / stack or nil,
+		affordGroups = affordGroups, trialGroups = trialGroups,
+		trialCost = trialGroups > 0 and trialGroups * stack * cost or 0,
+		trialItems = trialGroups * stack, risk = risk, lowConfidence = not trusted,
+		reason = reason, limited = limited, available = available,
+	}
+end
+
 local function EvalResult(e)
 	return { item = e.r.item, name = e.r.name, prof = e.r.sk, spec = e.r.spec,
 		cost = e.cost, revenue = e.revenue, price = e.price, profit = e.profit, roi = e.roi, qty = e.qty,
@@ -786,6 +942,79 @@ local function GetEval(pm)
 	return cache.eval
 end
 
+-- 手续费固定 5%；本金按铜保存，折扣和最低垫留在用户 DB，不写回生成数据。
+function ns.GetVendorSettings()
+	local db = GetDB()
+	local s = db.vendorSettings
+	if type(s) ~= "table" then s = {}; db.vendorSettings = s end
+	if type(s.capital) ~= "number" or s.capital <= 0 then s.capital = 10000000 end
+	if type(s.discount) ~= "number" or s.discount <= 0 or s.discount > 1 then s.discount = 0.81 end
+	if type(s.minMargin) ~= "number" or s.minMargin < 0 or s.minMargin > 1e9 then s.minMargin = 5 end
+	s.fee = 0.05
+	return s
+end
+
+local function EvalVendors(pm, settings)
+	EnsureData()
+	local rows, byItem = {}, {}
+	local sum = { doable = 0, daily = 0, occupied = 0, capacity = 0,
+		dailyGroups = 0, total = 0, measured = 0, target = 10000000, gap = 10000000 }
+	for _, vendor in ipairs(cache.vendorCatalog or {}) do
+		local it = ItemInfo(vendor.item) or {}
+		local rec = pm[vendor.item]
+		local price = rec and rec.p or 0
+		local qty = rec and rec.q or 0
+		if qty <= 0 then qty = tonumber(it.qty) or 0 end
+		local input = {
+			original = vendor.original, measured = vendor.price, discount = settings.discount,
+			fee = settings.fee, price = price, qty = qty, stack = vendor.stack,
+			capital = settings.capital, minMargin = settings.minMargin,
+			guguPrice = (tonumber(it.p) or 0) > 0 and it.p or price,
+			tv = it.tv, rank = it.tr, available = vendor.available, limited = vendor.limited,
+			nextPrice = rec and rec.p2,
+		}
+		local e = ns.CalculateVendor(input)
+		for _, key in ipairs({ "name", "item", "q", "icon", "stack", "sell", "original",
+			"rawPrice", "buyStack", "vendor", "observedAt" }) do e[key] = vendor[key] end
+		e.available = vendor.available
+		e.limited = vendor.limited == true
+		e.source = vendor.source
+		e.measured = vendor.price
+		e.priceSource = rec and rec.src or "none"
+		e.priceNote = rec and PriceNote(rec) or "无价"
+		e.secondPrice = rec and rec.p2
+		e.rank = tonumber(it.tr) or 0
+		if e.source == "measured" then sum.measured = sum.measured + 1 end
+		if e.risk ~= "red" and e.trialGroups > 0 then sum.doable = sum.doable + 1 end
+		if e.risk ~= "red" and e.daily then sum.daily = sum.daily + e.daily end
+		if e.risk ~= "red" and e.trialCost > 0 then sum.occupied = sum.occupied + e.trialCost end
+		sum.capacity = sum.capacity + (tonumber(e.capacity) or 0)
+		sum.dailyGroups = sum.dailyGroups + (tonumber(e.dailyGroups) or 0)
+		sum.total = sum.total + 1
+		rows[#rows + 1] = e
+		byItem[e.item] = e
+	end
+	sum.count = sum.doable
+	sum.cost = sum.occupied
+	sum.groups = sum.dailyGroups
+	sum.gap = math.max(0, 10000000 - sum.daily)
+	return { rows = rows, summary = sum, byItem = byItem }
+end
+
+function ns.GetVendorEval(pm, settings)
+	pm = pm or GetPriceMap()
+	settings = settings or ns.GetVendorSettings()
+	local key = table.concat({ tonumber(settings.capital) or 10000000, tonumber(settings.discount) or 0.81,
+		tonumber(settings.fee) or 0.05, tonumber(settings.minMargin) or 5 }, ":")
+	if cache.vendorEvalMap ~= pm or cache.vendorEvalKey ~= key or not cache.vendorEval then
+		cache.vendorEval = EvalVendors(pm, settings)
+		cache.vendorEvalMap = pm
+		cache.vendorEvalKey = key
+	end
+	return cache.vendorEval
+end
+ns.EvalVendors = EvalVendors
+
 local function RowSource(e, now)
 	if e.bad then return "无价", "gg" end
 	if e.live >= e.total then
@@ -884,6 +1113,40 @@ local function Filtered(ev)
 	return rows, all
 end
 
+ns.mode = ns.mode == "vendor" and "vendor" or "craft"
+ns.vendorView = ns.vendorView or {
+	sort = "consDaily", desc = true, page = 1,
+	onlyDoable = false, onlyActive = false, onlyMeasuredUnlimited = false, onlyManageable = false,
+}
+
+function ns.FilteredVendors()
+	local view = ns.vendorView
+	local rows = {}
+	for _, e in ipairs(ns.GetVendorEval().rows) do
+		if ((not view.onlyDoable) or (e.risk ~= "red" and e.trialGroups > 0))
+			and ((not view.onlyActive) or e.rank >= ACTIVE_RANK)
+			and ((not view.onlyMeasuredUnlimited) or (e.source == "measured" and not e.limited))
+			and ((not view.onlyManageable) or (e.units ~= nil and e.dailyGroups <= 100)) then
+			rows[#rows + 1] = e
+		end
+	end
+	local sortKey = { consDaily = "daily", padding = "padding", roi = "roi", profit = "profit",
+		units = "units", name = "name", cost = "cost", price = "price" }
+	local key, desc = sortKey[view.sort] or "daily", view.desc
+	table.sort(rows, function(a, b)
+		local av, bv
+		if key == "name" then
+			av, bv = tostring(a.name or ""), tostring(b.name or "")
+		else
+			av, bv = tonumber(a[key]) or -1e15, tonumber(b[key]) or -1e15
+		end
+		if av == bv then return a.item < b.item end
+		if desc then return av > bv end
+		return av < bv
+	end)
+	return rows
+end
+
 -- ============================ 窗口 ============================
 local ROWS_PER_PAGE = 15
 -- 列宽按实测文本最大宽 + 10px 间距排（窗口 1010 宽）；避免列与列文字相碰
@@ -894,6 +1157,13 @@ local COL_W = { name = 150, cost = 84, price = 84, profit = 84, roi = 62, qty = 
 local HEADER_Y = -112
 local ROW_START_Y = -134
 local ROW_PITCH = 23
+-- 商人页复用相同行/格，只有分组含义改变；位置在同一列内不重叠。
+local VENDOR_COL = { name = 14, cost = 166, price = 296, profit = 426, padding = 556,
+	units = 686, consDaily = 816, batch = 934 }
+local VENDOR_W = { name = 142, cost = 120, price = 120, profit = 120, padding = 120,
+	units = 120, consDaily = 108, batch = 62 }
+local VENDOR_FIELDS = { name = "name", cost = "cost", price = "price", profit = "profit",
+	padding = "qty", units = "trend", consDaily = "active", batch = "consDaily" }
 
 -- ============================ 悬停卡片（重点分块 + 表格化，防溢出） ============================
 local CARD_W = 480
@@ -1062,6 +1332,8 @@ function ns.ShowRowTooltip(row, e, pm)
 	local fonts = c.fonts
 	c._ti, c._bi, c._si, c._spi, c._tli, c._tki, c._sti = 0, 0, 0, 0, 0, 0, 0
 	local y = -38
+	if not c.craftFootText then c.craftFootText = c.foot:GetText() end
+	c.foot:SetText(c.craftFootText)
 
 	-- 放一段限定宽度的文字（超出自动截断加 …）
 	local function T(x, yy, w, font, col, text, align)
@@ -1193,6 +1465,84 @@ function ns.ShowRowTooltip(row, e, pm)
 			prevV = v
 		end
 	end
+
+	if not e.r then
+		local rc = e.risk == "green" and GREEN or (e.risk == "yellow" and ORANGE or RED)
+		local riskText = e.risk == "green" and "绿" or (e.risk == "yellow" and "黄" or "红")
+		c.badges:SetText(ColorHex(rc) .. "[" .. riskText .. "灯]|r")
+		c.badges:ClearAllPoints()
+		c.badges:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, -15)
+		local bw = c.badges:GetStringWidth() or 0
+		c.title:SetWidth(math.max(60, CARD_INNER - bw - 12))
+		c.title:SetText(Fits(c, fonts.title, e.name or "?", CARD_INNER - bw - 12))
+		c.title:SetTextColor(QualityColor(e.q or 1))
+		local tw = 219
+		tile(CARD_PAD, y, tw, 64, rc)
+		T(CARD_PAD + 12, y - 9, tw - 24, fonts.small, C_DIM, "贴边后单件净利")
+		T(CARD_PAD + 12, y - 23, tw - 24, fonts.huge, rc, MoneyStr(e.profit or 0))
+		T(CARD_PAD + 12, y - 51, tw - 24, fonts.small, rc, "ROI " .. (e.roi and ("%.2f%%"):format(e.roi) or "—"))
+		local tx2 = CARD_PAD + tw + 10
+		tile(tx2, y, CARD_INNER - tw - 10, 64, e.daily and GREEN or GREY)
+		T(tx2 + 12, y - 9, CARD_INNER - tw - 34, fonts.small, C_DIM, "保守日利 / 首批")
+		T(tx2 + 12, y - 23, CARD_INNER - tw - 34, fonts.huge, e.daily and GREEN or GREY, e.daily and ShortMoney(e.daily) or "—")
+		T(tx2 + 12, y - 51, CARD_INNER - tw - 34, fonts.small, C_DIM,
+			e.trialGroups .. "组 · " .. MoneyStr(e.trialCost))
+		y = y - 76
+		local function line(text, color)
+			T(CARD_PAD, y, CARD_INNER, fonts.small, color or C_DIM, text)
+			y = y - 18
+		end
+		section("成本 / AH 贴边", e.source == "measured" and "实测" or "估算")
+		if e.source == "measured" then
+			line(("实测单价 %s · 原始 %s×%s组 · 商人 %s · %s")
+				:format(VendorMoney(e.cost), VendorMoney(e.rawPrice), tostring(e.buyStack or 1),
+					tostring(e.vendor or "?"), AgeStr(e.observedAt)))
+			line(e.limited and ("限量 " .. tostring(e.available or 0) .. " 件") or "不限量；实测价优先于折扣公式", rc)
+		else
+			line(("原始 %s×4×折扣 %.2f = %s；仍为种子估算，限量待验证")
+				:format(MoneyStr(e.sell or 0), ns.GetVendorSettings().discount, MoneyStr(e.cost)), ORANGE)
+		end
+		line((e.priceNote or "无价") .. " · 最低 " .. VendorMoney(e.price) .. " · 次低 " .. VendorMoney(e.secondPrice) .. "（仅真实观测）")
+		for _, extra in ipairs({1, 5, 10}) do
+			line(("贴边 %s（再压%d铜）后净利 %s"):format(VendorMoney(e.edge - extra), extra,
+				VendorMoney(e.profit and (e.edge - extra) * (1 - e.fee) - e.cost or nil)))
+		end
+		section("安全垫 / 批量", "固定手续费 5%")
+		line(("保本 %s · 安全垫 %s · 占贴边价 %s · 最低垫 %d铜")
+			:format(VendorMoney(e.breakEven), VendorMoney(e.padding),
+				e.paddingPct and ("%.2f%%"):format(e.paddingPct) or "—", e.minMargin))
+		line(("保守日销 %s件 · 资金容量 %s · 日操作 %s组")
+			:format(e.units and tostring(e.units) or "—", MoneyStr(e.capacity or 0),
+				e.dailyGroups and ("%.2f"):format(e.dailyGroups) or "—"))
+		line("日成交=tv/咕咕价；日销=floor(min(日成交×10%，在售×25%)×min(1，活跃/90))", C_FAINT)
+		line(("tv=%s · 咕咕价=%s · 在售=%d · 活跃=%.2f · 库存天=%s")
+			:format(tostring(e.tv or "缺"), e.guguPrice and tostring(e.guguPrice) or "缺", e.qty or 0,
+				e.rank or 0, e.stockDays and ("%.3f"):format(e.stockDays) or "—"), C_FAINT)
+		line(e.reason and ("低可信/风险说明：" .. e.reason) or "风险由净利、最低安全垫和成交可信度共同决定",
+			(e.lowConfidence or e.risk == "red") and ORANGE or C_FAINT)
+		section("商人套利 · 风险说明")
+		line("首批只验证成交，不是满仓、复利或承诺收益。点击行仅搜索 AH，不打开制作面板。", C_FAINT)
+		c.foot:SetText("押金/上架费/撤单损耗未计，咕咕成交为外部估算；首批仅用于验证成交。")
+		for i = c._ti + 1, #c.texts do c.texts[i].fs:Hide() end
+		for i = c._bi + 1, #c.bars do
+			local b = c.bars[i]
+			b.track:Hide(); b.fill:Hide(); b.lbl:Hide(); b.val:Hide()
+		end
+		for i = c._si + 1, #c.seps do c.seps[i]:Hide() end
+		for i = c._spi + 1, #c.sparks do c.sparks[i]:Hide() end
+		for i = c._tli + 1, #c.tiles do
+			c.tiles[i].bg:Hide(); c.tiles[i].accent:Hide()
+		end
+		for i = c._tki + 1, #c.ticks do c.ticks[i]:Hide() end
+		for i = c._sti + 1, #c.stripes do c.stripes[i]:Hide() end
+		c.foot:ClearAllPoints()
+		c.foot:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, y - 8)
+		c:SetSize(CARD_W, -y + 20)
+		c:ClearAllPoints()
+		c:SetPoint("TOPLEFT", row, "TOPRIGHT", 10, 14)
+		c:Show()
+		return
+	end -- 商人分支：保留制造卡片原有流程
 
 	-- 标题 + 徽标（标题按徽标宽度截断，避免相撞）
 	local badges = {}
@@ -1679,7 +2029,61 @@ function ns.ClickRow(row, e)
 	end
 end
 
-local WINDOW_VER = "0.9.6"
+function ns.ClickVendorRow(_, e)
+	if not e or not e.item then return end
+	if ns.HideRowCard then ns.HideRowCard() end
+	local ok, why = SearchInAH(e.name or ItemName(e.item))
+	if not ok then
+		if why == "ah_closed" then Print("拍卖行没打开：打开后再点商人物品搜索") else Print("拍卖行搜索没触发：「" .. e.name .. "」") end
+	end
+	return ok, why
+end
+
+function ns.SetMode(mode)
+	ns.mode = mode == "vendor" and "vendor" or "craft"
+	local w = ns.window
+	if not w then return end
+	local vendor = ns.mode == "vendor"
+	for modeName, b in pairs(w.modeButtons or {}) do
+		local fs = b:GetFontString()
+		if fs then
+			if modeName == ns.mode then fs:SetTextColor(1, 0.82, 0) else fs:SetTextColor(1, 1, 1) end
+		end
+	end
+	for _, h in pairs(w.headers or {}) do
+		if vendor then h:Hide() else h:Show() end
+	end
+	if w.srcHeader then
+		if vendor then w.srcHeader:Hide() else w.srcHeader:Show() end
+	end
+	for _, item in ipairs(w.vendorControls or {}) do
+		if vendor then item:Show() else item:Hide() end
+	end
+	for _, h in pairs(w.vendorHeaders or {}) do
+		if vendor then h:Show() else h:Hide() end
+	end
+	for _, item in ipairs({ w.tabBar, w.filter, w.filterLabel, w.filterActive, w.filterActiveLabel,
+		w.filterMine, w.filterMineLabel, w.filterTrial, w.filterTrialLabel }) do
+		if item then
+			if vendor then item:Hide() else item:Show() end
+		end
+	end
+	for _, row in ipairs(w.rows or {}) do
+		for key, fs in pairs(row.fs or {}) do
+			fs:ClearAllPoints()
+			if vendor then
+				fs:Hide()
+			else
+				fs:SetPoint("LEFT", row, "LEFT", COL[key] - 8, 0)
+				fs:SetWidth(COL_W[key] or 60)
+				fs:Show()
+			end
+		end
+	end
+	if w:IsShown() then ns.Render() end
+end
+
+local WINDOW_VER = "0.10.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -1716,11 +2120,21 @@ local function MakeWindow()
 	local sub = w.sub or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
 	sub:ClearAllPoints()
 	sub:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -30)
-	sub:SetPoint("TOPRIGHT", w, "TOPRIGHT", -20, -30)
+	sub:SetPoint("TOPRIGHT", w, "TOPRIGHT", -220, -30)
 	sub:SetJustifyH("LEFT")
 	sub:SetTextColor(0.78, 0.78, 0.78)
 	sub:SetText("")
 	w.sub = sub
+	w.modeButtons = {}
+	for _, spec in ipairs({ { "craft", "制造配方", -190, 84 }, { "vendor", "商人套利", -102, 88 } }) do
+		local mode, text, right = spec[1], spec[2], spec[3]
+		local b = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
+		b:SetSize(spec[4], 20)
+		b:SetPoint("TOPRIGHT", w, "TOPRIGHT", right, -28)
+		b:SetText(text)
+		b:SetScript("OnClick", function() ns.SetMode(mode) end)
+		w.modeButtons[mode] = b
+	end
 
 	-- 专业标签页
 	w.tabBar = w.tabBar or CreateFrame("Frame", nil, w)
@@ -1826,6 +2240,97 @@ local function MakeWindow()
 		w.filterTrialLabel = lbl
 	end
 
+	w.vendorControls, w.vendorFilters, w.vendorSettings = {}, {}, {}
+	local function VendorText(x, y, text, width)
+		local fs = w:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		fs:SetPoint("TOPLEFT", w, "TOPLEFT", x, y)
+		fs:SetText(text)
+		fs:SetTextColor(0.80, 0.80, 0.80)
+		fs:SetWidth(width)
+		FitText(fs, text, width)
+		w.vendorControls[#w.vendorControls + 1] = fs
+		return fs
+	end
+	local function VendorInput(key, x, width)
+		local box = CreateFrame("EditBox", nil, w, "InputBoxTemplate")
+		box:SetSize(width, 20)
+		box:SetPoint("TOPLEFT", w, "TOPLEFT", x, -50)
+		box:SetAutoFocus(false)
+		box:SetJustifyH("LEFT")
+		box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+		box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+		box:SetScript("OnEditFocusLost", function(self)
+			local settings = ns.GetVendorSettings()
+			local n = tonumber(self:GetText())
+			local valid = n ~= nil and n == n and n ~= math.huge and n ~= -math.huge
+			if key == "capital" and valid and n > 0 and n < 1e12 then
+				settings.capital = math.floor(n * 10000)
+			elseif key == "discount" and valid and n > 0 and n <= 1 then
+				settings.discount = n
+			elseif key == "minMargin" and valid and n >= 0 and n < 1e9 then
+				settings.minMargin = math.floor(n)
+			else
+				self:SetText(key == "capital" and tostring(settings.capital / 10000)
+					or key == "discount" and tostring(settings.discount) or tostring(settings.minMargin))
+				return
+			end
+			cache.vendorEval = nil
+			ns.Render()
+		end)
+		w.vendorSettings[key] = box
+		w.vendorControls[#w.vendorControls + 1] = box
+	end
+	VendorText(14, -55, "本金(G)", 36)
+	VendorInput("capital", 54, 64)
+	VendorText(128, -55, "折扣", 32)
+	VendorInput("discount", 162, 45)
+	VendorText(218, -55, "手续费固定5%", 85)
+	VendorText(313, -55, "安全垫(铜)", 58)
+	VendorInput("minMargin", 375, 60)
+	for _, spec in ipairs({ { "onlyDoable", "只看可做", 14, 82 },
+		{ "onlyActive", "只看活跃", 102, 82 },
+		{ "onlyMeasuredUnlimited", "只看实测且不限量", 190, 142 },
+		{ "onlyManageable", "只看操作量可控", 340, 118 } }) do
+		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
+		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
+		cb:SetSize(20, 20)
+		cb:SetPoint("TOPLEFT", w, "TOPLEFT", x, -76)
+		cb:SetScript("OnClick", function(self)
+			ns.vendorView[key] = self:GetChecked() == true
+			ns.vendorView.page = 1
+			ns.Render()
+		end)
+		local label = cb:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		label:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+		FitText(label, text, width - 24)
+		cb.label = label
+		w.vendorFilters[key] = cb
+		w.vendorControls[#w.vendorControls + 1] = cb
+	end
+	w.vendorHeaders = {}
+	for _, spec in ipairs({ { "name", "物品(估/实·限)", 14, 142, 0 },
+		{ "cost", "折后/原价", 166, 120, 0 }, { "price", "最低/贴边", 296, 120, 0 },
+		{ "profit", "单件净利", 426, 64, 0 }, { "roi", "ROI", 494, 52, 0 },
+		{ "padding", "保本/安全垫%", 556, 120, 0 }, { "units", "保守日销/在售", 686, 120, 0 },
+		{ "consDaily", "保守日利", 816, 108, 0 }, { "batch", "批量/风险", 934, 62, 0 } }) do
+		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
+		local h = CreateFrame("Button", nil, w)
+		h:SetSize(width, 18)
+		h:SetPoint("TOPLEFT", w, "TOPLEFT", x, HEADER_Y)
+		h.fs = h:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		h.fs:SetPoint("LEFT", h, "LEFT", 0, 0)
+		FitText(h.fs, text, width)
+		if key ~= "batch" then
+			h:SetScript("OnClick", function()
+				if ns.vendorView.sort == key then ns.vendorView.desc = not ns.vendorView.desc
+				else ns.vendorView.sort, ns.vendorView.desc = key, key ~= "name" end
+				ns.vendorView.page = 1
+				ns.Render()
+			end)
+		end
+		w.vendorHeaders[key] = h
+	end
+
 	-- 表头（可点击排序）
 	w.headers = w.headers or {}
 	for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "consDaily" }) do
@@ -1897,7 +2402,8 @@ local function MakeWindow()
 		end
 		-- 点击条目：拍卖行搜索产物 + 打开制作面板选中配方（0.9.2；旧行也补上脚本）
 		row:SetScript("OnClick", function(self)
-			if self.eval then ns.ClickRow(self, self.eval) end
+			if ns.mode == "vendor" then ns.ClickVendorRow(self, self.eval)
+			elseif self.eval then ns.ClickRow(self, self.eval) end
 		end)
 	end
 
@@ -1908,8 +2414,9 @@ local function MakeWindow()
 		prev:SetPoint("BOTTOMLEFT", w, "BOTTOMLEFT", 14, 14)
 		prev:SetText("上一页")
 		prev:SetScript("OnClick", function()
-			if ns.view.page > 1 then
-				ns.view.page = ns.view.page - 1
+			local view = ns.mode == "vendor" and ns.vendorView or ns.view
+			if view.page > 1 then
+				view.page = view.page - 1
 				ns.Render()
 			end
 		end)
@@ -1921,8 +2428,9 @@ local function MakeWindow()
 		nextb:SetPoint("BOTTOMRIGHT", w, "BOTTOMRIGHT", -14, 14)
 		nextb:SetText("下一页")
 		nextb:SetScript("OnClick", function()
-			if ns.view.page < (ns.view.pages or 1) then
-				ns.view.page = ns.view.page + 1
+			local view = ns.mode == "vendor" and ns.vendorView or ns.view
+			if view.page < (view.pages or 1) then
+				view.page = view.page + 1
 				ns.Render()
 			end
 		end)
@@ -1944,7 +2452,7 @@ local function MakeWindow()
 		w.note = note
 	end
 
-	w:EnableMouseWheel(true)
+w:EnableMouseWheel(true)
 	w:SetScript("OnMouseWheel", function(_, delta)
 		if delta > 0 then
 			if w.prev then w.prev:Click() end
@@ -1954,23 +2462,18 @@ local function MakeWindow()
 	end)
 
 	w:Hide()
+	ns.SetMode(ns.mode)
 	return w
 end
-
 function ns.RenderHeaders()
 	local w = ns.window
 	if not w then return end
-	local view = ns.view
 	for key, h in pairs(w.headers) do
 		local fs = h and h.fs
 		if fs then
-			if view.sort == key then
-				fs:SetTextColor(1, 0.82, 0)
-			elseif h.hover then
-				fs:SetTextColor(1, 1, 1)
-			else
-				fs:SetTextColor(0.8, 0.8, 0.8)
-			end
+			if ns.view.sort == key then fs:SetTextColor(1, 0.82, 0)
+			elseif h.hover then fs:SetTextColor(1, 1, 1)
+			else fs:SetTextColor(0.8, 0.8, 0.8) end
 		end
 	end
 end
@@ -1998,13 +2501,94 @@ local function SyncCount(db)
 	return n
 end
 
-function ns.Render()
+function VendorMoney(v)
+	if not v then return "—" end
+	if math.abs(v) < 100 then return ("%.2f铜"):format(v) end
+	return MoneyStr(v)
+end
+
+local function FillVendorRow(row, e)
+	local function put(col, text, color)
+		local fs = row.fs[VENDOR_FIELDS[col]]
+		color = color or GREY
+		fs:ClearAllPoints()
+		fs:SetPoint("LEFT", row, "LEFT", VENDOR_COL[col] - 8, 0)
+		fs:SetWidth(VENDOR_W[col])
+		FitText(fs, text, VENDOR_W[col])
+		fs:SetTextColor(color[1], color[2], color[3])
+		fs:Show()
+	end
+	local cr, cg, cb = QualityColor(e.q or 1)
+	local stockMark = e.source ~= "measured" and "估算·未测" or (e.limited and "实测·限量" or "实测·不限量")
+	put("name", ("%s(%d) %s"):format(e.name, e.stack, stockMark), { cr, cg, cb })
+	put("cost", VendorMoney(e.cost) .. "/原" .. VendorMoney(e.original))
+	put("price", e.price > 0 and (VendorMoney(e.price) .. "/" .. VendorMoney(e.edge)) or "—/—", GREY)
+	local profitCol = e.profit and e.profit > 0 and GREEN or RED
+	put("profit", VendorMoney(e.profit) .. "/" .. (e.roi and ("%.1f%%"):format(e.roi) or "—"), profitCol)
+	local padText = e.padding ~= nil and ((e.padding >= 0 and "+" or "") .. VendorMoney(e.padding)) or "—"
+	put("padding", VendorMoney(e.breakEven) .. "/" .. padText
+		.. (e.paddingPct and ("(%.1f%%)"):format(e.paddingPct) or ""), profitCol)
+	put("units", (e.units and ShortQty(e.units) or "—") .. "/" .. ShortQty(e.qty))
+	put("consDaily", e.daily and ShortMoney(e.daily) or "—", e.daily and GREEN or GREY)
+	local riskCol, riskName = RED, "红"
+	if e.risk == "yellow" then riskCol, riskName = ORANGE, "黄" elseif e.risk == "green" then riskCol, riskName = GREEN, "绿" end
+	put("batch", e.trialGroups .. "组·" .. riskName, riskCol)
+end
+
+local function RenderVendor(w)
+	ns._pm = GetPriceMap()
+	local settings = ns.GetVendorSettings()
+	w.vendorSettings.capital:SetText(tostring(settings.capital / 10000))
+	w.vendorSettings.discount:SetText(tostring(settings.discount))
+	w.vendorSettings.minMargin:SetText(tostring(settings.minMargin))
+	for key, cb in pairs(w.vendorFilters) do cb:SetChecked(ns.vendorView[key] == true) end
+	local eval = ns.GetVendorEval()
+	local sum = eval.summary
+	FitText(w.sub, ("可做 %d/%d · 保守日利 %s · 首批占用 %s · 可信容量 %s · 日操作 %.1f组 · 距1000G %s")
+		:format(sum.doable, sum.total, ShortMoney(sum.daily), ShortMoney(sum.occupied),
+			ShortMoney(sum.capacity), sum.dailyGroups, ShortMoney(sum.gap)), 780)
+	for key, h in pairs(w.vendorHeaders) do
+		if h.fs then
+			if ns.vendorView.sort == key then h.fs:SetTextColor(1, 0.82, 0) else h.fs:SetTextColor(0.80, 0.80, 0.80) end
+		end
+	end
+	local rows = ns.FilteredVendors()
+	local view = ns.vendorView
+	view.pages = math.max(1, math.ceil(#rows / ROWS_PER_PAGE))
+	view.page = math.max(1, math.min(view.pages, view.page or 1))
+	local first = (view.page - 1) * ROWS_PER_PAGE
+	for i = 1, ROWS_PER_PAGE do
+		local row = w.rows[i]
+		local e = rows[first + i]
+		row.eval, row.vendor = e, true
+		row:Show()
+		for _, fs in pairs(row.fs) do
+			fs:Hide()
+			fs:SetText("")
+		end
+		if not e then
+			row.eval, row.vendor = nil, nil
+			row:Hide()
+		else
+			FillVendorRow(row, e)
+		end
+	end
+	local source = sum.measured > 0 and ("实测 %d/%d"):format(sum.measured, sum.total) or "种子待实测"
+	FitText(w.note, ("商人 %d 种（%s）· 首批仅验证成交，不自动购买；点击已在AH打开的行可搜索"):format(sum.total, source), 990)
+	w.pageText:SetText(("第 %d / %d 页 · 显示 %d 种"):format(view.page, view.pages, #rows))
+end
+
+function ns.Render(force)
 	local w = ns.window
-	if not w or not w:IsShown() then return end
+	if not w or (not force and not w:IsShown()) then return end
 	if ns.HideRowCard then ns.HideRowCard() end
 	local d = EnsureData()
 	if not d then
 		w.sub:SetText("没有数据：在电脑上运行 skills/wuxian-craft/build_craft.py 生成 WuxianCraft_Data.lua 后重载")
+		return
+	end
+	if ns.mode == "vendor" then
+		RenderVendor(w)
 		return
 	end
 	w.MakeTabs()
@@ -2037,8 +2621,8 @@ function ns.Render()
 	if ahN > 0 and meta.ownT then parts[#parts + 1] = "搜索 " .. TimeHM(meta.ownT) end
 	local srcInfo = #parts > 0 and table.concat(parts, " · ") or ("咕咕 " .. tostring(d.observedCst or "?"))
 	local histN = SyncCount(GetDB())
-	w.sub:SetText(("%s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
-		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total))
+	FitText(w.sub, ("%s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
+		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total), 770)
 
 	for _, t in ipairs(w.tabs) do
 		local f = t and t:GetFontString()
@@ -2060,9 +2644,19 @@ function ns.Render()
 	for i = 1, ROWS_PER_PAGE do
 		local row = w.rows[i]
 		local e = rows[first + i]
-		row.eval = e
+		row.eval, row.vendor = e, nil
 		local fs = row.fs
-		if e then
+		if not fs.src then
+			fs.src = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			fs.src:SetPoint("LEFT", row, "LEFT", COL.src - 8, 0)
+			fs.src:SetWidth(60)
+		end
+		if not e then
+			row:Hide()
+			for _, cell in pairs(fs) do cell:SetText("") end
+		else
+			row:Show()
+			for _, cell in pairs(fs) do cell:Show() end
 			local r = e.r
 			local cr, cg, cb = QualityColor(r.q or 1)
 			fs.name:SetText(FitText(fs.name, r.name or "", COL.cost - COL.name - 6))
@@ -2117,10 +2711,6 @@ function ns.Render()
 			local scol = SRC_COLOR[sc] or GREY
 			fs.src:SetText(sl)
 			fs.src:SetTextColor(scol[1], scol[2], scol[3])
-		else
-			for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "consDaily", "src" }) do
-				fs[key]:SetText("")
-			end
 		end
 		if row.bg then row.bg:Hide() end
 	end
@@ -2410,13 +3000,95 @@ local function HookScanner()
 	end
 end
 
+-- 仅响应玩家已打开的商人。整次读取成功后才提交，绝不购买、拾取或确认。
+function ns.CollectMerchant()
+	local frame = rawget(_G, "MerchantFrame")
+	if type(frame) ~= "table" or type(frame.IsShown) ~= "function" or not frame:IsShown() then
+		ns.vendorCollectStatus = { ok = false, reason = "merchant_closed", at = time() }
+		return { ok = false, reason = "merchant_closed" }
+	end
+	local cf = rawget(_G, "C_MerchantFrame")
+	local infoFn = cf and cf.GetItemInfo
+	local linkFn = rawget(_G, "GetMerchantItemLink")
+	local itemAPI = rawget(_G, "C_Item")
+	local idFn = itemAPI and itemAPI.GetItemInfoInstant
+	local infoItemFn = itemAPI and itemAPI.GetItemInfo
+	if type(infoFn) ~= "function" or type(linkFn) ~= "function"
+		or type(idFn) ~= "function" or type(infoItemFn) ~= "function" then
+		ns.vendorCollectStatus = { ok = false, reason = "api_unavailable", at = time() }
+		return { ok = false, reason = "api_unavailable" }
+	end
+	local npc = rawget(_G, "UnitName")
+	local okNPC, merchantName = false, nil
+	if type(npc) == "function" then
+		okNPC, merchantName = pcall(npc, "npc")
+	end
+	merchantName = okNPC and merchantName or "商人"
+	local items = {}
+	-- 当前客户端没有公开数量 API：只读当前页空位为止，最多 100 次，不翻页/购买。
+	for i = 1, 100 do
+		local okLink, link = pcall(linkFn, i)
+		if not okLink or type(link) ~= "string" or link == "" then break end
+		local ok, info = pcall(infoFn, i)
+		if not ok or type(info) ~= "table" then
+			ns.vendorCollectStatus = { ok = false, reason = "read_failed", at = time() }
+			return { ok = false, reason = "read_failed" }
+		end
+		local rawPrice = tonumber(info.price)
+		local buyStack = tonumber(info.stackCount)
+		local available = tonumber(info.numAvailable)
+		if not rawPrice or rawPrice <= 0 or not buyStack or buyStack <= 0 then
+			ns.vendorCollectStatus = { ok = false, reason = "non_copper_or_invalid", at = time() }
+			return { ok = false, reason = "non_copper_or_invalid" }
+		end
+		local okID, id = pcall(idFn, link)
+		id = tonumber(id)
+		if not okID or not id or id <= 0 then
+			ns.vendorCollectStatus = { ok = false, reason = "read_failed", at = time() }
+			return { ok = false, reason = "read_failed" }
+		end
+		local okItem, _, _, quality, _, _, _, _, maxStack, _, _, sellPrice = pcall(infoItemFn, link)
+		local stack = math.max(1, math.floor(okItem and tonumber(maxStack) or buyStack))
+		local sell = okItem and tonumber(sellPrice) or 0
+		if not available then available = -1 end
+		available = math.floor(available)
+		items[id] = {
+			item = id, name = tostring(info.name or ("物品#" .. id)), q = tonumber(quality) or 1,
+			icon = tonumber(info.texture) or 0, stack = stack, sell = sell, original = sell * 4,
+			price = rawPrice / buyStack, rawPrice = rawPrice, buyStack = buyStack,
+			available = available, limited = available >= 0, vendor = merchantName,
+			observedAt = time(), source = "measured",
+		}
+	end
+	local db = GetDB()
+	db.vendors = type(db.vendors) == "table" and db.vendors or {}
+	db.vendors.items = type(db.vendors.items) == "table" and db.vendors.items or {}
+	for id, record in pairs(items) do db.vendors.items[id] = record end
+	local collected = 0
+	for _ in pairs(items) do collected = collected + 1 end
+	db.vendors.lastStatus = { ok = collected > 0, reason = collected > 0 and "ok" or "no_valid_items",
+		count = collected, at = time(), vendor = merchantName }
+	ns.vendorCollectStatus = db.vendors.lastStatus
+	ns.vendorRevision = (ns.vendorRevision or 0) + 1
+	EnsureData()
+	InvalidatePrices()
+	if ns.window and ns.window:IsShown() then ns.ScheduleRender(0.1) end
+	return { ok = collected > 0, count = collected, reason = collected > 0 and "ok" or "no_valid_items" }
+end
+
 -- ============================ 斜杠命令 ============================
 SLASH_WUXIANCRAFT1 = "/wuxiancraft"
 SLASH_WUXIANCRAFT2 = "/zzlr"
 SlashCmdList["WUXIANCRAFT"] = function(msg)
 	msg = string.match(msg or "", "^%s*(.-)%s*$")
 	local cmd = string.lower(msg or "")
-	if cmd == "" or cmd == "show" then
+	if cmd == "商人" or cmd == "vendor" then
+		ns.SetMode("vendor")
+		ToggleWindow(true)
+	elseif cmd == "制造" or cmd == "craft" then
+		ns.SetMode("craft")
+		ToggleWindow(true)
+	elseif cmd == "" or cmd == "show" then
 		ToggleWindow()
 	elseif cmd == "status" or cmd == "数据" then
 		local d = EnsureData()
@@ -2458,6 +3130,12 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 				local b = kp[p.sk]
 				if b then kstr[#kstr + 1] = ("%s %d/%d"):format(p.name, b[1], b[2]) end
 			end
+			local vev = ns.GetVendorEval(pm)
+			local s = vev.summary
+			local status = ns.vendorCollectStatus or (GetDB().vendors and GetDB().vendors.lastStatus)
+			local statusText = status and ((status.reason or "?") .. " · " .. AgeStr(status.at)) or "未采集"
+			Print(("商人 %d 种 · 实测 %d · 可做 %d · 保守日利 %s · 首批占用 %s · 距1000G %s · 最近采集 %s"):format(
+				s.total, s.measured, s.doable, ShortMoney(s.daily), ShortMoney(s.occupied), ShortMoney(s.gap), statusText))
 			Print(("只看我会做的：已学配方 %s 条（按配方法术 IsPlayerSpell 判定；勾顶部「只看我会做」）"):format(table.concat(kstr, " · ")))
 		else
 			Print("没有数据：先在电脑上运行 skills/wuxian-craft/build_craft.py")
@@ -2471,7 +3149,7 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 			Print("没能开始同步：" .. (reasons[why] or tostring(why)))
 		end
 	else
-		Print("用法：点拍卖行标题栏「无限千金」按钮或 /zzlr 开关窗口 · /zzlr 数据 看实时价/同步记录 · /zzlr 同步 立即整服扫描（拍卖行要开着）")
+		Print("用法：/zzlr 开关 · /zzlr 商人 / /zzlr 制造 切换并显示 · /zzlr 数据 看行情与商人统计 · /zzlr 同步 扫描（拍卖行要开着）")
 	end
 end
 
@@ -2642,6 +3320,48 @@ WB:Expose("conservative", function(args)
 	return out
 end, "按保守日利从高到低返回可信且可试单的配方；args: {prof, mine, limit}")
 
+WB:Expose("vendor", function(args)
+	local d = EnsureData()
+	if not d then return { data = false, top = {} } end
+	args = type(args) == "table" and args or {}
+	local item = tonumber(args.item)
+	local limit = math.max(1, math.min(100, math.floor(tonumber(args.limit) or 50)))
+	local key = ({ consDaily = "daily", profit = "profit", roi = "roi", padding = "padding",
+		units = "units", cost = "cost", price = "price" })[args.sort] or "daily"
+	local desc = args.desc ~= false
+	local ev = ns.GetVendorEval()
+	local list = {}
+	for _, e in ipairs(ev.rows) do
+		if not item or e.item == item then list[#list + 1] = e end
+	end
+	table.sort(list, function(a, b)
+		local av, bv = tonumber(a[key]) or -1e15, tonumber(b[key]) or -1e15
+		if av == bv then return a.item < b.item end
+		return desc and av > bv or av < bv
+	end)
+	local out = { data = true, total = #list, sort = key, desc = desc,
+		settings = { capital = ns.GetVendorSettings().capital, discount = ns.GetVendorSettings().discount,
+			fee = ns.GetVendorSettings().fee, minMargin = ns.GetVendorSettings().minMargin },
+		summary = {}, collection = ns.vendorCollectStatus or (GetDB().vendors and GetDB().vendors.lastStatus), top = {} }
+	for k, v in pairs(ev.summary) do out.summary[k] = v end
+	for i, e in ipairs(list) do
+		if i > limit then break end
+		out.top[i] = { item = e.item, name = e.name, stack = e.stack, source = e.source,
+			measured = e.measured, limited = e.limited, available = e.available, vendor = e.vendor,
+			observedAt = e.observedAt, rawPrice = e.rawPrice, buyStack = e.buyStack,
+			original = e.original, cost = e.cost, discount = e.discount,
+			price = e.price, priceSource = e.priceSource, secondPrice = e.secondPrice, edge = e.edge,
+			profit = e.profit, roi = e.roi, breakEven = e.breakEven, padding = e.padding,
+			paddingPct = e.paddingPct, minMargin = e.minMargin, fee = e.fee, qty = e.qty,
+			tv = e.tv, guguPrice = e.guguPrice, rank = e.rank, du = e.du,
+			stockDays = e.stockDays, trusted = e.trusted, units = e.units,
+			daily = e.daily, conservativeDaily = e.daily, capacity = e.capacity,
+			dailyGroups = e.dailyGroups, trialGroups = e.trialGroups, trialCost = e.trialCost,
+			trialItems = e.trialItems, risk = e.risk, lowConfidence = e.lowConfidence, reason = e.reason }
+	end
+	return out
+end, "商人套利：估算/实测成本、AH价、净利/ROI、安全垫、保守日利/首批/风险与汇总；args: {item, limit=1..100, sort='consDaily'|'profit'|'roi'|'padding'|'units'|'cost'|'price', desc}")
+
 -- ============================ 渲染调度 ============================
 function ns.ScheduleRender(delay)
 	if ns._renderPend then return end
@@ -2666,6 +3386,7 @@ events:RegisterEvent("COMMODITY_SEARCH_RESULTS_ADDED")
 events:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
 events:RegisterEvent("ITEM_SEARCH_RESULTS_ADDED")
 events:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
+events:RegisterEvent("MERCHANT_SHOW")
 events:SetScript("OnEvent", function(_, event, arg1)
 	if event == "ADDON_LOADED" then
 		if arg1 == addonName then
@@ -2717,6 +3438,14 @@ events:SetScript("OnEvent", function(_, event, arg1)
 		if type(arg1) == "table" and ns.tracked and ns.tracked[tonumber(arg1.itemID) or -1] then
 			CaptureItemKey(arg1)
 			ns.ScheduleRender(0.3)
+		end
+	elseif event == "MERCHANT_SHOW" then
+		-- 只响应玩家已经打开的商人；不主动开面板或调用购买接口。
+		local ok, result = pcall(ns.CollectMerchant)
+		if not ok then
+			ns.vendorCollectStatus = { ok = false, reason = "read_failed", at = time() }
+		elseif result and not result.ok and result.reason ~= "no_valid_items" then
+			Print("商人只读采集未完成：" .. tostring(result.reason))
 		end
 	elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
 		InvalidatePrices()
