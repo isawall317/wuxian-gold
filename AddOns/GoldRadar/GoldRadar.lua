@@ -259,10 +259,11 @@ events:SetScript("OnEvent", function(_, event, arg1)
 	elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" and scan.state == "running" then
 		local step = scan.current
 		if not (step and step.kind == "browse") then return end
-		-- 在浏览结果里找精确同名物品，记下它的 ID
+		-- 在浏览结果里找精确同名物品，记下它的 ID（GetBrowseResults 每项是 { itemKey = ItemKey, ... }）
 		local results = C_AuctionHouse.GetBrowseResults()
-		for _, key in ipairs(results) do
-			local info = C_AuctionHouse.GetItemKeyInfo(key)
+		for _, result in ipairs(results) do
+			local key = type(result) == "table" and (result.itemKey or result) or nil
+			local info = key and C_AuctionHouse.GetItemKeyInfo(key)
 			if info and info.itemName == step.name and key.itemID and key.itemID > 0 then
 				ns.db.ids[step.name] = key.itemID
 				step.done = true
@@ -302,8 +303,9 @@ events:SetScript("OnEvent", function(_, event, arg1)
 		if not (step and step.kind == "browse") then return end
 		-- 物品数据到齐了，重查一遍浏览结果
 		local results = C_AuctionHouse.GetBrowseResults()
-		for _, key in ipairs(results) do
-			local info = C_AuctionHouse.GetItemKeyInfo(key)
+		for _, result in ipairs(results) do
+			local key = type(result) == "table" and (result.itemKey or result) or nil
+			local info = key and C_AuctionHouse.GetItemKeyInfo(key)
 			if info and info.itemName == step.name and key.itemID and key.itemID > 0 then
 				ns.db.ids[step.name] = key.itemID
 				step.done = true
