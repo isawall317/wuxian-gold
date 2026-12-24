@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.9.5
+-- 无限千金（WuxianCraft）0.9.6
 -- 数据：WuxianCraft_Data.lua（配方结构 + 物品表咕咕兜底价 + 咕咕成交活跃数据，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低）：
 --   1) 你在拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -9,8 +9,10 @@
 --           检查一次（受无限副本手册 15 分钟冷却限制）。每次新快照对关注物品（配方产物+材料）记一条历史
 --           {时间, 最低价, 在售量}，保留最新 + 前 10 次共 HIST_MAX 条，用来算趋势（价/量 较上次、较前 10 次均值）。
 -- 活跃度（0.4.0）：物品表里的 tr=咕咕流动性排名(0-100)、tv=咕咕24h成交额(铜，fetch_turnover.py 抓的 turnover 接口)。
---           日成交量估 = tv / 咕咕价；库存天 = 在售量 / 日成交量估；日利潜 = 单件利润 × 日成交量估（乐观）。
---           「只看活跃」= 咕咕流动性排名 ≥ ACTIVE_RANK(90)。数据来自外部统计（非实时），价格仍以游戏内实时为准。
+--           日成交量估 = tv / 咕咕价；库存天 = 在售量 / 日成交量估；pot = 单件利润 × 日成交量估（乐观上限，保留兼容）。
+-- 保守日利（0.9.6）：95% 让价并扣 5% 手续费后的利润 × min(咕咕日成交×10%, 在售×25%) × min(1, 活跃排名/90)。
+--           库存天<0.2 / 无成交数据 / 无挂单 / 让价后不盈利均不给保守日利；试单最多 3 件（详见 SKILL.md）。
+--           「只看可试」= 有保守日利且建议试单 1-3 件；不虚构次低价或上架费，缺数据时降级为固定让价。
 -- 0.5.0：加烹饪(185，已学)；「只看我会做的」= IsPlayerSpell(配方 spell) 为真（r.sp 来自无限图鉴 recipes.json 的 spell）。
 -- 用无限工坊开发：AGENTS.md 写了怎么热加载、看报错、截图。
 local addonName, ns = ...
@@ -103,6 +105,25 @@ local function ShortMoney(c)
 	return MoneyStr(c)
 end
 
+-- 保守日利列只有 72px：金额压缩到固定短格式，尾部才放得下试单次数。
+local function ConservativeCellText(c, trial)
+	local g = tonumber(c)
+	local money
+	if not g then money = "—"
+	else
+		g = g / 10000
+		if g >= 1e8 then money = ("%d亿金"):format(math.floor(g / 1e8 + 0.5))
+		elseif g >= 1e4 then money = ("%d万金"):format(math.floor(g / 1e4 + 0.5))
+		elseif g >= 100 then money = ("%d金"):format(math.floor(g + 0.5))
+		elseif g >= 1 then money = ("%.1f金"):format(g)
+		elseif g >= 0.01 then money = ("%.2f金"):format(g)
+		else money = "<.01金" end
+	end
+	if (tonumber(trial) or 0) > 0 then money = money .. "试" .. tostring(trial) end
+	return money
+end
+ns.ConservativeCellText = ConservativeCellText
+
 -- 库存天数
 local function DaysStr(d)
 	if not d then return "—" end
@@ -158,6 +179,19 @@ local HIST_MAX = 11                 -- 最新 1 次 + 前面 10 次
 local AUTO_SYNC_AGE = 300           -- 打开拍卖行时，快照比这更旧就自动扫一次（实际受无限副本手册冷却限制）
 local AUTO_TICK = 60                -- 拍卖行开着时每 60 秒检查一次
 local ACTIVE_RANK = 90              -- 「只看活跃」：咕咕流动性排名 ≥ 90
+local CONSERVATIVE_UNDERCUT = 0.95  -- 让价 5%：不假设永远卖在最低挂单价
+local CONSERVATIVE_DEMAND_SHARE = 0.10 -- 自己最多承接外部日成交的 10%，不是包下全市场
+local CONSERVATIVE_STOCK_SHARE = 0.25 -- 日销量最多为当前在售的 25%，避免库存天很小时仍报全天销量
+local MIN_TRUST_STOCK_DAYS = 0.2    -- 咕咕日成交与在售快照明显冲突时，不给保守日利
+local TRIAL_MAX = 3                 -- 小批量验证：最多 3 件，不把保守日利当成满仓建议
+local CONSERVATIVE = {
+	undercut = CONSERVATIVE_UNDERCUT,
+	demandShare = CONSERVATIVE_DEMAND_SHARE,
+	stockShare = CONSERVATIVE_STOCK_SHARE,
+	minStockDays = MIN_TRUST_STOCK_DAYS,
+	trialMax = TRIAL_MAX,
+}
+ns.conservativeConfig = CONSERVATIVE
 
 local function EnsureData()
 	local d = WuxianCraftData
@@ -252,8 +286,8 @@ local function FitText(fs, text, maxW)
 end
 
 -- ============================ 实时价格层 ============================
--- 每条价格记录: { p=价格(铜)|nil, q=在售数量, src="ah"|"scan"|"scan0"|"auct"|"gg",
---                t=实时观测时间(秒), absent=true 表示最新整服扫描里没有挂单, pfrom="auct"|"gg" }
+-- 每条价格记录: { p=价格(铜)|nil, p2=次低挂单价(铜，仅实际观测到才有), q=在售数量,
+--                src="ah"|"scan"|"scan0"|"auct"|"gg", t=实时观测时间(秒), absent=true 表示最新整服扫描里没有挂单, pfrom="auct"|"gg" }
 local function GetScanner()
 	local df = rawget(_G, "DF_NS")
 	local S = df and df.ProfAuctionScanner
@@ -279,16 +313,18 @@ local function GetDB()
 	return db
 end
 
-local function RecordLive(id, p, q)
+-- p2 是该搜索时刻实际观测到的次低挂单，不用外部 7 日参考价冒充。
+local function RecordLive(id, p, q, p2)
 	if not (p and p > 0) then return end
 	if ns.tracked and not ns.tracked[id] then return end
 	local db = GetDB()
 	local rec = db.live[id]
 	if not rec then
-		db.live[id] = { p = p, q = q or 0, t = time() }
-	else
-		rec.p, rec.q, rec.t = p, q or 0, time()
+		rec = {}
+		db.live[id] = rec
 	end
+	rec.p, rec.q, rec.t = p, q or 0, time()
+	rec.p2 = (p2 and p2 > 0) and p2 or nil
 end
 
 local function CaptureCommodity(itemID)
@@ -296,19 +332,20 @@ local function CaptureCommodity(itemID)
 	if not A or type(A.GetNumCommoditySearchResults) ~= "function" then return end
 	local ok, n = pcall(A.GetNumCommoditySearchResults, itemID)
 	if not ok or type(n) ~= "number" or n <= 0 then return end
-	local best, qty = nil, 0
+	local best, second, qty = nil, nil, 0
 	local limit = math.min(n, 200)
 	for i = 1, limit do
 		local ok2, info = pcall(A.GetCommoditySearchResultInfo, itemID, i)
 		if ok2 and type(info) == "table" then
 			local up = tonumber(info.unitPrice)
 			if up and up > 0 then
-				if not best or up < best then best = up end
+				if not best or up < best then second, best = best, up
+				elseif not second or up < second then second = up end
 				qty = qty + (tonumber(info.quantity) or 0)
 			end
 		end
 	end
-	if best then RecordLive(itemID, best, qty) end
+	if best then RecordLive(itemID, best, qty, second) end
 end
 
 local function CaptureItemKey(itemKey)
@@ -320,7 +357,7 @@ local function CaptureItemKey(itemKey)
 	if not A or type(A.GetNumItemSearchResults) ~= "function" then return end
 	local ok, n = pcall(A.GetNumItemSearchResults, itemKey)
 	if not ok or type(n) ~= "number" or n <= 0 then return end
-	local best, qty = nil, 0
+	local best, second, qty = nil, nil, 0
 	local limit = math.min(n, 200)
 	for i = 1, limit do
 		local ok2, info = pcall(A.GetItemSearchResultInfo, itemKey, i)
@@ -329,12 +366,13 @@ local function CaptureItemKey(itemKey)
 			local b = tonumber(info.buyoutAmount) or 0
 			if q > 0 and b > 0 then
 				local unit = b / q
-				if not best or unit < best then best = unit end
+				if not best or unit < best then second, best = best, unit
+				elseif not second or unit < second then second = unit end
 				qty = qty + q
 			end
 		end
 	end
-	if best then RecordLive(id, best, qty) end
+	if best then RecordLive(id, best, qty, second) end
 end
 
 -- 为所有关注物品算一份价格表（每次 Render 重算；数据量 ~500 种，很快）
@@ -349,26 +387,34 @@ local function BuildPriceMap()
 	local meta = pm.meta
 	local dfmap = pm.df
 	for id, it in pairs(d.items) do
-		local liveT, liveP, liveQ, liveSrc, absent
+		local liveT, liveP, liveQ, liveP2, liveSrc, absent
 		if own then
 			local o = own[id]
 			if type(o) == "table" and o.t and (now - o.t) <= OWN_MAX_AGE and (tonumber(o.p) or 0) > 0 then
-				liveT, liveP, liveQ, liveSrc = o.t, tonumber(o.p), tonumber(o.q) or 0, "ah"
+				liveT, liveP, liveQ, liveP2, liveSrc = o.t, tonumber(o.p), tonumber(o.q) or 0, tonumber(o.p2), "ah"
 			end
 		end
 		if S then
-			local ok, p, q, _book, valid, smeta = pcall(S.GetAuctionQuote, id)
+			local ok, p, q, book, valid, smeta = pcall(S.GetAuctionQuote, id)
 			if ok and valid == true then
 				local t = type(smeta) == "table" and tonumber(smeta.observedAt) or nil
 				if t then
 					local qn = tonumber(q) or 0
 					local up = (p and p > 0 and qn > 0) and p or 0
-					dfmap[id] = { t = t, p = up, q = qn }
+					-- 只认扫描器实际返回的挂单价格簿；找不到严格更高的价格就不编次低价。
+					local p2
+					if type(book) == "table" and type(book.prices) == "table" then
+						for _, bp in ipairs(book.prices) do
+							bp = tonumber(bp)
+							if bp and bp > up and (not p2 or bp < p2) then p2 = bp end
+						end
+					end
+					dfmap[id] = { t = t, p = up, q = qn, p2 = p2 }
 					if not liveT or t > liveT then
 						if up > 0 then
-							liveT, liveP, liveQ, liveSrc, absent = t, up, qn, "scan", false
+							liveT, liveP, liveQ, liveP2, liveSrc, absent = t, up, qn, p2, "scan", false
 						else
-							liveT, liveP, liveQ, liveSrc, absent = t, nil, 0, "scan0", true
+							liveT, liveP, liveQ, liveP2, liveSrc, absent = t, nil, 0, nil, "scan0", true
 						end
 					end
 				end
@@ -376,7 +422,7 @@ local function BuildPriceMap()
 		end
 		local rec
 		if liveT then
-			rec = { p = liveP, q = liveQ or 0, t = liveT, src = liveSrc, absent = absent }
+			rec = { p = liveP, q = liveQ or 0, p2 = liveP2, t = liveT, src = liveSrc, absent = absent }
 		end
 		if AuD then
 			local okp, ap = pcall(AuD.GetPrice, AuD, tostring(id))
@@ -502,8 +548,95 @@ local function PriceNote(rec)
 end
 
 -- ============================ 计算与排序 ============================
+-- 纯计算入口：次低价只有调用方提供可信观测时才用；不拿 7 日参考价冒充次低价。
+-- input = {cost, revenue, price, qty, out, fee, du, stock, rank, tv, known, nextPrice}
+-- 日销量先连续计算再向下取整：不足 1 件时不四舍五入成 1，避免无销量却报利润。
+local function CalculateConservative(input)
+	input = input or {}
+	local out = math.max(1, tonumber(input.out) or 1)
+	local qty = math.max(0, math.floor(tonumber(input.qty) or 0))
+	local price = tonumber(input.price) or 0
+	local revenue = tonumber(input.revenue) or 0
+	local cost = tonumber(input.cost) or 0
+	local fee = tonumber(input.fee) or 0.05
+	local stock = math.max(0, tonumber(input.stock) or qty)
+	local du = tonumber(input.du)
+	local rank = math.max(0, math.min(100, tonumber(input.rank) or 0))
+	local days = (du and du > 0 and stock > 0) and stock / du or nil
+	local tv = tonumber(input.tv)
+	local trusted = (tv or 0) > 0 and du and du > 0 and stock > 0 and rank > 0
+		and days and days >= MIN_TRUST_STOCK_DAYS or false
+	local result = {
+		trusted = trusted,
+		lowConfidence = (tv or 0) > 0 and not trusted,
+		stockDays = days,
+		trial = 0,
+		trialItems = 0,
+		priceSource = "none",
+	}
+	if input.known == false then
+		result.reason, result.lowConfidence, result.trusted = "未学配方", false, false
+		return result
+	end
+	if cost <= 0 or revenue <= 0 or price <= 0 then
+		result.reason = "缺价" ; return result
+	end
+	local conservativeRevenue = revenue * CONSERVATIVE_UNDERCUT
+	if revenue == price * out and tonumber(input.nextPrice) and input.nextPrice > 0 then
+		-- 有真实次低价：最多卖到次低价再让 5%，且绝不高于当前最低价。
+		conservativeRevenue = math.min(revenue, input.nextPrice * CONSERVATIVE_UNDERCUT * out)
+		result.priceSource = "next"
+	else
+		result.priceSource = "undercut"
+	end
+	result.price = conservativeRevenue / out
+	result.profit = conservativeRevenue * (1 - fee) - cost
+	if result.profit <= 0 then result.reason = "让价后不盈利" ; return result end
+	if qty <= 0 then result.reason = "当前无挂单，需求未验证" ; return result end
+	-- 试单按制作次数计，但总件数严格不超过 3；单次产出本身超过 3 件时不建议试单。
+	local maxTrial = math.floor(TRIAL_MAX / out)
+	if maxTrial < 1 then result.reason = "单次产出超过3件，无法小批试单" ; return result end
+	if trusted then
+		local rankFactor = math.min(1, rank / ACTIVE_RANK)
+		local demand = math.min(du * CONSERVATIVE_DEMAND_SHARE, stock * CONSERVATIVE_STOCK_SHARE) * rankFactor
+		local units = math.floor(demand + 1e-9)
+		result.rankFactor = rankFactor
+		result.demand = demand
+		result.units = units
+		if units > 0 then
+			result.daily = result.profit * units / out
+			result.trial = math.min(maxTrial, math.max(1, math.floor(units / out)))
+		else
+			result.reason = "保守日销量不足1件"
+			result.trial = 1 -- 只验证成交，不把它算成日收益
+		end
+	else
+		local why
+		if tv == 0 then why = "咕咕24h无成交"
+		elseif (tv or 0) <= 0 then why = "缺咕咕成交数据"
+		elseif rank <= 0 then why = "缺咕咕活跃排名"
+		else why = "成交额与在售量矛盾（库存天<0.2）" end
+		result.reason = why
+		result.trial = tv == 0 and 0 or 1
+	end
+	result.trialItems = (result.trial or 0) * out
+	return result
+end
+ns.CalculateConservative = CalculateConservative
+
+local function EvalResult(e)
+	return { item = e.r.item, name = e.r.name, prof = e.r.sk, spec = e.r.spec,
+		cost = e.cost, revenue = e.revenue, price = e.price, profit = e.profit, roi = e.roi, qty = e.qty,
+		rank = e.rank, tv = e.tv, du = e.du, actDays = e.actDays, pot = e.pot, sp = e.sp, known = e.known,
+		conservativePrice = e.consPrice, conservativePriceSource = e.consPriceSource,
+		conservativeProfit = e.consProfit, conservativeUnits = e.consUnits,
+		conservativeDaily = e.consDaily, trial = e.trial, trialItems = e.trialItems,
+		lowConfidence = e.lowConfidence,
+		conservativeReason = e.consReason }
+end
+
 local SORT_LABELS = { name = "物品", cost = "成本", price = "售价", profit = "利润", roi = "利润率", qty = "在售",
-	trend = "趋势", active = "活跃", potential = "日利潜" }
+	trend = "趋势", active = "活跃", consDaily = "保守日利" }
 
 local function SortDirText(key, desc)
 	if key == "name" then return desc and "Z→A" or "A→Z" end
@@ -583,10 +716,22 @@ local function EvalAll(pm)
 		-- 「只看我会做的」：配方里记录的配方法术（IsPlayerSpell）；没记 sp 的当会做（不误藏）
 		e.sp = tonumber(r.sp) or 0
 		e.known = (e.sp == 0) or (IsPlayerSpell(e.sp) and true or false)
+		local cons = CalculateConservative({ cost = e.cost, revenue = e.revenue, price = e.price,
+			qty = e.qty, out = r.out, fee = fee, du = du, stock = stock, rank = e.rank, tv = tv,
+			known = e.known, nextPrice = pm[r.item] and pm[r.item].p2 })
+		e.consPrice, e.consPriceSource = cons.price, cons.priceSource
+		e.consProfit, e.consUnits, e.consDaily = cons.profit, cons.units, cons.daily
+		e.conservativeDaily = e.consDaily or -1e15 -- 供旧版通用数字排序兼容；展示用 consDaily
+		e.trial, e.trialItems, e.lowConfidence, e.consReason = cons.trial, cons.trialItems,
+			cons.lowConfidence, cons.reason
+		e.consStockDays = cons.stockDays
 		ev[#ev + 1] = e
 	end
 	return ev
 end
+-- 纯计算入口供热加载后的离屏验证使用；不会打开窗口、搜索拍卖行或触发制作面板。
+ns.EvalAll = EvalAll
+ns.BuildPriceMap = BuildPriceMap
 
 local function RowSource(e, now)
 	if e.bad then return "无价", "gg" end
@@ -643,7 +788,11 @@ local function TrendCellText(tr)
 end
 
 -- ============================ 视图状态 ============================
-ns.view = ns.view or { prof = nil, sort = "profit", desc = true, onlyProfit = false, onlyActive = false, onlyMine = false, page = 1 }
+ns.view = ns.view or { prof = nil, sort = "profit", desc = true, onlyProfit = false, onlyActive = false,
+	onlyTrial = false, onlyMine = false, page = 1 }
+-- 0.9.6 起表格列改排保守日利；旧视图若还记着 potential（乐观日利潜）就迁到新列。
+if ns.view.sort == "potential" then ns.view.sort = "consDaily" end
+ns.view.onlyTrial = ns.view.onlyTrial == true
 
 local function Filtered(ev)
 	local view = ns.view
@@ -656,6 +805,7 @@ local function Filtered(ev)
 			all[#all + 1] = e
 			if ((not view.onlyProfit) or ((e.profit or -1) > 0))
 				and ((not view.onlyActive) or ((e.rank or 0) >= ACTIVE_RANK))
+				and ((not view.onlyTrial) or ((e.trial or 0) > 0))
 				and ((not view.onlyMine) or e.known) then
 				rows[#rows + 1] = e
 			end
@@ -685,9 +835,9 @@ end
 local ROWS_PER_PAGE = 15
 -- 列宽按实测文本最大宽 + 10px 间距排（窗口 1010 宽）；避免列与列文字相碰
 local COL = { name = 14, cost = 174, price = 268, profit = 362, roi = 456, qty = 528, trend = 588,
-	active = 722, potential = 860, src = 942 }
+	active = 722, consDaily = 860, src = 942 }
 local COL_W = { name = 150, cost = 84, price = 84, profit = 84, roi = 62, qty = 50, trend = 124,
-	active = 128, potential = 72 }
+	active = 128, consDaily = 72 }
 local HEADER_Y = -112
 local ROW_START_Y = -134
 local ROW_PITCH = 23
@@ -696,7 +846,7 @@ local ROW_PITCH = 23
 local CARD_W = 480
 local CARD_PAD = 16
 local CARD_INNER = CARD_W - 2 * CARD_PAD
-local CARD_VER = "0.9.1"
+local CARD_VER = "0.9.6"
 local C_DIM = { 0.64, 0.67, 0.72 }
 local C_TEXT = { 0.92, 0.94, 0.96 }
 local C_HEAD = { 0.98, 0.95, 0.86 }
@@ -712,13 +862,13 @@ local function EnsureCard()
 	local c = ns.card
 	if c and c._cardVer == CARD_VER then return c end
 	if c then c:Hide() end
-	c = _G.WuxianCraftCardV4
+	c = _G.WuxianCraftCardV5
 	if c and c._cardVer == CARD_VER then
 		ns.card = c
 		if c.measure then c.measure:SetAlpha(0) end
 		return c
 	end
-	c = CreateFrame("Frame", "WuxianCraftCardV4", UIParent)
+	c = CreateFrame("Frame", "WuxianCraftCardV5", UIParent)
 	c._cardVer = CARD_VER
 	ns.card = c
 	c:SetSize(CARD_W, 260)
@@ -783,7 +933,7 @@ local function EnsureCard()
 	SetFS(c.foot, c.fonts.foot)
 	-- measure 用于测宽，必须不可见：SetFontObject 会把 SetAlpha 重置成 1，所以字号设完后再隐藏一次
 	c.measure:SetAlpha(0)
-	c.foot:SetText("咕咕活跃/成交额为外部统计（非实时）：日成交量估=24h成交额÷咕咕价；库存天=在售÷日成交；日利潜=利润×日成交（乐观）")
+	c.foot:SetText("咕咕活跃/成交额为外部统计（非实时）。乐观上限=利润×咕咕日成交；保守日利=保守利润×min(日成交×10%，在售×25%)×min(1，活跃/90)。保守售价取次低价让5%（有实际观测时）或最低价让5%，再扣5%手续费；库存天<0.2、缺数据、无挂单、不盈利时不估；试单最多3件。未计押金/上架费。")
 	c.texts, c.bars, c.seps, c.sparks, c.tiles, c.ticks, c.stripes = {}, {}, {}, {}, {}, {}, {}
 	return c
 end
@@ -1042,6 +1192,31 @@ function ns.ShowRowTooltip(row, e, pm)
 		end
 		T(tx2 + 12, y - 51, tw2 - 24, fonts.small, subRC, subR)
 		y = y - 64 - 12
+	end
+
+	-- ①-b 保守估算：旧「日利潜」保留为乐观上限，这里给可行动的保守口径与试单量。
+	if not e.bad then
+		section("保守估算 / 建议试单", e.lowConfidence and "低可信" or nil)
+		local cDaily = e.consDaily and ShortMoney(e.consDaily) or "—"
+		local cUnits = e.consUnits and (tostring(e.consUnits) .. " 件/日") or "—"
+		local cTrial = (e.trial or 0) > 0
+			and (tostring(e.trial) .. " 次 / " .. tostring(e.trialItems or 0) .. " 件") or "不建议"
+		local cc = e.consDaily and e.consDaily > 0 and GREEN or C_DIM
+		T(CARD_PAD, y, CARD_INNER, fonts.body, cc,
+			"保守日利 " .. cDaily .. " · 建议试单 " .. cTrial .. " · 保守日销量 " .. cUnits)
+		y = y - 19
+		local cPrice = e.consPrice and MoneyStr(e.consPrice) or "—"
+		local cProfit = e.consProfit and MoneyStr(e.consProfit) or "—"
+		local basis = e.consPriceSource == "next" and "次低价让5%" or "最低价让5%"
+		T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
+			"保守售价 " .. cPrice .. "（" .. basis .. "）· 单次保守利润 " .. cProfit)
+		y = y - 19
+		local why = e.consReason
+		if not why then
+			why = "日销量=min(咕咕日成交×10%，在售×25%)×min(1，活跃/90)"
+		end
+		T(CARD_PAD, y, CARD_INNER, fonts.small, e.lowConfidence and RED or C_FAINT, why)
+		y = y - 19
 	end
 
 	-- ② 活跃 / 库存天 条形
@@ -1451,7 +1626,7 @@ function ns.ClickRow(row, e)
 	end
 end
 
-local WINDOW_VER = "0.9.0"
+local WINDOW_VER = "0.9.6"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -1580,9 +1755,27 @@ local function MakeWindow()
 		w.filterMineLabel = lbl
 	end
 
+	-- 只看可试（建议试单 1-3 件；冲突/未知需求也可能给 1 件验证，不新增列，放在筛选区第二行右侧）
+	if not w.filterTrial then
+		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
+		cb:SetSize(20, 20)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -78)
+		cb:SetScript("OnClick", function(self)
+			ns.view.onlyTrial = self:GetChecked() == true
+			ns.view.page = 1
+			ns.Render()
+		end)
+		local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		lbl:SetPoint("RIGHT", cb, "LEFT", -2, 0)
+		lbl:SetText("只看可试")
+		lbl:SetTextColor(0.9, 0.9, 0.9)
+		w.filterTrial = cb
+		w.filterTrialLabel = lbl
+	end
+
 	-- 表头（可点击排序）
 	w.headers = w.headers or {}
-	for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "potential" }) do
+	for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "consDaily" }) do
 		local h = w.headers[key]
 		if not h then
 			h = CreateFrame("Button", nil, w)
@@ -1618,7 +1811,7 @@ local function MakeWindow()
 
 	-- 数据行
 	w.rows = w.rows or {}
-	local fieldOf = { "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "potential", "src" }
+	local fieldOf = { "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "consDaily", "src" }
 	for i = 1, ROWS_PER_PAGE do
 		local row = w.rows[i]
 		if not row then
@@ -1764,6 +1957,7 @@ function ns.Render()
 	w.MakeTabs()
 	w.filter:SetChecked(ns.view.onlyProfit == true)
 	if w.filterActive then w.filterActive:SetChecked(ns.view.onlyActive == true) end
+	if w.filterTrial then w.filterTrial:SetChecked(ns.view.onlyTrial == true) end
 	if w.filterMine then w.filterMine:SetChecked(ns.view.onlyMine == true) end
 
 	local pm = BuildPriceMap()
@@ -1858,19 +2052,20 @@ function ns.Render()
 				fs.active:SetText("—")
 				fs.active:SetTextColor(GREY[1], GREY[2], GREY[3])
 			end
-			if e.potential and e.potential > 0 then
-				fs.potential:SetText(ShortMoney(e.potential))
-				fs.potential:SetTextColor(GOLD[1], GOLD[2], GOLD[3])
+			local consTxt, consCol
+			if e.consDaily and e.consDaily > 0 then
+				consTxt, consCol = ConservativeCellText(e.consDaily, e.trial), GREEN
 			else
-				fs.potential:SetText("—")
-				fs.potential:SetTextColor(GREY[1], GREY[2], GREY[3])
+				consTxt, consCol = ConservativeCellText(nil, e.trial), e.lowConfidence and RED or GREY
 			end
+			fs.consDaily:SetText(FitText(fs.consDaily, consTxt, COL.src - COL.consDaily - 10))
+			fs.consDaily:SetTextColor(consCol[1], consCol[2], consCol[3])
 			local sl, sc = RowSource(e, now)
 			local scol = SRC_COLOR[sc] or GREY
 			fs.src:SetText(sl)
 			fs.src:SetTextColor(scol[1], scol[2], scol[3])
 		else
-			for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "potential", "src" }) do
+			for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "consDaily", "src" }) do
 				fs[key]:SetText("")
 			end
 		end
@@ -1878,8 +2073,8 @@ function ns.Render()
 	end
 
 	w.pageText:SetText(("第 %d / %d 页"):format(view.page, pages))
-	w.note:SetText(("排序：%s %s · 显示 %d / %d 条 · 只看活跃≥%d · 只看我会做 · 悬停看卡片 · 点条目=拍卖行搜索+制作面板"):format(
-		SORT_LABELS[view.sort] or tostring(view.sort), SortDirText(view.sort, view.desc), #rows, total, ACTIVE_RANK))
+	w.note:SetText(("排序：%s %s · 显示 %d / %d 条 · 保守日利只给可信估算 · 可试单最多%d件 · 悬停看公式 · 点条目=拍卖行搜索+制作面板"):format(
+		SORT_LABELS[view.sort] or tostring(view.sort), SortDirText(view.sort, view.desc), #rows, total, TRIAL_MAX))
 	ns.RenderHeaders()
 end
 
@@ -2164,7 +2359,7 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 					if (it.tr or 0) >= ACTIVE_RANK then actN = actN + 1 end
 				end
 			end
-			Print(("咕咕活跃：排名≥%d 的 %d/%d 种 · 已抓成交额 %d 种（无成交 %d）· 可点表头「活跃」「日利潜」排序"):format(
+			Print(("咕咕活跃：排名≥%d 的 %d/%d 种 · 已抓成交额 %d 种（无成交 %d）· 表头「活跃」按外部日成交排序，「保守日利」按可信保守估算排序"):format(
 				ACTIVE_RANK, actN, #(cache.trackedList or {}), tvN, tvZero))
 			local kp, kstr = {}, {}
 			for _, e in ipairs(ev) do
@@ -2218,7 +2413,12 @@ WB:Expose("report", function()
 			roi = e.roi, qty = e.qty, spec = r.spec, src = sl,
 			live = e.live, absent = e.absent, auct = e.auct, gg = e.gg, total = e.total,
 			rank = e.rank, tv = e.tv, du = e.du, actDays = e.actDays, pot = e.pot, sp = e.sp, known = e.known,
-			priceChg = e.tr and e.tr.priceChg or nil, qtyChg = e.tr and e.tr.qtyChg or nil }
+			priceChg = e.tr and e.tr.priceChg or nil, qtyChg = e.tr and e.tr.qtyChg or nil,
+			conservativePrice = e.consPrice, conservativePriceSource = e.consPriceSource,
+			conservativeProfit = e.consProfit, conservativeUnits = e.consUnits,
+			conservativeDaily = e.consDaily, trial = e.trial, trialItems = e.trialItems,
+			lowConfidence = e.lowConfidence,
+			conservativeReason = e.consReason }
 	end
 	return out
 end, "无限千金摘要：当前专业/排序下的前 10 条（实时价重算后的成本/售价/净利润/利润率/价源/趋势）")
@@ -2253,6 +2453,12 @@ WB:Expose("live", function()
 		local sp = tonumber(r.sp) or 0
 		if sp == 0 or IsPlayerSpell(sp) then knownN = knownN + 1 end
 	end
+	local conservativeN, trialN, lowN = 0, 0, 0
+	for _, e in ipairs(EvalAll(pm)) do
+		if e.consDaily and e.consDaily > 0 then conservativeN = conservativeN + 1 end
+		if (e.trial or 0) > 0 then trialN = trialN + 1 end
+		if e.lowConfidence then lowN = lowN + 1 end
+	end
 	return {
 		data = true, tracked = trackedN, live = liveN, scan = scanN, ah = ahN, absent = absentN, auct = auctN,
 		gg = trackedN - liveN - absentN - auctN,
@@ -2261,6 +2467,9 @@ WB:Expose("live", function()
 		ownCount = (function() local n = 0 for _ in pairs(db.live or {}) do n = n + 1 end return n end)(),
 		histItems = histItems, histMax = histMax, histMaxAllowed = HIST_MAX,
 		activeRank = actRank, activeRankMin = ACTIVE_RANK, tvKnown = tvKnown, tvZero = tvZero,
+		conservativeKnown = conservativeN, trialReady = trialN, conservativeLowConfidence = lowN,
+		conservative = { undercut = CONSERVATIVE_UNDERCUT, demandShare = CONSERVATIVE_DEMAND_SHARE,
+			stockShare = CONSERVATIVE_STOCK_SHARE, minStockDays = MIN_TRUST_STOCK_DAYS, trialMax = TRIAL_MAX },
 		mineKnown = knownN, mineTotal = totalN,
 	}
 end, "实时价覆盖情况：关注物品数、实时/扫描/搜索/无挂单/咕咕数量、同步历史次数与时间、咕咕活跃数据覆盖")
@@ -2298,6 +2507,7 @@ WB:Expose("active", function(args)
 	local prof = type(args) == "table" and tonumber(args.prof) or nil
 	local mine = type(args) == "table" and args.mine and true or false
 	local limit = type(args) == "table" and tonumber(args.limit) or 15
+	local sortKey = type(args) == "table" and args.sort == "conservative" and "conservativeDaily" or "potential"
 	local list = {}
 	for _, e in ipairs(ev) do
 		if (e.profit or -1) > 0 and (e.rank or 0) >= minRank and (not prof or e.r.sk == prof)
@@ -2306,18 +2516,46 @@ WB:Expose("active", function(args)
 		end
 	end
 	table.sort(list, function(a, b)
-		if a.potential == b.potential then return (a.profit or 0) > (b.profit or 0) end
-		return a.potential > b.potential
+		local av, bv = a[sortKey] or -1e15, b[sortKey] or -1e15
+		if av == bv then return (a.profit or 0) > (b.profit or 0) end
+		return av > bv
 	end)
-	local out = { data = true, total = #list, minRank = minRank, top = {} }
+	local out = { data = true, total = #list, minRank = minRank, sort = sortKey, top = {} }
 	for i, e in ipairs(list) do
 		if i > limit then break end
-		out.top[i] = { item = e.r.item, name = e.r.name, prof = e.r.sk, spec = e.r.spec,
-			profit = e.profit, roi = e.roi, price = e.price, cost = e.cost, qty = e.qty,
-			rank = e.rank, tv = e.tv, du = e.du, actDays = e.actDays, pot = e.pot, known = e.known }
+		out.top[i] = EvalResult(e)
 	end
 	return out
-end, "按日利潜（单件利润×咕咕日成交量估）排的活跃盈利配方 args: {minRank, prof, mine, limit}")
+end, "按乐观日利潜（默认，向后兼容）或保守日利排序的活跃盈利配方；args: {minRank, prof, mine, limit, sort='conservative'}")
+
+WB:Expose("conservative", function(args)
+	local d = EnsureData()
+	if not d then return { data = false } end
+	local pm = BuildPriceMap()
+	UpdateHistory(pm)
+	local prof = type(args) == "table" and tonumber(args.prof) or nil
+	local mine = type(args) == "table" and args.mine and true or false
+	local limit = type(args) == "table" and tonumber(args.limit) or 15
+	local list = {}
+	for _, e in ipairs(EvalAll(pm)) do
+		if e.consDaily and e.consDaily > 0 and (e.trial or 0) > 0
+			and (not prof or e.r.sk == prof) and ((not mine) or e.known) then
+			list[#list + 1] = e
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.consDaily == b.consDaily then return (a.trialItems or 0) < (b.trialItems or 0) end
+		return a.consDaily > b.consDaily
+	end)
+	local out = { data = true, total = #list, config = { undercut = CONSERVATIVE_UNDERCUT,
+		demandShare = CONSERVATIVE_DEMAND_SHARE, stockShare = CONSERVATIVE_STOCK_SHARE,
+		minStockDays = MIN_TRUST_STOCK_DAYS, trialMax = TRIAL_MAX }, top = {} }
+	for i, e in ipairs(list) do
+		if i > limit then break end
+		out.top[i] = EvalResult(e)
+	end
+	return out
+end, "按保守日利从高到低返回可信且可试单的配方；args: {prof, mine, limit}")
 
 -- ============================ 渲染调度 ============================
 function ns.ScheduleRender(delay)
