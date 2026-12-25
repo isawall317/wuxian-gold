@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.11.0：同窗口支持制造配方 / 商人套利；部落 / 联盟 / 中立三拍卖行价格数据完全分离
+-- 无限千金（WuxianCraft）0.11.1：修复点击条目的异步受保护调用；同窗口支持制造配方 / 商人套利；部落 / 联盟 / 中立三拍卖行价格数据完全分离
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -2172,23 +2172,9 @@ local function SearchInAH(name)
 		local okM, mode = pcall(f.GetDisplayMode, f)
 		if not okM or mode ~= dm.Buy then pcall(f.SetDisplayMode, f, dm.Buy) end
 	end
-	local before = ns._ahEvt or 0
+	-- 搜索只在当前点击的同步调用链里完成；不再用延时回调补搜外部拍卖行 UI。
 	local path = SearchNativeAH(f, name)
-	if path then
-		-- 0.6 秒内没有原生浏览结果事件：退回 无限副本手册 的搜索（EasyAuction / Auctionator / 原生）
-		ns._ahTok = (ns._ahTok or 0) + 1
-		local tok = ns._ahTok
-		if C_Timer and C_Timer.After then
-			C_Timer.After(0.6, function()
-				if ns._ahTok ~= tok then return end
-				if (ns._ahEvt or 0) == before then
-					local DG = rawget(_G, "DF_NS") and rawget(_G, "DF_NS").DungeonDG
-					if DG and type(DG.AHSearchName) == "function" then pcall(DG.AHSearchName, name) end
-				end
-			end)
-		end
-		return true, "ah_" .. path
-	end
+	if path then return true, "ah_" .. path end
 	return false, "ah_fail"
 end
 ns.SearchInAH = SearchInAH
@@ -2239,28 +2225,23 @@ local function OpenCraftRecipe(sk, sp)
 		if ok then opened = true end
 	end
 	if not opened then return false, "open_failed" end
-	-- 面板打开/切换可能要一两帧：轮询确认选中；OpenRecipe 没把面板打开时退回 OpenTradeSkill
+	-- 面板已同步显示时，在本次点击里完成选中；后续只轮询确认，不再调用受保护 API。
+	if SelectCraftRecipe(sp) then return true end
 	ns._clickTok = (ns._clickTok or 0) + 1
 	local tok = ns._clickTok
 	local tries = 0
-	local triedSkill = false
 	local function tick()
 		if ns._clickTok ~= tok then return end
 		local pf = rawget(_G, "ProfessionsFrame")
-		if pf and pf:IsShown() and SelectCraftRecipe(sp) then return end
+		if pf and pf:IsShown() and CurrentCraftRecipeID() == sp then return end
 		tries = tries + 1
-		if not triedSkill and tries >= 3 and sk and sk > 0 and api.OpenTradeSkill then
-			local pf2 = rawget(_G, "ProfessionsFrame")
-			if not (pf2 and pf2:IsShown()) then
-				triedSkill = true
-				pcall(api.OpenTradeSkill, sk)
-			end
-		end
 		if tries < 20 and C_Timer and C_Timer.After then
 			C_Timer.After(0.2, tick)
+		else
+			Print("制作面板没有选中该配方：请点击条目重试")
 		end
 	end
-	if C_Timer and C_Timer.After then C_Timer.After(0.15, tick) else SelectCraftRecipe(sp) end
+	if C_Timer and C_Timer.After then C_Timer.After(0.15, tick) end
 	return true
 end
 
@@ -2353,7 +2334,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.11.0"
+local WINDOW_VER = "0.11.1"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
