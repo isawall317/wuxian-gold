@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.13.0：现有制造/库存页接入买/造全链成本、原料暴露/叶子占比、替代路线与继续制造静态候选；同窗口三模式与三拍卖行隔离保持不变
+-- 无限千金（WuxianCraft）0.13.1：移除库存聊天链接安全链 hook，保留制造/库存产业链指标、同窗口三模式与三拍卖行隔离
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -2945,7 +2945,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.13.0"
+local WINDOW_VER = "0.13.1"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then

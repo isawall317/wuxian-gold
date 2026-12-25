@@ -2,6 +2,15 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## Shift+点击物品安全链修复（0.13.1，Issue #27，基于 0.13.0）
+
+- **根因**：0.12.0 为在库存输入框聚焦时接收物品链接，使用 `hooksecurefunc("ChatEdit_InsertLink", ...)`。Shift+点击背包物品本来就在暴雪聊天/安全调用链中，插件 hook 回调进入该链后，本客户端记录 `ADDON_ACTION_FORBIDDEN WuxianCraft UNKNOWN()` 并提示禁用插件；`pcall` 不能改变安全链属性，也不能作为保留 hook 的理由。
+- **彻底移除安全链 hook**：WuxianCraft addon Lua 不再出现 `ChatEdit_InsertLink`、`hooksecurefunc` 或 `_inventoryLinkHooked`，不 hook 任何暴雪受保护/安全链函数。0.11.1 的真实点击同步搜索/打开配方策略不变，延时确认仍只读；0.12.0 台账、导入、实盘和 0.13.0 产业链指标、三拍卖行隔离不变。
+- **安全替代方式**：库存「物品ID/链接」旁新增「填入光标物品」。玩家先自行手动拿起一个背包物品，再点击此按钮；按钮只在本次真实点击的同步链中用 `pcall(GetCursorInfo)` 只读光标类型与物品ID，经现有 `ParseItemID` 校验后仅把十进制 ID 填进关注输入框。玩家仍需核对并另点「添加」才写关注清单；填入动作本身不写库、不刷新台账，也不调用 `ClearCursor`、`UseContainerItem`、`PickupContainerItem` 或其他光标/物品动作 API。
+- **失败与提示**：光标为空、内容不是物品、ID 非正整数/非有限数、API 缺失或读取失败时，保留原输入和全部 SavedVariables，并显示「未填入」原因。按钮悬停明确写着「手动拿起背包物品后点此，只读取物品ID，不会使用/移动物品」。手动数字 ID、物品链接及含 `item:ID` 的自定义文本输入能力保留，非法添加仍不写库，缺价仍不按 0。
+- **离线回归**：`tests/test_chat_link_taint.py` 静态扫描 addon 全部 Lua 禁止上述 hook，并用 Lupa 驱动真实按钮 `OnClick`：有效物品只填 ID；空光标、非物品、无效/无限 ID、读取异常均不改输入和存档；动作 API 与额外物品查询 stub 被置为报错，验证路径没有调用；另检查 hover 文案。原 78 项保留，加 6 项后合计 84 项。
+- **未验证项与回滚**：本轮全程离线，未同步游戏 AddOns，未执行真实 Shift+点击、手动拿起物品/按钮点击、添加关注或重启后验证，也未做玩家屏幕布局目视。合并同步后需完整重启游戏，确认 Shift+点击不再把 WuxianCraft 归因为 FORBIDDEN，再由玩家手动测试按钮各分支与输入/添加流程；若需回滚，revert 0.13.1 PR 可恢复上一版，但上一版仍含本 Issue 所述 hook 风险。
+
 ## 产业链指标（0.13.0，Issue #25，基于 0.12.0）
 
 - **接入位置**：不新增窗口、模式或表格列；窗口仍为 1010×546。制造页悬停卡新增「产业链 · 买/造」段，库存页仍保留原有 10 列并在关注原料悬停卡追加产业链字段；`.toc` 加载顺序仍是 `WuxianCraft_Data.lua → WuxianCraft.lua → Inventory.lua`。
@@ -17,7 +26,7 @@
 ## 原料库存 P0（0.12.0，Issue #17，基于 0.11.1 / 4066f3f）
 
 - **同一窗口第三模式**：顶部为「制造配方 / 商人套利 / 原料库存」，窗口仍为 1010×546，`Inventory.lua` 只在 `WuxianCraftFrame` 下建子 Frame。`/zzlr 库存`（或 `inventory`）切换并显示，旧 `/zzlr 制造`、`/zzlr 商人` 和小地图/AH 按钮保持原用途；载入、背包/银行事件不会自动开窗。本版叠加在三拍卖行隔离和 0.11.1 的受保护调用修复上，没有回退这些行为。
-- **关注清单**：每角色默认置顶黑莲花 `13468`。可输入数字 ID、物品链接，或聚焦「物品ID/链接」后 Shift 点击/粘贴物品；支持移除关注和切换置顶，移除不删除历史批次。名称仅取 `C_Item.GetItemInfo`、`C_Item.GetItemInfoInstant` 和 `WuxianCraftData.items`，都缺失时显示 `物品 #id`，不猜名称。
+- **关注清单**：每角色默认置顶黑莲花 `13468`。可手动输入数字 ID、物品链接或含 `item:ID` 的自定义文本；0.13.1 起也可先手动拿起背包物品，再点「填入光标物品」只读填入 ID，核对后另点「添加」。支持移除关注和切换置顶，移除不删除历史批次。名称仅取 `C_Item.GetItemInfo`、`C_Item.GetItemInfoInstant` 和 `WuxianCraftData.items`，都缺失时显示 `物品 #id`，不猜名称。
 - **独立角色台账**：`WuxianCraftDB.inventory={version=1,chars={[charKey]={identity,watch,lots,entries,imported,nextLot,nextEntry}}}`；`charKey` 优先 `UnitGUID("player")`，API 不可用时退回 `角色名-服务器`。关注项为 `{itemID,pinned,addedAt}`。批次为 `{id,itemID,quantity,remaining,unitCost,totalCost,remainingCost,time,source,ah,dedupeKey,timeSource,evidence}`，金额全部是非负铜整数单价/总价，数量是正整数；未知成本保持 `nil` 并计入 `unknownQuantity`，不按 0 处理。
   - lot 的 `quantity/totalCost` 是原始采购，`remaining/remainingCost` 是当前未消耗部分；`source=manual|journalator|opening`，采购 AH 可记录 `horde/alliance/neutral/unknown`，绝不写进 `live/hist` 或商人台账。`entries` 保存采购、期初及盘点调整流水，`imported[dedupeKey]=lotID` 防重。
   - 持仓只在成本完整时给 `holdingCost=ΣremainingCost`，加权均价只按已知成本部分计算 `ΣknownRemainingCost/knownRemainingQuantity`，界面和 expose 同时返回完整性与未知数量。FIFO 按 `time,id` 排序，部分分配按该 lot 剩余成本比例取整；负盘点逐 lot 扣减并写调整流水，不能把实盘/台账差异静默变成 0 成本库存。
@@ -31,7 +40,7 @@
   - 去重键含 `角色:服务器:邮件处理时间:itemID:count:value`；重复不新增。缺字段、角色不符、非关注和非 buyer 分别报告/忽略。未安装、无已加载记录、监控未开启或读取失败明确提示，空记录不伪装导入成功，手工功能不受影响。尚未由玩家真实点击导入；发票只能证明邮件处理记录，不能证明实物已转入背包。
 - **只读 expose**：`WB:Expose("inventory", function(args) ... end)` 支持 `{item=id}`，返回默认关注、角色身份、当前 AH、实盘/台账、批次/成本、当前价/来源/时间、估值、每配方目标与可做次数、差异及低可信原因。使用不初始化库存存档的临时角色视图；没有采购、盘点、导入、关注修改、交易或窗口控制接口。
 - **离线回归**：`tests/test_inventory_p0.py` 用 Lupa 执行真实主 Lua 和库存模块，覆盖铜/金解析、角色隔离、默认关注、非法不写库、FIFO/部分成本和未知成本、三 AH 公式与缺材料跳过、低可信估值、银行分项/未加载、Journalator 字段/时间/去重/空记录、只读 expose 无副作用及第三模式切换。合并 0.11.1 后全套 40 项通过。
-- **玩家验证边界**：新 Lua 文件和 `.toc` 需完整重启游戏才永久生效；真实点击三模式、Shift 链接、添加/置顶/移除、记采购、期初/盘点、Journalator 导入，以及银行/材料银行/账号银行实际打开后的缓存和分项仍需玩家验证。自动测试不点击这些按钮，不打开银行/拍卖行/商人，不导入真实台账，也不验证实际成交。
+- **玩家验证边界**：新 Lua 文件和 `.toc` 需完整重启游戏才永久生效；真实点击三模式、「填入光标物品」各分支、添加/置顶/移除、记采购、期初/盘点、Journalator 导入，以及银行/材料银行/账号银行实际打开后的缓存和分项仍需玩家验证。自动测试不点击这些按钮，不打开银行/拍卖行/商人，不导入真实台账，也不验证实际成交。
 
 ## 三条 Lua 报错修复（0.11.1 / GoldRadar 0.1.1，Issue #20）
 
@@ -199,7 +208,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua`；版本 0.13.0（`WINDOW_VER="0.13.0"`、`Inventory.lua` 的 `UI_VER="0.13.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存」三模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua`；版本 0.13.1（`WINDOW_VER="0.13.1"`、`Inventory.lua` 的 `UI_VER="0.13.1"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存」三模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；

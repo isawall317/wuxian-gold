@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.13.0：原料库存 P0 + 产业链暴露/叶子成本占比
+-- 无限千金（WuxianCraft）0.13.1：原料库存 P0 + 产业链指标；移除聊天链接安全链 hook，改为显式只读填入光标物品
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator 是可选只读来源：只有玩家点击「导入 Journalator」才会读取其已加载发票。
@@ -86,18 +86,18 @@ end
 
 function Inventory.ParseItemID(value)
 	if type(value) == "number" then
-		return IsInteger(value) and value > 0 and value or nil
+		return FiniteNumber(value) and IsInteger(value) and value > 0 and value or nil
 	end
 	local text = Trim(value)
 	if text == "" then return nil end
 	local number = text:match("^%d+$")
 	if number then
-		number = tonumber(number)
-		return number and number > 0 and number or nil
+		number = FiniteNumber(number)
+		return number and IsInteger(number) and number > 0 and number or nil
 	end
 	local id = text:lower():match("item:(%d+)")
-	id = tonumber(id)
-	return id and id > 0 and id or nil
+	id = FiniteNumber(id)
+	return id and IsInteger(id) and id > 0 and id or nil
 end
 
 local function NormalizeAH(value)
@@ -908,7 +908,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.13.0"
+local UI_VER = "0.13.1"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 130 },
@@ -956,8 +956,39 @@ local function SetStatus(text, color)
 	ns.inventoryStatus = text
 	if not w or not w.inventoryStatus then return end
 	local c = color or { 0.82, 0.82, 0.82 }
-	w.inventoryStatus:SetText(Fit(w.inventoryStatus, text or "", 414))
+	w.inventoryStatus:SetText(Fit(w.inventoryStatus, text or "", 378))
 	w.inventoryStatus:SetTextColor(c[1], c[2], c[3])
+end
+
+-- 只在玩家点击按钮的同步链中只读光标信息；不拾取、使用、移动或清除物品，也不写库存存档。
+local function FillWatchFromCursor(box)
+	local getCursorInfo = rawget(_G, "GetCursorInfo")
+	if type(getCursorInfo) ~= "function" then
+		SetStatus("未填入：客户端不支持读取光标物品", { 1, 0.75, 0.3 })
+		return false, "api_unavailable"
+	end
+	local ok, cursorType, cursorItem = pcall(getCursorInfo)
+	if not ok then
+		SetStatus("未填入：读取光标物品失败，请稍后重试", { 0.95, 0.4, 0.4 })
+		return false, "read_failed"
+	end
+	if cursorType == nil or cursorType == "" then
+		SetStatus("未填入：光标没有物品；请手动拿起背包物品后再点", { 1, 0.75, 0.3 })
+		return false, "no_cursor_item"
+	end
+	if cursorType ~= "item" then
+		SetStatus("未填入：光标内容不是物品；请手动拿起背包物品后再点", { 1, 0.75, 0.3 })
+		return false, "unsupported_cursor"
+	end
+	local parsed, id = pcall(Inventory.ParseItemID, cursorItem)
+	id = parsed and id or nil
+	if not id then
+		SetStatus("未填入：光标物品ID无效，请手动输入物品ID/链接", { 0.95, 0.4, 0.4 })
+		return false, "invalid_item"
+	end
+	box:SetText(tostring(id))
+	SetStatus("已填入光标物品ID：" .. tostring(id) .. "；未使用或移动物品", { 0.3, 0.95, 0.45 })
+	return true, id
 end
 
 local function ComponentText(components, complete)
@@ -1117,7 +1148,10 @@ function ns.MakeInventoryUI(w)
 	w.inventoryInputs = {}
 	Label("物品ID/链接", 14, -55, 64)
 	Input("watch", 82, -52, 120)
-	Button("添加", 208, -52, 56, function()
+	w.inventoryCursorButton = Button("填入光标物品", 208, -52, 96, function()
+		FillWatchFromCursor(w.inventoryInputs.watch)
+	end, "手动拿起背包物品后点此，只读取物品ID，不会使用/移动物品，也不会清空光标或写入库存")
+	Button("添加", 310, -52, 50, function()
 		local lot, reason = ns.AddInventoryWatch(w.inventoryInputs.watch:GetText())
 		if lot then
 			ns.inventoryView.selected = lot.itemID
@@ -1127,18 +1161,18 @@ function ns.MakeInventoryUI(w)
 			SetStatus("添加失败：" .. tostring(reason), { 0.95, 0.4, 0.4 })
 		end
 		ns.Render()
-	end, "可输入物品 ID，或聚焦后 Shift 点击物品链接；名称取客户端/数据表，不编造")
-	Button("移除", 270, -52, 50, function()
+	end, "支持数字 ID、物品链接及含 item:ID 的自定义文本；非法输入不写库")
+	Button("移除", 366, -52, 50, function()
 		local ok, reason = ns.RemoveInventoryWatch(ns.inventoryView.selected)
 		SetStatus(ok and "已从关注移除（历史批次保留）" or ("移除失败：" .. tostring(reason)), ok and nil or { 0.95, 0.4, 0.4 })
 		ns.Render()
 	end, "只移除关注，不删除历史批次")
-	Button("置顶", 326, -52, 50, function()
+	Button("置顶", 422, -52, 50, function()
 		local ok, reason = ns.ToggleInventoryPin(ns.inventoryView.selected)
 		SetStatus(ok and "已切换置顶" or ("置顶失败：" .. tostring(reason)), ok and nil or { 0.95, 0.4, 0.4 })
 		ns.Render()
 	end)
-	Button("导入 Journalator", 392, -52, 180, function()
+	Button("导入 Journalator", 478, -52, 130, function()
 		local result = ns.ImportJournalator()
 		if not result.ok then
 			local reasons = { not_loaded = "Journalator 未加载（手工台账不受影响）", read_failed = "读取失败",
@@ -1152,8 +1186,8 @@ function ns.MakeInventoryUI(w)
 		ns.Render()
 	end, "点击即确认本次导入；只读 buyer 发票、只写关注物品、重复不新增。不修改 Journalator。")
 	w.inventoryStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	w.inventoryStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 582, -55)
-	w.inventoryStatus:SetWidth(414)
+	w.inventoryStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 618, -55)
+	w.inventoryStatus:SetWidth(378)
 	w.inventoryStatus:SetJustifyH("LEFT")
 	w.inventoryStatus:SetTextColor(0.82, 0.82, 0.82)
 	SetStatus("手工台账可用；导入需玩家点击")
@@ -1277,18 +1311,6 @@ function ns.RenderInventory(w)
 		Fit(w.note, "实盘不含在途邮件/在售挂单；台账差额不做静默 0 成本调整；Journalator 时间为邮件处理时间。", 990)
 	end
 	if w.pageText then w.pageText:SetText(("第 %d / %d 页 · 关注 %d 种"):format(view.page, view.pages, #rows)) end
-end
-
--- Shift 点击物品链接时，只填当前聚焦的「物品ID/链接」输入框；不拦截聊天框，也不触发游戏动作。
-if type(hooksecurefunc) == "function" and not ns._inventoryLinkHooked then
-	local ok = pcall(hooksecurefunc, "ChatEdit_InsertLink", function(link)
-		local inputs = ns.window and ns.window.inventoryInputs
-		local box = type(inputs) == "table" and inputs.watch or nil
-		if box and type(box.HasFocus) == "function" and box:HasFocus() then
-			box:SetText(link or "")
-		end
-	end)
-	if ok then ns._inventoryLinkHooked = true end
 end
 
 local eventFrame = ns.inventoryEventFrame or CreateFrame("Frame")
