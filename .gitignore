@@ -4,3 +4,5 @@ __pycache__/
 .DS_Store
 Thumbs.db
 skills/wuxian-market/data/pages_cache.json
+skills/wuxian-market/data/pages_cache_*.json
+.orca-*.log

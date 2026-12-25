@@ -35,6 +35,12 @@ from datetime import datetime, timedelta, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ADDONS = r"D:\World of Warcraft\_forever_\Interface\AddOns"
 DEFAULT_MARKET = "forever.pvp.horde.cn"
+AUCTION_HOUSES = {
+    "horde": "forever.pvp.horde.cn",
+    "alliance": "forever.pvp.alliance.cn",
+    "neutral": "forever.pvp.neutral.cn",
+}
+MARKET_TO_AH = {v: k for k, v in AUCTION_HOUSES.items()}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
 
 GUGU_PAGE_API = "https://www.guguah.com/api/market-terminal/page"
@@ -50,6 +56,28 @@ class Http409(Exception):
 
 class Http429(Exception):
     """咕咕交易所：请求过于频繁。"""
+
+
+def market_key(market):
+    market = (market or "").strip().lower()
+    if market in AUCTION_HOUSES:
+        return AUCTION_HOUSES[market]
+    if market in MARKET_TO_AH:
+        return market
+    raise ValueError("market 必须是 horde/alliance/neutral 或完整咕咕 key")
+
+
+def market_house(market):
+    return MARKET_TO_AH[market_key(market)]
+
+
+def cache_path_for(base_path, market):
+    root, _ = os.path.splitext(base_path)
+    return "%s_%s.json" % (root, market_house(market))
+
+
+def output_path_for(base_path, market):
+    return cache_path_for(base_path, market)
 
 
 def curl_text(args):
@@ -157,7 +185,7 @@ def fetch_gugu_market(market, cache_path, max_pages=20, pace=1.6, cache_only=Fal
     for page in range(2, pages_total + 1):
         if str(page) in cache["pages"]:
             continue
-        if fetched >= max_pages:
+        if max_pages and fetched >= max_pages:
             complete = False
             break
         time.sleep(pace)
@@ -329,25 +357,44 @@ def write_lua(data, addons_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--market", default=DEFAULT_MARKET)
+    ap.add_argument("--market", default="all",
+                    help="all（默认三市场）或 horde/alliance/neutral/完整咕咕 key")
     ap.add_argument("--addons", default=DEFAULT_ADDONS)
-    ap.add_argument("--max-pages", type=int, default=20, help="本次最多新补几页（默认 20）")
+    ap.add_argument("--max-pages", type=int, default=20, help="每市场本次最多新补几页；0=不限（默认 20）")
     ap.add_argument("--pace", type=float, default=1.6, help="翻页间隔秒数（默认 1.6）")
     ap.add_argument("--cache-only", action="store_true", help="只用现有缓存生成输出，不发任何请求")
-    ap.add_argument("--no-lua", action="store_true", help="只写 data/market.json，不动插件 Lua 数据文件")
+    ap.add_argument("--no-lua", action="store_true", help="只写 data/market_*.json，不动插件 Lua 数据文件")
     args = ap.parse_args()
 
-    cache_path = os.path.join(HERE, "data", "pages_cache.json")
-    data = build(args.market, cache_path, args.max_pages, args.pace, cache_only=args.cache_only)
-    os.makedirs(os.path.join(HERE, "data"), exist_ok=True)
-    jpath = os.path.join(HERE, "data", "market.json")
-    with io.open(jpath, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    print("写入 %s (%d 件, 完整=%s, %d/%d 页)" % (jpath, len(data["items"]), data["complete"], data["pages"], data["pagesTotal"]))
-    if not args.no_lua:
-        lpath, lsize = write_lua(data, args.addons)
-        print("写入 %s (%d KB)" % (lpath, lsize // 1024))
+    houses = list(AUCTION_HOUSES) if args.market == "all" else [market_house(args.market)]
+    data_dir = os.path.join(HERE, "data")
+    os.makedirs(data_dir, exist_ok=True)
+    failed = False
+    for ah in houses:
+        market = AUCTION_HOUSES[ah]
+        cache_path = cache_path_for(os.path.join(data_dir, "pages_cache.json"), ah)
+        try:
+            data = build(market, cache_path, args.max_pages, args.pace, cache_only=args.cache_only)
+        except (Http409, Http429) as e:
+            failed = True
+            print("%s 本轮停止（%s）；缓存已保留，稍后重跑可续传" % (ah, type(e).__name__), file=sys.stderr)
+            continue
+        jpath = output_path_for(os.path.join(data_dir, "market.json"), ah)
+        with io.open(jpath, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        print("写入 %s (%d 件, 完整=%s, %d/%d 页)" % (
+            jpath, len(data["items"]), data["complete"], data["pages"], data["pagesTotal"]))
+        if ah == "horde":
+            # 旧消费者仍读 market.json；它始终明确是部落，不会随最后抓取而变。
+            with io.open(os.path.join(data_dir, "market.json"), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            if not args.no_lua:
+                lpath, lsize = write_lua(data, args.addons)
+                print("写入 %s (%d KB；WuxianMarket 旧单市场插件仅保留部落)" % (lpath, lsize // 1024))
+        if not data["complete"]:
+            failed = True
+    return 2 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
