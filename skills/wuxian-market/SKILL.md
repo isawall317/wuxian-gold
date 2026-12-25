@@ -10,15 +10,15 @@ description: 《魔兽世界：无限》国服拍-卖行行情数据源（咕咕
 ## 数据源（2026-12-24 已验证可用）
 
 ### 1. 咕咕交易所 · 行情台  https://www.guguah.com/
-- 玩家市场：`market = forever.pvp.horde.cn`（PvP · 部落，国服）
-- **全市场分页目录**（60 条/页，共约 89 页 / 5284 件）：
+- 三个独立玩家市场（PvP · 国服）：`forever.pvp.horde.cn`（部落）、`forever.pvp.alliance.cn`（联盟）、`forever.pvp.neutral.cn`（中立）。**三市场价格/库存/成交额互不相同，绝不能互相借用**（0.11.0 起 WuxianCraft 按 `markets[ah]` 分桶）。
+- **全市场分页目录**（60 条/页；部落约 97 页，联盟约 96 页，中立约 26 页）：
   `GET https://www.guguah.com/api/market-terminal/page?filters=<JSON>`
   filters: `{"market":"forever.pvp.horde.cn","search":"","quality":"","category":"all","sort":"index","page":1,"revision":""}`
   - 第 1 页返回 `revision`、`snapshot_id`、`pages`、`total`、`observed_at_utc`、`columns`、`rows`。
   - 第 2 页起必须带第 1 页的 `revision`，否则 409 `{"detail":"目录已更新，请从第一页继续"}`（快照变了就重新从第 1 页开始）。
   - `columns`: item_id, name, quality, icon_url, price, quantity, p25, current_median, requiredLevel, raw_fields, itemClass, itemSubclass, change, reference, market_value, turnover_rank
   - 含义：price=当前最低价（铜）；p25=当前挂单 P25；current_median=当前挂单中位价；reference=7 日参考中位价；quantity=在售库存；change=24h 涨跌%（有时有离谱极值，显示时过滤）；market_value=日成交额（铜）；turnover_rank=流动性指数（0-100，`sort=index` 即按它排）
-  - **限速**：太快会 429 `{"detail":"行情请求过于频繁，请稍后重试。"}`，响应头 `Retry-After` 可达十几分钟。别并发、别高频；逐页缓存（data/pages_cache.json），每次只补几页（`--max-pages`，间隔 `--pace 1.6`）。
+  - **限速**：太快会 429 `{"detail":"行情请求过于频繁，请稍后重试。"}`，响应头 `Retry-After` 可达十几分钟。别并发、别高频；逐页缓存（每市场 `data/pages_cache_<ah>.json`），每次只补几页（`--max-pages`，间隔 `--pace 1.6`）。快照更新（409）会清空该市场缓存从第 1 页重来。
   - 其它：`/api/market-terminal/item/<id>?market_key=...&part=depth|turnover`（挂单簿/成交）、`/api/market-terminal/chart/<id>`（历史图）、`/api/item-search?q=&market_key=`、`/api/item-summaries?ids=`、`/api/auction-categories`
 - 页面（HTML，含 `<script id="terminal-first" type="application/json">` 快照）：`https://www.guguah.com/?market_key=forever.pvp.horde.cn&item=<id>`
 
@@ -43,11 +43,12 @@ description: 《魔兽世界：无限》国服拍-卖行行情数据源（咕咕
 ## sync_market.py
 
 ```
-python skills/wuxian-market/sync_market.py [--max-pages 20] [--pace 1.6] [--cache-only]
+python skills/wuxian-market/sync_market.py [--market all|horde|alliance|neutral] [--max-pages 20] [--pace 1.6] [--cache-only] [--no-lua]
 ```
 
-- 逐页缓存 `data/pages_cache.json`（新快照自动清空）；断点续传：被 429 限流会停下，过一阵重跑接着补。
-- 输出 `data/market.json` 和 `D:\World of Warcraft\_forever_\Interface\AddOns\WuxianMarket\WuxianMarket_Data.lua`。
+- `--market` 默认 `all`，依次抓三个市场；也可传完整咕咕 key。
+- 逐页缓存 `data/pages_cache_<ah>.json`（新快照自动清空该市场）；断点续传：被 429 限流会停下，过一阵重跑接着补。某市场不完整/失败时退出码 2，但其它市场照常输出。
+- 输出 `data/market_horde.json`、`data/market_alliance.json`、`data/market_neutral.json`（每个文件自带 `market` key 与 `complete/pages/pagesTotal`）。为兼容旧消费者，部落还写 `data/market.json`；`WuxianMarket` 旧单市场插件 Lua 只保留部落（`--no-lua` 跳过）。
 - 生成后在游戏里 `/reload`（新文件/新 .toc 需要完整重启一次游戏；之后热加载 `load` 即可）。
 - 注意：Windows 上 Python 的 urllib 发 HTTPS 请求每次要卡 ~20 秒，脚本用 `curl` 子进程（0.3 秒）。
 

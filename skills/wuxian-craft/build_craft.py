@@ -4,12 +4,12 @@
 
 数据源：
   - 配方/材料：无限图鉴 https://wuxianwow.com/data/page/recipes.json（2596 条配方）
-  - 兜底行情：skills/wuxian-market/data/market.json（咕咕快照；只在游戏里没有实时价时兜底）
+  - 兜底行情：skills/wuxian-market/data/market_{horde,alliance,neutral}.json（三个独立咕咕快照）
   - 实时价在游戏里由插件自己取（见 WuxianCraft.lua）：
-      1) 无限副本手册扫描快照（DF_NS.ProfAuctionScanner，打开拍卖行时全量扫描）
-      2) 玩家在拍卖行搜索物品时 C_AuctionHouse 的返回结果（插件监听事件即时记录）
-      3) Auctionator 本地价格库
-    本脚本只产出“配方结构 + 物品表（咕咕兜底价）”，不再把咕咕价写死在每一行。
+      1) 有当前拍卖行标签的无限副本手册扫描快照
+      2) 玩家在当前拍卖行搜索物品时 C_AuctionHouse 的返回结果
+    Auctionator 的本地键会混合同阵营与中立价格，不作为任何拍卖行的价格来源。
+    本脚本只产出“配方结构 + 物品元数据 + 三市场独立兜底价”，缺失市场不借用其他市场。
 
 输出：
   - skills/wuxian-craft/data/craft.json
@@ -31,6 +31,12 @@ from datetime import datetime, timedelta, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data")
 MARKET_JSON = os.path.normpath(os.path.join(HERE, "..", "wuxian-market", "data", "market.json"))
+AUCTION_HOUSES = {
+    "horde": "forever.pvp.horde.cn",
+    "alliance": "forever.pvp.alliance.cn",
+    "neutral": "forever.pvp.neutral.cn",
+}
+MARKET_TO_AH = {v: k for k, v in AUCTION_HOUSES.items()}
 DEFAULT_ADDONS = r"D:\World of Warcraft\_forever_\Interface\AddOns"
 RECIPES_URL = "https://wuxianwow.com/data/page/recipes.json?v=1.60.1.71619-b0c0afd984"
 PROFESSIONS_URL = "https://wuxianwow.com/data/page/professions.json?v=1.60.1.71619-b0c0afd984"
@@ -108,11 +114,32 @@ def load_spec_map(refresh=False, max_age_hours=168):
     return out
 
 
-def load_turnover_cache():
-    """fetch_turnover.py 缓存的咕咕 24h 成交数据：{item_id: {amount, rank, index, ...}}。"""
+def load_market_files(paths, opener=None):
+    """读取三市场 JSON；旧单文件只按文件内 market key 归属，绝不按路径猜成部落。"""
+    opener = opener or (lambda path: json.load(io.open(path, "r", encoding="utf-8")))
+    markets = {}
+    for path in paths:
+        data = opener(path)
+        ah = MARKET_TO_AH.get(data.get("market"))
+        if not ah:
+            raise ValueError("未知咕咕市场 %r：%s" % (data.get("market"), path))
+        markets[ah] = data
+    return markets
+
+
+def load_turnover_cache(ah="horde"):
+    """读取指定市场的 24h 成交缓存；旧 turnover_cache.json 只可用于部落。"""
+    if ah not in AUCTION_HOUSES:
+        return {}
+    name = "turnover_cache.json" if ah == "horde" else "turnover_cache_%s.json" % ah
+    path = os.path.join(DATA_DIR, name)
+    if ah == "horde" and not os.path.exists(path):
+        path = os.path.join(DATA_DIR, "turnover_cache_horde.json")
     try:
-        with io.open(os.path.join(DATA_DIR, "turnover_cache.json"), "r", encoding="utf-8") as f:
+        with io.open(path, "r", encoding="utf-8") as f:
             tc = json.load(f)
+        if tc.get("market") not in (None, AUCTION_HOUSES[ah]):
+            return {}
         out = {}
         for k, v in (tc.get("items") or {}).items():
             if isinstance(v, dict) and v.get("amount") is not None:
@@ -123,17 +150,34 @@ def load_turnover_cache():
 
 
 def build(tables, market_data, skills, fee_rate, spec_map=None):
-    """返回 {rows: 配方结构, items: 物品表(咕咕兜底价), ...}。"""
-    items_raw = market_data.get("items") or []
-    mkt = {}
-    for it in items_raw:
-        mkt[int(it["id"])] = it
-    turnover = load_turnover_cache()
+    """返回共享物品元数据、配方结构，以及三个互不借用的市场桶。"""
+    if isinstance((market_data or {}).get("items"), list):
+        ah = MARKET_TO_AH.get(market_data.get("market"))
+        market_data = {ah: market_data} if ah else {}
+    markets_in = market_data or {}
+    mkt_by_ah = {}
+    for ah in AUCTION_HOUSES:
+        source = markets_in.get(ah) or {}
+        mkt = {}
+        for it in source.get("items") or []:
+            mkt[int(it["id"])] = it
+        mkt_by_ah[ah] = mkt
+    turnovers = {ah: load_turnover_cache(ah) for ah in AUCTION_HOUSES}
     wk_items = {}
     for k, v in (tables.get("items") or {}).items():
         wk_items[int(k)] = v
     recs = tables.get("recipes") or []
     spec_map = spec_map or {}
+
+    def any_market_item(iid):
+        for ah in AUCTION_HOUSES:
+            m = mkt_by_ah[ah].get(iid)
+            if m:
+                return m
+        return {}
+
+    def has_any_price(iid):
+        return any((mkt_by_ah[ah].get(iid) or {}).get("price", 0) > 0 for ah in AUCTION_HOUSES)
 
     rows = []
     excluded = {"no_product": 0, "no_reagent": 0, "unnamed": 0, "other_spec": 0, "unpriced_kept": 0}
@@ -154,7 +198,6 @@ def build(tables, market_data, skills, fee_rate, spec_map=None):
         if not reagents:
             excluded["no_reagent"] += 1
             continue
-        # 专精：角色已学的专业只留已学专精（制皮=龙鳞）；没学的专业保留全部专精并标专精名
         spec_name = ""
         sp = spec_map.get(int(r.get("id") or 0))
         if not sp and r.get("spec"):
@@ -165,34 +208,29 @@ def build(tables, market_data, skills, fee_rate, spec_map=None):
                 excluded["other_spec"] += 1
                 continue
             spec_name = sp[0]
-        # 去重：同专业 + 同产物 + 同材料（不同配方来源同一配方的重复）
         sig = (sk, tuple(tuple(p) for p in products), tuple(tuple(x) for x in reagents))
         if sig in seen:
             continue
         seen.add(sig)
 
-        # 没有咕咕兜底价的配方也保留：游戏里实时价（整服扫描/搜索/Auctionator）能补上就自动算出利润，
-        # 补不上则显示「?」（缺价），排在最后；「只看盈利」会滤掉。
         reags = []
         nogp = 0
         for pair in reagents:
             iid, n = int(pair[0]), int(pair[1])
-            m = mkt.get(iid)
-            if not m or not m.get("price") or m["price"] <= 0:
+            if not has_any_price(iid):
                 nogp += 1
             reags.append([iid, n])
         prods = []
         first_id, first_n = int(products[0][0]), int(products[0][1])
         for pair in products:
             pid, pn = int(pair[0]), int(pair[1])
-            m = mkt.get(pid)
-            if not m or not m.get("price") or m["price"] <= 0:
+            if not has_any_price(pid):
                 nogp += 1
             prods.append([pid, pn])
         if nogp > 0:
-            excluded["unpriced_kept"] = excluded.get("unpriced_kept", 0) + 1
+            excluded["unpriced_kept"] += 1
 
-        pm = mkt.get(first_id) or {}
+        pm = any_market_item(first_id)
         wkit = wk_items.get(first_id) or {}
         triv = r.get("trivial") or [0, 0]
         q = wkit.get("q", pm.get("quality", 1))
@@ -217,8 +255,6 @@ def build(tables, market_data, skills, fee_rate, spec_map=None):
         })
 
     rows.sort(key=lambda x: x["item"])
-
-    # 物品表：所有配方涉及的产物+材料，带咕咕兜底价（游戏里实时价优先）
     item_ids = set()
     for r in rows:
         for p in r["reags"]:
@@ -227,28 +263,48 @@ def build(tables, market_data, skills, fee_rate, spec_map=None):
             item_ids.add(p[0])
     item_ids.update(VENDOR_SEED_IDS)
     items = {}
+    markets = {}
+    for ah, market_key in AUCTION_HOUSES.items():
+        source = markets_in.get(ah) or {}
+        markets[ah] = {
+            "market": market_key,
+            "observed": source.get("observed"),
+            "observedCst": source.get("observedCst"),
+            "snapshot": source.get("snapshot"),
+            "complete": bool(source) and bool(source.get("complete")),
+            "pages": int(source.get("pages") or 0),
+            "pagesTotal": int(source.get("pagesTotal") or 0),
+            "missing": not bool(source),
+            "items": {},
+        }
     for iid in sorted(item_ids):
-        m = mkt.get(iid) or {}
         w = wk_items.get(iid) or {}
+        first = any_market_item(iid)
         try:
-            q = int(w.get("q", m.get("quality", 1)) or 1)
+            q = int(w.get("q", first.get("quality", 1)) or 1)
         except (TypeError, ValueError):
             q = 1
-        item = {
-            "name": m.get("name") or w.get("name") or str(iid),
+        items[str(iid)] = {
+            "name": first.get("name") or w.get("name") or str(iid),
             "q": q,
-            "p": round(float(m.get("price", 0) or 0), 1),
-            "qty": int(m.get("qty", 0) or 0),
-            "ch": round(float(m.get("change", 0) or 0), 2),
-            "ref": round(float(m.get("reference", 0) or 0), 1),
-            "mv": int(round(float(m.get("marketValue", 0) or 0))),
-            "tr": round(float(m.get("turnoverRank", 0) or 0), 2),
             "ilvl": int(w.get("ilvl") or 0),
         }
-        tv = turnover.get(iid)
-        if tv is not None:
-            item["tv"] = int(round(float(tv.get("amount") or 0)))
-        items[str(iid)] = item
+        for ah in AUCTION_HOUSES:
+            if markets[ah]["missing"]:
+                continue
+            m = mkt_by_ah[ah].get(iid) or {}
+            item = {
+                "p": round(float(m.get("price", 0) or 0), 1),
+                "qty": int(m.get("qty", 0) or 0),
+                "ch": round(float(m.get("change", 0) or 0), 2),
+                "ref": round(float(m.get("reference", 0) or 0), 1),
+                "mv": int(round(float(m.get("marketValue", 0) or 0))),
+                "tr": round(float(m.get("turnoverRank", 0) or 0), 2),
+            }
+            tv = turnovers[ah].get(iid)
+            if tv is not None:
+                item["tv"] = int(round(float(tv.get("amount") or 0)))
+            markets[ah]["items"][str(iid)] = item
 
     vendors = []
     for iid in VENDOR_SEED_IDS:
@@ -265,13 +321,13 @@ def build(tables, market_data, skills, fee_rate, spec_map=None):
         })
 
     return {
-        "market": market_data.get("market"),
-        "observedCst": market_data.get("observedCst"),
+        "schemaVersion": 2,
         "generatedCst": datetime.now(CST).strftime("%Y-%m-%d %H:%M"),
         "feeRate": fee_rate,
         "professions": [{"id": k, "name": v} for k, v in skills_map(skills)],
         "excluded": excluded,
         "items": items,
+        "markets": markets,
         "rows": rows,
         "vendors": vendors,
     }
@@ -284,9 +340,9 @@ def skills_map(skills):
     return [(k, PROFESSIONS.get(k, str(k))) for k in order]
 
 
-def eval_rows(data):
-    """用咕咕兜底价算一遍（仅命令行展示用；游戏里实时重算）。"""
-    items = data["items"]
+def eval_rows(data, ah="horde"):
+    """用指定市场的咕咕兜底价算一遍（仅命令行展示用；游戏里实时重算）。"""
+    items = data["markets"][ah]["items"]
     out = []
     fee = data["feeRate"]
     for r in data["rows"]:
@@ -323,28 +379,36 @@ def write_lua(data, addons_dir):
     rows = data["rows"]
     w = []
     w.append("-- 无限千金 · 数据（自动生成，请勿手改）")
-    w.append("-- 生成于 %s (UTC+8) · 兜底行情（咕咕快照）%s · 来源: 无限图鉴配方 + 咕咕交易所" % (
-        data["generatedCst"], data["observedCst"]))
-    w.append("-- 已排除无行情配方 %s" % json.dumps(data["excluded"], ensure_ascii=False))
-    w.append("-- 实时价不写在这里：插件运行时取 无限副本手册扫描 / 拍卖行搜索捕获 / Auctionator，"
-             "缺实时价的物品才用本文件的咕咕快照价兜底")
+    w.append("-- 生成于 %s (UTC+8) · 三市场独立咕咕快照 · 来源: 无限图鉴配方 + 咕咕交易所" % data["generatedCst"])
+    w.append("-- 已排除/保留统计 %s" % json.dumps(data["excluded"], ensure_ascii=False))
+    w.append("-- 实时价只取当前拍卖行搜索或带该行标签的扫描；本文件的 markets[ah] 只给同一拍卖行兜底")
     w.append("WuxianCraftData = {")
-    w.append('\tmarket = "%s",' % clean(data["market"]))
-    w.append('\tobservedCst = "%s",' % clean(data["observedCst"]))
+    w.append("\tschemaVersion = 2,")
     w.append('\tgeneratedCst = "%s",' % clean(data["generatedCst"]))
     w.append("\tfeeRate = %s," % repr(float(data["feeRate"])))
-    w.append("\t-- items: 物品表（咕咕快照兜底价+活跃数据）: name=名, q=品质, p=现价(铜), qty=在售, ch=24h涨跌%, ref=7日参考, mv=库存市值(market_value), ilvl=物品等级,")
-    w.append("\t--   tr=咕咕流动性排名(0-100，0=无成交), tv=咕咕24h成交额(铜，来自 turnover 接口，缺省=未抓到)")
+    w.append("\t-- items 只放共享元数据：name=名, q=品质, ilvl=物品等级；行情全在 markets[ah].items")
     w.append("\titems = {")
     for k in sorted(items, key=lambda x: int(x)):
         it = items[k]
-        extra = ""
-        if it.get("tr") is not None:
-            extra += ",tr=%s" % it["tr"]
-        if it.get("tv") is not None:
-            extra += ",tv=%d" % it["tv"]
-        w.append('\t\t[%s]={name="%s",q=%d,p=%s,qty=%d,ch=%s,ref=%s,mv=%d,ilvl=%d%s},' % (
-            k, clean(it["name"]), it["q"], it["p"], it["qty"], it["ch"], it["ref"], it["mv"], it["ilvl"], extra))
+        w.append('\t\t[%s]={name="%s",q=%d,ilvl=%d},' % (k, clean(it["name"]), it["q"], it["ilvl"]))
+    w.append("\t},")
+    w.append("\t-- markets[horde|alliance|neutral]: 独立 p/qty/ch/ref/mv/tr/tv；缺市场或缺 tv 均为空，不借用他行")
+    w.append("\tmarkets = {")
+    for ah in ("horde", "alliance", "neutral"):
+        market = data["markets"][ah]
+        w.append('\t\t%s = {market="%s",observedCst="%s",complete=%s,missing=%s,' % (
+            ah, clean(market["market"]), clean(market.get("observedCst")),
+            "true" if market.get("complete") else "false", "true" if market.get("missing") else "false"))
+        w.append('\t\t\titems = {')
+        for k in sorted(market["items"], key=lambda x: int(x)):
+            it = market["items"][k]
+            extra = ",tr=%s" % it["tr"]
+            if it.get("tv") is not None:
+                extra += ",tv=%d" % it["tv"]
+            w.append('\t\t\t\t[%s]={p=%s,qty=%d,ch=%s,ref=%s,mv=%d%s},' % (
+                k, it["p"], it["qty"], it["ch"], it["ref"], it["mv"], extra))
+        w.append("\t\t\t},")
+        w.append("\t\t},")
     w.append("\t},")
     w.append("\t-- rows: 配方: item=主产物ID, name=产物名, recipe=配方名, q=品质, sk=专业ID, prof=专业名, sp=配方法术ID(IsPlayerSpell 判会不会做),")
     w.append("\t--   y=变黄技能, g=变灰技能, out=每次产出主产物数量, spec=专精名,")
@@ -386,7 +450,8 @@ def main():
     ap.add_argument("--skills", default=",".join(str(x) for x in PROF_ORDER),
                     help="专业 ID 列表（默认全部：171 炼金术/165 制皮/197 裁缝/164 锻造/202 工程学/333 附魔/185 烹饪/129 急救/40 毒药/186 采矿/182 草药学/393 剥皮/356 钓鱼/3012 理解）")
     ap.add_argument("--fee", type=float, default=0.05, help="拍卖行手续费率（默认 0.05）")
-    ap.add_argument("--market-json", default=MARKET_JSON)
+    ap.add_argument("--market-json", action="append",
+                    help="市场 JSON 路径，可重复三次；默认读取 market_{horde,alliance,neutral}.json，旧 market.json 仅按其 key 归属")
     ap.add_argument("--addons", default=DEFAULT_ADDONS)
     ap.add_argument("--refresh-recipes", action="store_true")
     args = ap.parse_args()
@@ -394,8 +459,17 @@ def main():
     skills = [int(s) for s in args.skills.split(",") if s.strip()]
     tables = load_recipes(refresh=args.refresh_recipes)
     spec_map = load_spec_map(refresh=args.refresh_recipes)
-    with io.open(args.market_json, "r", encoding="utf-8") as f:
-        market = json.load(f)
+    if args.market_json:
+        paths = args.market_json
+    else:
+        market_dir = os.path.dirname(MARKET_JSON)
+        paths = [os.path.join(market_dir, "market_%s.json" % ah) for ah in AUCTION_HOUSES]
+        paths = [p for p in paths if os.path.exists(p)]
+        if not paths and os.path.exists(MARKET_JSON):
+            paths = [MARKET_JSON]
+    if not paths:
+        raise SystemExit("没有市场 JSON：先运行 sync_market.py 抓取三市场目录")
+    market = load_market_files(paths)
     data = build(tables, market, skills, args.fee, spec_map=spec_map)
     os.makedirs(DATA_DIR, exist_ok=True)
     jpath = os.path.join(DATA_DIR, "craft.json")
@@ -405,8 +479,14 @@ def main():
 
     ev = eval_rows(data)
     pos = [x for x in ev if x["profit"] > 0]
-    print("兜底行情(咕咕) %s · 配方 %d 条（盈利 %d）· 物品 %d 种" % (
-        data["observedCst"], len(ev), len(pos), len(data["items"])))
+    print("三市场兜底行情 · 配方 %d 条（部落参考盈利 %d）· 物品 %d 种" % (
+        len(ev), len(pos), len(data["items"])))
+    for ah in AUCTION_HOUSES:
+        bucket = data["markets"][ah]
+        tv_n = sum(1 for item in bucket["items"].values() if "tv" in item)
+        print(" %s: %s · 目录 %d/%d 页 · 关注物品 %d · tv %d · 缺市场=%s" % (
+            ah, bucket.get("observedCst") or "未抓", bucket["pages"], bucket["pagesTotal"],
+            len(bucket["items"]), tv_n, bucket["missing"]))
     for prof_id, prof_name in skills_map(skills):
         sub = [x for x in ev if x["r"]["skill"] == prof_id]
         print(" %s: %d 条，盈利 %d 条" % (prof_name, len(sub), len([x for x in sub if x["profit"] > 0])))

@@ -2,28 +2,44 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
-## 数据分工（重要）
+## 三拍卖行分离（0.11.0，Issue #16）
 
-- **实时价在游戏里取，不靠外部脚本**（`WuxianCraft.lua` 运行时动态计算；行情未变化时复用缓存，搜索/扫描/复制行情数据变化才重算）：
-  1. 无限副本手册整服扫描：`DF_NS.ProfAuctionScanner.GetAuctionQuote(id)` + `GetAuctionSupply(id).observedAt`（全服快照，`meta.observedAt` 时间；**打开拍卖行自动触发同步**，见下）。
-  2. 拍卖行搜索捕获：监听 `COMMODITY_SEARCH_RESULTS_UPDATED/ADDED`、`ITEM_SEARCH_RESULTS_UPDATED/ADDED`，用 `C_AuctionHouse` 读取刚搜索物品的最低价、次低价和在售量，写入 `WuxianCraftDB.live[id]`（比扫描新才用；`p2` 缺失即没有可信次低价）。整服扫描的 `GetAuctionQuote` 价格簿同样只取实际返回的更高一档挂单价作 `p2`。
-  3. Auctionator：`Auctionator.Database:GetPrice(tostring(id))`（本地库，价格缺失时兜底）。
-  4. 咕咕快照（`WuxianCraft_Data.lua` 的 `items[id].p/qty/ch/ref/mv`）：只在上面都没有时兜底，界面「价源」列显示 `咕咕`。
+- **拍卖行识别**（`ns.DetectAuctionHouse()`）：依次读 `GetZoneText/GetRealZoneText/GetSubZoneText/GetMinimapZoneText`，再读 `C_Map.GetBestMapForUnit("player")` 的稳定地图 ID，最后回退 `UnitFactionGroup("player")`。不使用任何受保护 API。结果 `{ah, source, detail, fallback}`：
+  | 拍卖行 | 区域名（中/英） | 地图 ID |
+  |---|---|---|
+  | 部落 horde | 奥格瑞玛/雷霆崖/幽暗城/银月城 · Orgrimmar/Thunder Bluff/Undercity/Silvermoon City | 1454 / 1456 / 1458 / 1954 |
+  | 联盟 alliance | 暴风城/铁炉堡/达纳苏斯/埃索达(埃克索达) · Stormwind(City)/Ironforge/Darnassus/(The )Exodar | 1453 / 1455 / 1457 / 1947 |
+  | 中立 neutral | 藏宝海湾/加基森/永望镇 · Booty Bay/Gadgetzan/Everlook | 子区域名识别（这些镇在公共地图内，地图 ID 不唯一，所以优先子区域名） |
+  - `source="zone"`/`"map"` 为确定识别；位置未识别但有阵营时 `source="fallback"` 且 `fallback=true`（**未知位置→阵营回退**）；位置与阵营都未知时 `ah=nil`，界面只落无数据的「中立」桶并标「未识别」——**绝不默认部落**。
+  - `AUCTION_HOUSE_SHOW` 自动识别并切到该拍卖行；`ZONE_CHANGED/ZONE_CHANGED_INDOORS/ZONE_CHANGED_NEW_AREA` 刷新识别。顶部「部落/联盟/中立」按钮可手动查看另外两家，`db.selectedAH` 只存界面选择状态，不是观测数据。`ns.IdentityText()` 输出「查看:X · 当前识别:Y（区域/地图/回退/未识别）」。
+- **运行时数据分桶**：`WuxianCraftDB.live[ah][id]`（`RecordLive(id,p,q,p2,ah)`，搜索捕获按**物理识别到的**拍卖行写桶，避免「查看别家」时写错）；`WuxianCraftDB.hist[ah][id]`（`UpdateHistory(pm,ah)`/`RecordHistory(pm,ah)`/`HistoryOf(id,ah)`/`TrendOf(id,ah)`）。`BuildPriceMap(ah)`/`GetPriceMap(ah)`/`EvalAll(pm,ah)`/`EvalVendors(pm,settings,ah)` 全部带 ah，缓存 key 含 ah（`cache.priceMapAH`/`cache.vendorEvalAH`/`cache.vendorEvalKey`），切行/新数据即失效。exposes `report/live/trend/active/conservative/vendor` 接受 `{ah}`（默认当前选中/识别），返回 `ah` 与 `market`。
+- **扫描快照归属**：`DungeonsForeverProf` 的 `ProfAuctionScanner` 市场 key 按阵营，不区分中立，且全 faction 共用一个市场 key。本插件**不改那个插件**，只在扫描触发/完成时按当时的物理拍卖行给 `observedAt` 打不可变标签：`db.scanTags[tostring(observedAt)] = {ah, t, origin, taggedAt, source, detail}`。触发点：`AutoSyncNow` 调 `StartScan` 前建立 `ns.scanPending`、`S.OnChanged` 状态变 `scanning/processing` 时 `RememberScanContext("external")`、`REPLICATE_ITEM_LIST_UPDATE` 时 `RememberScanContext("replicate")`；`FullScanStatus().status=="complete"` 时打标签。`BuildPriceMap` 只接受标签匹配当前 ah 的快照；缺 `observedAt`、未打标签、跨拍卖行都丢弃并写 `db.scanRejections`（最多 20 条，原因 `missing_observed_at`/`untagged`/`cross_house`）。已打标签的快照不允许改挂到另一家（`TagScanSnapshot` 返回 false）。
+- **自动同步新鲜度按拍卖行**：`LatestTaggedSnapshot(ah)` 只看本拍卖行已打标签的最新快照，另一家刚扫过不会阻止当前拍卖行同步；扫描器拒绝（冷却/进行中/未识别）时写 `db.syncStatus[ah]` 并提示「本拍卖行无新数据」，绝不借用其他拍卖行数据。
+- **Auctionator 不再是价格来源**：它的本地库按阵营混合中立，已整体移除（`GetAuctionatorDB`、`src="auct"`、价源列/卡片的 `A`/`Auctionator` 文案、`live` 的 `auctionator` 字段都删掉）。Auctionator 仅仍作为「点击条目在拍卖行精确搜索」的可选 UI 路径，不提供任何价格。
+- **咕咕三市场**：`WuxianCraft_Data.lua` 改为 `schemaVersion=2`：顶层 `items[id]` 只有共享元数据（`name/q/ilvl`），行情字段全部在 `markets[ah].items[id]`（`p/qty/ch/ref/mv/tr` 以及可选 `tv`），`markets[ah]` 还带 `market/observed/observedCst/snapshot/complete/pages/pagesTotal/missing`。缺整个市场 → `missing=true` 且 `items={}`；缺 `tv` → 该物品没有 `tv` 键（低可信，不估日利），**绝不把部落 tv/价填给联盟或中立**。运行时 `MarketItem(id,ah)`/`MarketBucket(d,ah)` 只读对应市场；旧单市场数据仅在其 `market` key 精确等于该 ah 时兼容。
+- **旧扁平 live/hist 迁移策略**：`GetDB()` 里 `MigrateBucket` 发现扁平记录（非 ah key）时，把原表完整保留到 `db.legacy.live`/`db.legacy.hist`（只备份一次，不覆盖），写 `db.legacy.note="旧扁平数据拍卖行归属未知，仅作备份；未迁入任何拍卖行"` 与 `migratedAt`，再建立只含三桶的新表并 `db.schemaVersion=2`。**旧数据不删除、不分配给任何一家**，因此不会冒充实时价/历史。搜索记录 7 天清理也改为逐桶进行。
+- **离线回归**：`py -3.12 -m unittest discover -s tests -v`（`tests/test_auction_house_separation.py` 用 `lupa` 跑真实 Lua：识别/回退、扁平备份、live/hist 分桶、扫描标签跨行拒绝与不可重挂、选中行驱动价格/评估/商人/exposes、按行新鲜度；`tests/test_market_data.py` 覆盖三市场构建、缺市场不借、Lua 输出、独立缓存/输出路径）。
+
+- **实时价在游戏里取，不靠外部脚本**（`WuxianCraft.lua` 运行时动态计算；行情未变化时复用缓存，搜索/扫描/复制行情数据变化才重算）。**0.11.0 起全部按拍卖行分桶**，见上节：
+  1. 无限副本手册整服扫描：`DF_NS.ProfAuctionScanner.GetAuctionQuote(id)`（`meta.observedAt` 时间；**打开拍卖行自动触发同步**）。快照必须带本插件的 `observedAt→ah` 标签且匹配当前拍卖行才采用。
+  2. 拍卖行搜索捕获：监听 `COMMODITY_SEARCH_RESULTS_UPDATED/ADDED`、`ITEM_SEARCH_RESULTS_UPDATED/ADDED`，用 `C_AuctionHouse` 读取刚搜索物品的最低价、次低价和在售量，写入 `WuxianCraftDB.live[ah][id]`（比扫描新才用；`p2` 缺失即没有可信次低价）。整服扫描的 `GetAuctionQuote` 价格簿同样只取实际返回的更高一档挂单价作 `p2`。
+  3. 咕咕快照（`WuxianCraft_Data.lua` 的 `markets[ah].items[id].p/qty/ch/ref/mv`）：只在上面都没有时兜底，界面「价源」列显示 `咕咕`；该市场没数据就显示 `缺价`。
+  - **Auctionator 本地价已从价格来源中删除**（按阵营混合中立，不能归属任何拍卖行）。
 - 关注物品包含配方涉及的物品（当前 2699 种）及商人目录，不刷全服行情。
 - `Observed`/`excluded` 在 `data/craft.json` 的 meta 里；`excluded.no_price` 是缺咕咕价被排除的配方（实时价也补不回来，因为数据文件里没有它们）。
 
 ## 自动同步与趋势（0.3.0）
 
-- **自动同步**：`AUCTION_HOUSE_SHOW` 时先等 `AUTO_OPEN_DELAY=3` 秒让拍卖行界面稳定，再由 `AutoSyncNow` 判断最新扫描快照是否超过 `AUTO_SYNC_AGE=300` 秒，需要时才调用 `DF_NS.ProfAuctionScanner.StartScan()`；开框同帧不再发整服扫描请求。拍卖行开着期间每 `AUTO_TICK=60` 秒再检查（`CanStartScan()` 放行才扫）。关闭拍卖行会取消尚未执行的打开延时任务；拍卖行没开不触发（`ah_closed`）。受无限副本手册冷却 900 秒限制（它自己 `CooldownLeft()`），失败/冷却时静默，到点自动再试。手动：`/zzlr 同步` 或 `WB call sync` 仍立即执行。热加载不主动扫描，避免开发时占用冷却。
-- **历史**：每次新扫描快照（`meta.observedAt` 变化）对每个关注物品写 `WuxianCraftDB.hist[id]` 一条 `{t=时间, p=最低价(0=无挂单), q=在售量}`，保留最新 + 前面 10 次共 `HIST_MAX=11` 条（`UpdateHistory`，窗口没开也记：挂在 `S.OnChanged` + 登录/重载时）。
-- **趋势**（`TrendOf(id)`）：最新 vs 上一次（`priceChg`/`qtyChg` 百分比）和 vs 前 10 次均值（`priceVsAvg`/`qtyVsAvg`、区间 pmin~pmax、涨/跌次数）。界面「趋势」列显示如 `价+4% 量-62%`（价格涨绿跌红，在售减少浅绿增多橙），只有 1 次时显示 `—`。表头「趋势」可点击按价格变化排序。悬停 tooltip 列出最近最多 11 次同步（时间/最低价/在售）与趋势汇总。
+- **自动同步**：`AUCTION_HOUSE_SHOW` 时先等 `AUTO_OPEN_DELAY=3` 秒让拍卖行界面稳定，再由 `AutoSyncNow` 判断**本拍卖行**最新已打标签快照是否超过 `AUTO_SYNC_AGE=300` 秒，需要时才调用 `DF_NS.ProfAuctionScanner.StartScan()`；开框同帧不再发整服扫描请求。拍卖行开着期间每 `AUTO_TICK=60` 秒再检查（`CanStartScan()` 放行才扫）。关闭拍卖行会取消尚未执行的打开延时任务；拍卖行没开不触发（`ah_closed`）。受无限副本手册冷却 900 秒限制（它自己 `CooldownLeft()`），失败/冷却时只提示「本拍卖行无新数据」，到点自动再试。手动：`/zzlr 同步` 或 `WB call sync` 仍立即执行。热加载不主动扫描，避免开发时占用冷却。
+- **历史**：每次新扫描快照（`observedAt` 变化且标签匹配当前拍卖行）对每个关注物品写 `WuxianCraftDB.hist[ah][id]` 一条 `{t=时间, p=最低价(0=无挂单), q=在售量}`，保留最新 + 前面 10 次共 `HIST_MAX=11` 条（`UpdateHistory`，窗口没开也记：挂在 `S.OnChanged` + 登录/重载时）。
+- **趋势**（`TrendOf(id, ah)`）：最新 vs 上一次（`priceChg`/`qtyChg` 百分比）和 vs 前 10 次均值（`priceVsAvg`/`qtyVsAvg`、区间 pmin~pmax、涨/跌次数），只读该拍卖行历史。界面「趋势」列显示如 `价+4% 量-62%`（价格涨绿跌红，在售减少浅绿增多橙），只有 1 次时显示 `—`。表头「趋势」可点击按价格变化排序。悬停 tooltip 列出该拍卖行最近最多 11 次同步（时间/最低价/在售）与趋势汇总。
 - **「量」的口径**：拍卖行能直接观测的是快照的在售挂单量（不是真实成交笔数）；价格+在售量一起看：价涨量缩=有人扫货/挂单不足，价跌量增=供给增加。
 
 ## 开拍卖行性能（0.9.7）
 
-- **行情缓存**：`GetPriceMap` 复用同一份价格表，`GetEval` 复用同一份全配方评估；排序、翻页和重复渲染不再逐物品重复查询扫描器/Auctionator。搜索捕获、扫描器通知、`REPLICATE_ITEM_LIST_UPDATE` 会使价格缓存失效；新增/修正历史只让配方评估失效。每次取评估仍实时检查 `IsPlayerSpell`，不会把「只看我会做」冻结在旧状态。
+- **行情缓存**：`GetPriceMap(ah)` 复用同一份价格表（`cache.priceMapAH` 记录所属拍卖行），`GetEval` 复用同一份全配方评估；排序、翻页和重复渲染不再逐物品重复查询扫描器。搜索捕获、扫描器通知、`REPLICATE_ITEM_LIST_UPDATE`、切换拍卖行会使价格缓存失效；新增/修正历史只让配方评估失效。每次取评估仍实时检查 `IsPlayerSpell`，不会把「只看我会做」冻结在旧状态。
 - **扫描通知去抖**：`S.OnChanged` 连续通知用可取消的 `SCAN_DATA_DELAY=0.75` 秒尾随计时器合并成一次重算与记历史，窗口可见时再延后 0.4 秒渲染。热加载/卸载会取消相关计时器，避免旧回调落在重载后的状态上。
-- **开框路径**：`AUCTION_HOUSE_SHOW` 只刷新标题栏按钮、启动 60 秒 ticker、安排 3 秒后的自动同步和 0.5 秒后的必要渲染；不在事件同帧调用 `StartScan`。关闭拍卖行会停止 ticker 并取消打开延时任务。
+- **开框路径**：`AUCTION_HOUSE_SHOW` 先按所在城市识别并切换拍卖行，再刷新标题栏按钮、启动 60 秒 ticker、安排 3 秒后的自动同步和 0.5 秒后的必要渲染；不在事件同帧调用 `StartScan`。关闭拍卖行会停止 ticker 并取消打开延时任务。
 - **验证口径**：用 `debugprofilestop()` 分别测事件处理（可 stub `AutoSyncNow`，不能真触发扫描）、冷/热 `Render` 和 `OnScanData`；不得从 `run`/`try` 主动开拍卖行、点行搜索或反复整服扫描。TOC 版本变更需完整重启游戏才显示，Lua 热加载可先验证逻辑。
 
 ## 只看我会做的（0.5.0）
@@ -36,8 +52,8 @@
 ## 全部专业（0.9.0）
 
 - `build_craft.py` 的 `PROFESSIONS` 扩为 professions.json 的全部 14 个专业；`KNOWN_PROFESSIONS = {171, 165, 185}`（角色已学），只对这三个专业按 `KNOWN_SPEC_SPELLS={10656}` 过滤专精；没学的专业保留全部专精（锻造 5 专精/工程 2 专精，`spec` 列写专精名），配方 `sp` 仍是配方法术 ID，「只看我会做」在游戏里筛。
-- **不再按咕咕缺价排除配方**（`excluded.unpriced_kept` 记录条数）：没有咕咕兜底价的配方也写入 items(p=0)/rows，游戏里实时价（整服扫描/搜索/Auctionator）补上就算出利润，补不上显示 `?`（`e.bad`），排序时 `tonumber(x) or -1e15` 沉底，`只看盈利` 过滤掉。当前数据：2301 条配方（炼金 197 / 制皮 551 / 裁缝 472 / 锻造 507 / 工程 273 / 附魔 83 / 烹饪 132 / 急救 32 / 毒药 26 / 采矿 18 / 草药 3 / 剥皮 3 / 钓鱼 3 / 理解 1），2699 物品（咕咕有价 1444，缺价 1255），Data 690KB。实测加载进游戏后 `e.bad` 903 条、有价 1398 条（实时价补上约 300 条）。
-- `fetch_turnover.py` 只抓 `p>0` 的物品（1444 个，已缓存 743 → 补抓约 700，1.3s/件约 15 分钟，断点续传）。
+- **不再按咕咕缺价排除配方**（`excluded.unpriced_kept` 记录条数）：没有咕咕兜底价的配方也写入 rows（各市场该物品 `p=0`），游戏里实时价（整服扫描/搜索）补上就算出利润，补不上显示 `?`（`e.bad`），排序时 `tonumber(x) or -1e15` 沉底，`只看盈利` 过滤掉。0.11.0 起基础 `items[id]` 只含 `name/q/ilvl`，价格字段在 `markets[ah].items[id]`。
+- `fetch_turnover.py` 只抓该市场 `p>0` 的物品（`--market horde|alliance|neutral`，每市场独立 `data/turnover_cache_<ah>.json`，部落沿用旧 `turnover_cache.json`），断点续传，429 保存退出后重跑。
 - 界面：14 个专业标签改成**两行**（`w.tabBar` 7 列/行，按钮 72×22，列距 76、行距 26；标签区 14..542，筛选复选框仍在右侧）；`HEADER_Y=-112`、`ROW_START_Y=-134`、窗口 `1010×546`，`WINDOW_VER="0.9.0"`。行数/表头/备注/按钮垂直间距实测无重叠。
 - 行名过长（工程学传送器等 295px）用新 `FitText(fs, text, maxW)`（UTF-8 边界二分截断 + `…`，用行内 FontString 自身测宽）限制在 `COL.cost - COL.name - 6 = 154px`；离屏遍历 14 专业 162 页 2301 行：0 列溢出、0 卡片溢出/重叠（卡片检查同 0.8.1，最大高 657）。
 
@@ -65,7 +81,7 @@
   - ① 两个并列指标块（tile：半透明底 + 顶部 2px 强调条，各 214×58）：左「单件净利润」大号金额（绿/红）+ 小字「利润率 x · 单价 y」；右「日利潜（乐观上限）」金色金额 + 小字「日成交≈n · 库存x天」（按库存天上色）。`e.bad` 时改为整宽红条「有材料或产物缺价，算不出利润」。
   - ② 两条条形：活跃（rank/100；行标签 x16、track x62 宽 290、值右对齐 94）；库存天（`1-min(days,7)/7`，≤1 绿、≤3 浅绿、否则橙）；`tv==0` 显示红「无成交」。
   - ③ 字段网格：`配方 | 配方名 · 专业 [· 专精]` 整行（截断）；下面两列（x16/x240，标签宽 54，值宽 150）：成本/总售价、在售/每次产出、技能（黄/灰）/价源（RowSource 文字 + 颜色）。
-  - ④ 材料 / 售价表格：5 列定宽——物品 x16 w150（截断）、数量 x170 w32 右、小计 x206 w84 右、价源 x296 w82 右（`cardPriceShort`：`搜索/扫描+时长`、`无挂·A`、`无挂·咕咕`、`Auctionator`、`咕咕`，颜色按新鲜度；产物行名前缀「售价 」且更亮）、较上次 x382 w72 右（价格变化 `ShortPct` 绿涨红跌，无则 `—`）；缺价行整行红并显示 `无价`。
+  - ④ 材料 / 售价表格：5 列定宽——物品 x16 w150（截断）、数量 x170 w32 右、小计 x206 w84 右、价源 x296 w82 右（`cardPriceShort`：`搜索/扫描+时长`、`无挂·咕咕`、`咕咕`、`缺价`，颜色按新鲜度；产物行名前缀「售价 」且更亮）、较上次 x382 w72 右（价格变化 `ShortPct` 绿涨红跌，无则 `—`）；缺价行整行红并显示 `无价`。0.11.0 起卡片标题/价源都带当前拍卖行，趋势只读该拍卖行历史。
   - ⑤ 趋势（hist≥2）：标题 `趋势 · 最近 N 次同步`；表头 `最新`(x196 w128) / `较上次`(x330 w124)；`价`/`量` 两行各带迷你柱图（x36 起 11 宽 3 距，最多 11 根；价涨绿跌红、量多橙少浅绿，末根不透明；0/无挂单红细线）+ 最新值 + `较上次%▲▼`；再 `较前n次均`、`区间 / 涨跌`、`最近同步`（最近 3 条，按 350px 宽度渐进拼接，放不下就停）。
   - 底部脚注：`c.foot` 字号固定 9（`GetFont`→`SetFont(f, 9, flags)`），宽 438、自动换行、颜色更暗（C_FOOT），文字精简。卡片高度 = 尾 y − 3 − `foot:GetStringHeight()` + 10。
 - 池：`texts/bars/seps/sparks/tiles`，每次先重置计数（`c._ti/_bi/_si/_spi/_tli`），结尾隐藏未用项；`ns.HideRowCard()` 在 OnLeave、Render 开头、ToggleWindow(false) 隐藏。
@@ -76,9 +92,9 @@
 
 ## 活跃度与日利潜（0.4.0）
 
-- 数据：咕咕交易所「活跃」数据（外部估算，不是游戏内成交）。`WuxianCraft_Data.lua` 的 `items[id]` 带 `tr`=咕咕流动性/活跃排名（0–100，0=无成交，全市场 5415 件物品都有）、`tv`=咕咕 24h 成交额（铜，来自 `turnover` 接口，缺省=没抓到）。
-  - 抓取：`python skills/wuxian-craft/fetch_turnover.py [--pace 1.3]`（断点续传，429 保存退出后重跑；snapshot_id 失效会自己换新），写入 `data/turnover_cache.json`；然后重跑 `build_craft.py`。
-  - 接口：`GET https://www.guguah.com/api/market-terminal/item/<id>?market_key=forever.pvp.horde.cn&part=turnover&snapshot_id=<snap>` → `{turnover:{turnover_amount, turnover_rank, turnover_index, turnover_pairs, turnover_window,...}}`；`snapshot_id` 来自目录第 1 页 `page` 接口（不带/过期 → 409/422）。目录行的 `market_value` 是**库存市值(≈价×量)**，不是成交额（旧版 tooltip 写错，已改）。
+- 数据：咕咕交易所「活跃」数据（外部估算，不是游戏内成交），**按市场分开**。`WuxianCraft_Data.lua` 的 `markets[ah].items[id]` 带 `tr`=咕咕流动性/活跃排名（0–100，0=无成交）、`tv`=咕咕 24h 成交额（铜，来自 `turnover` 接口，缺省=没抓到；缺 `tv` 时该行低可信、不估日利，绝不借用其他市场的 tv）。
+  - 抓取：`python skills/wuxian-craft/fetch_turnover.py --market horde|alliance|neutral [--pace 1.4]`（断点续传，429 保存退出后重跑；snapshot_id 失效会自己换新），写入 `data/turnover_cache.json`（部落）或 `data/turnover_cache_<ah>.json`；然后重跑 `build_craft.py`。
+  - 接口：`GET https://www.guguah.com/api/market-terminal/item/<id>?market_key=forever.pvp.<ah>.cn&part=turnover&snapshot_id=<snap>` → `{turnover:{turnover_amount, turnover_rank, turnover_index, turnover_pairs, turnover_window,...}}`；`snapshot_id` 来自目录第 1 页 `page` 接口（不带/过期 → 409/422）。目录行的 `market_value` 是**库存市值(≈价×量)**，不是成交额（旧版 tooltip 写错，已改）。
 - 派生（`EvalAll` 里算，每行 `e.rank/tv/du/actDays/pot`；物品没 `tv` 时这些为 nil/0，不瞎编）：
   - `du`（日成交量估）= `tv ÷ 咕咕价`（件/天）；`actDays`（库存天）= 在售量 ÷ `du`；`pot`（日利潜，**乐观上限**）= 单次利润 × `du`。
   - 解读：日利潜是「每天能成交这么多件时」的理论日利润上限，实际受库存深度与价格波动限制，**不能作为囤货或日赚目标依据**；库存天越小越可能被买空（涨价机会）。
@@ -99,12 +115,12 @@
   - 当前页按商品链接读到第一个空位，最多 100 个位置。非铜币价、无效价或错误读取返回状态，不提交该次记录。手册没有公开本客户端数量 API。
   - `price/rawPrice÷buyStack`、`numAvailable<0 = 不限量` 是根据 API 结构实现的归一化假设；**未实测商人采集，需玩家打开炼金/裁缝供应商一次验证实际折后价与是否限量**。之前这些条目标「估算·未测」，不是假称不限量。
 - 设置存 `WuxianCraftDB.vendorSettings`：`capital=10000000`（1000G，铜）、`discount=0.81`、`minMargin=5`（铜）、固定 `fee=0.05`；在控件中分别输入本金(G)、折扣和最低安全垫(铜)。实测成本永远优先，否则 `C=original×discount`。
-- 公式：`P=既有价格表最低价`，`edge=P-1`，`profit=edge×0.95-C`，`ROI=profit/C×100`，`breakEven=C/0.95`，`padding=edge-breakEven`，正贴边价时 `paddingPct=padding/edge×100`。价源仍依次为 AH 搜索捕获、扫描器、Auctionator、咕咕兜底。
+- 公式：`P=所选拍卖行价格表最低价`，`edge=P-1`，`profit=edge×0.95-C`，`ROI=profit/C×100`，`breakEven=C/0.95`，`padding=edge-breakEven`，正贴边价时 `paddingPct=padding/edge×100`。价源依次为所选拍卖行的 AH 搜索捕获、扫描器、该市场咕咕兜底（无 Auctionator）。
 - `du=tv/咕咕价`；可信需成交、咕咕价、在售、排名均有效且 `stockDays=qty/du≥0.2`。`units=floor(min(du×10%,qty×25%)×min(1,rank/90))`；`daily=units×profit`（仅非红）、`capacity=units×cost`、`dailyGroups=units/stack`。缺可信数据不给日利。
 - 红灯：利润无效/不正或 `padding<minMargin`；黄灯：低可信，或 `padding<max(2×minMargin,minMargin+1)` 且未红；其余绿。整组可负担才可试单；可信需求上限 `max(1,floor(units/(2×stack)))` 封顶 2 组，低可信最多 1 组；实测限量再受 `floor(available/stack)` 约束，不足一组为 0。
 - 汇总统计非红且有建议组的可做数、非红有效日利、首批成本、可信容量/操作组数和非负 `gap=max(0,10000000-daily)`。筛选：可做=非红且组数>0；活跃=`rank≥90`；**只看实测且不限量**=实测且 `limited==false`；操作量可控=有可信 `units` 且 `dailyGroups≤100`。
 - 8 组列为：物品(组/估实限量)｜折后/原价｜最低/贴边｜净利/ROI（两个子排序）｜保本/安全垫%｜日销/在售｜保守日利｜批量/风险。卡片有实际价源、次低价、额外 1/5/10 铜净利、公式输入、低可信原因、首批成本和风险说明。商业行只复用 `SearchInAH`，不走 `OpenCraftRecipe`。
-- `WB:Expose("vendor")` 支持 `{item,limit=1..100,sort,desc}`，返回 settings/summary 和数值索引 top；sort=`consDaily/profit/roi/padding/units/cost/price`。`ns.CalculateVendor`、`ns.GetVendorEval`、`ns.FilteredVendors` 供只读验证。商人页不调用扫描、搜索或记录行情历史；价格缓存失效时一起失效商人评估缓存。
+- `WB:Expose("vendor")` 支持 `{item,limit=1..100,sort,desc,ah}`，返回 ah/market/settings/summary 和数值索引 top；sort=`consDaily/profit/roi/padding/units/cost/price`。`ns.CalculateVendor`、`ns.GetVendorEval(pm,settings,ah)`、`ns.FilteredVendors` 供只读验证。商人页不调用扫描、搜索或记录行情历史；价格缓存失效时一起失效商人评估缓存（key 含 ah）。
 - 首批是验证成交，不是满仓、资本分配或复利；不含押金/上架费/撤单损耗，外部成交不是销售承诺。也不包含压价提醒、自有挂单追踪、真实账本校准。
 - 验证：`python tools/check_repo.py`、`git diff --check`、绝对路径 `mcp__wuxian__check`；游戏在线才同步/load 并测试纯函数/expose/隐藏布局。本轮游戏离线，未执行 Lua 运行、真实采集与离屏验证；不能以静态检查替代它们。TOC 版本显示需完整重启游戏。
 
@@ -117,37 +133,41 @@
 ## 步骤（只在需要更新配方/物品结构时）
 
 ```
-python skills/wuxian-craft/fetch_turnover.py --pace 1.3      # 可选：活跃/成交额（可断点续传）
-python skills/wuxian-craft/build_craft.py [--skills 171,165,185,...] --fee 0.05 [--refresh-recipes]   # 默认全部专业
+python skills/wuxian-market/sync_market.py --market all --max-pages 0 --no-lua   # 三市场目录（各自断点缓存，429/409 会停下，重跑续传）
+python skills/wuxian-craft/fetch_turnover.py --market horde --pace 1.4      # 可选：各市场活跃/成交额（可断点续传）
+python skills/wuxian-craft/fetch_turnover.py --market alliance --pace 1.4
+python skills/wuxian-craft/fetch_turnover.py --market neutral --pace 1.4
+python skills/wuxian-craft/build_craft.py --addons <repo>/AddOns [--skills 171,165,185,...] --fee 0.05 [--refresh-recipes]   # 默认全部专业
 mcp__wuxian__load {"target": "WuxianCraft"}
 ```
 
 - `171`=炼金术，`165`=制皮，`185`=烹饪（默认全含）；专精过滤 `KNOWN_SPEC_SPELLS={10656}`（龙鳞制皮），换号/换专精要改 `PROFESSIONS`、`KNOWN_SPEC_SPELLS`。
 - 当前：514 条配方（炼金 167 / 制皮 232 / 烹饪 115），743 种物品；烹饪无专精。烹饪配方多要烹饪用火（`focus` 字段，插件未展示）。
 - 输出 `data/craft.json` 和 `AddOns\WuxianCraft\WuxianCraft_Data.lua`（旧文件 `.bak`）。
-- 咕咕快照仍是兜底价来源：需要更新兜底时先跑 `skills/wuxian-market/sync_market.py`（已加 `--no-lua` 只写 market.json；有 429 限流，慢），再跑 `build_craft.py`。
+- 咕咕快照仍是兜底价来源：需要更新兜底时先跑 `skills/wuxian-market/sync_market.py --market all`（`--no-lua` 只写 `data/market_<ah>.json`，部落另写旧 `market.json`；有 429 限流，慢），再跑 `build_craft.py`（`--market-json` 可重复传，默认读三个 `market_<ah>.json`，缺的市场标 `missing` 不借）。
 
 ## 口径
 
 - `cost` = Σ 材料价 × 数量；`revenue` = Σ 产物价 × 数量；`profit`（铜）= revenue × (1 − fee) − cost；`roi` = profit / cost × 100。
-- 每一行的「价源」列：`刚刚/3分/27分` = 全部材料+产物价来自实时（绿=5 分钟内、浅绿=1 小时内、灰=更久）；`部分`=有的物品还是旧价；`无挂单`=整服扫描里该物品当前没有挂单（在售 0，价格用 Auctionator/咕咕兜底估算）；`A` = Auctionator 本地价；`咕咕` = 咕咕快照。
+- 每一行的「价源」列：`刚刚/3分/27分` = 全部材料+产物价来自本拍卖行实时（绿=5 分钟内、浅绿=1 小时内、灰=更久）；`部分`=有的物品还是旧价；`无挂单`=本拍卖行整服扫描里该物品当前没有挂单（在售 0，价格用本市场咕咕兜底估算）；`咕咕` = 本拍卖行对应咕咕市场快照；`缺价` = 本市场也没有价。没有 Auctionator 来源。
 - 悬停行看每个材料的单价与来源时间（材料括号里带“较上次 +/-%”）。
 
 ## 数据源
 
 - 配方/材料：无限图鉴 `https://wuxianwow.com/data/page/recipes.json?v=1.60.1.71619-b0c0afd984`、`professions.json`（同 v 参数），缓存在 `data/`。
-- 游戏内：`C_AuctionHouse` 搜索 API、`DF_NS.ProfAuctionScanner`、`Auctionator.Database`。
-- 咕咕活跃：`https://www.guguah.com/api/market-terminal/item/<id>?part=turnover&snapshot_id=…`（见上）。
+- 游戏内：`C_AuctionHouse` 搜索 API、`DF_NS.ProfAuctionScanner`（只读，快照归属由本插件打标签）。
+- 咕咕活跃：`https://www.guguah.com/api/market-terminal/item/<id>?market_key=forever.pvp.<ah>.cn&part=turnover&snapshot_id=…`（见上）。
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.10.1（窗口仍 1010×546，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
-- 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.11.0（`WINDOW_VER="0.11.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部新增「部落/联盟/中立」选择器，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
+- 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
   - 拍卖行标题栏按钮「无限千金」（`WuxianCraftAHButton`，在无限副本手册「行情扫描」按钮左边）；
   - 窗口右上角 X；或 `/zzlr`、`/wuxiancraft`。
 - 命令：`/zzlr` 开关；`/zzlr 商人` / `/zzlr 制造` 切模式并显示；`/zzlr 数据` 打印实时价覆盖、同步记录数和商人汇总；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
 - 交互：专业标签（炼金术/制皮/烹饪）、表头排序（物品/成本/售价/利润/利润率/在售/趋势/活跃/保守日利，同列再点反转）、只看盈利、只看活跃、只看可试、只看我会做、翻页/滚轮、悬停重点卡片（见上）、价格来源、咕咕活跃与最近 11 次同步趋势。
-- `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report`、`live`、`sync`、`trend {item=id}`、`active {minRank, prof, mine, limit, sort}`、`conservative {prof, mine, limit}`、`vendor {item, limit, sort, desc}`。
-- 热加载小坑：`ns` 命名空间对象跨热加载保留，`MakeWindow` 用 `_craftVer` 判断版本不符时重建窗口；`WuxianCraftDB` 用 `GetDB()` 确保始终指向全局表。
+- `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report {ah}`、`live {ah}`、`sync`、`trend {item=id, ah}`、`active {minRank, prof, mine, limit, sort, ah}`、`conservative {prof, mine, limit, ah}`、`vendor {item, limit, sort, desc, ah}`；除 `toggle` 外都返回 `ah`/`market`，默认当前选中/识别拍卖行。
+- 热加载小坑：`ns` 命名空间对象跨热加载保留，`MakeWindow` 用 `_craftVer` 判断版本不符时重建窗口；`WuxianCraftDB` 用 `GetDB()` 确保始终指向全局表并完成分桶迁移。
+- **0.11.0 未验证项**（需玩家操作，不用 `run`/`try` 代替）：实际走进联盟/中立拍卖行后的自动识别与切换；在三家各搜索一次后实时价只落各自桶；扫描冷却/完成在真实客户端的标签时序；玩家屏幕上的三行 × 两模式布局目视（离屏检查见 PR）。

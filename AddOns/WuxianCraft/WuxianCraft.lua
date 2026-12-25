@@ -1,11 +1,12 @@
--- 无限千金（WuxianCraft）0.10.1：同窗口支持制造配方 / 商人套利
--- 数据：WuxianCraft_Data.lua（配方结构 + 物品表咕咕兜底价 + 咕咕成交活跃数据，由 skills/wuxian-craft/build_craft.py 生成）
--- 实时价（游戏内运行时取，优先级从高到低）：
---   1) 你在拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
---   2) 无限副本手册 的整服扫描快照（DF_NS.ProfAuctionScanner，打开拍卖行自动触发扫描，全服实时价）
---   3) Auctionator 本地价格库（你扫过的价）
---   4) 咕咕快照（只在上面都没有时兜底，界面标“咕咕”）
--- 自动同步：打开拍卖行后等待 AUTO_OPEN_DELAY 秒，若快照超过 AUTO_SYNC_AGE 秒就自动开一次整服扫描；拍卖行开着期间每 AUTO_TICK 秒
+-- 无限千金（WuxianCraft）0.11.0：同窗口支持制造配方 / 商人套利；部落 / 联盟 / 中立三拍卖行价格数据完全分离
+-- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
+-- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
+--   1) 你在该拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
+--   2) 无限副本手册 的整服扫描快照（DF_NS.ProfAuctionScanner，打开拍卖行自动触发扫描）；快照必须带
+--      本插件打的 observedAt→拍卖行 标签，标签不匹配当前拍卖行的快照一律丢弃并记录原因
+--   3) 该拍卖行对应咕咕市场快照（markets[ah]；缺市场/缺字段就显示缺价，绝不借用另两家）
+--   Auctionator 本地价格库按阵营混合中立，不作为任何拍卖行的价格来源。
+-- 自动同步：打开拍卖行后等待 AUTO_OPEN_DELAY 秒，若本拍卖行快照超过 AUTO_SYNC_AGE 秒就自动开一次整服扫描；拍卖行开着期间每 AUTO_TICK 秒
 --           检查一次（受无限副本手册 15 分钟冷却限制）。每次新快照对关注物品（配方产物+材料）记一条历史
 --           {时间, 最低价, 在售量}，保留最新 + 前 10 次共 HIST_MAX 条，用来算趋势（价/量 较上次、较前 10 次均值）。
 -- 活跃度（0.4.0）：物品表里的 tr=咕咕流动性排名(0-100)、tv=咕咕24h成交额(铜，fetch_turnover.py 抓的 turnover 接口)。
@@ -168,16 +169,19 @@ local SOFT = { 0.78, 0.95, 0.55 }
 
 -- ============================ 数据 ============================
 -- WuxianCraftData:
---   items[id] = {name, q, p(咕咕兜底价，铜), qty, ch, ref, mv, ilvl, tr=咕咕活跃排名, tv=咕咕24h成交额(铜，可缺)}
+--   items[id] = {name, q, ilvl}（共享元数据）；markets[ah].items[id] = {p, qty, ch, ref, mv, tr=活跃排名, tv=24h成交额(铜，可缺)}
 --   rows[i]   = {item, name, recipe, q, sk, prof, sp=配方法术ID, y, g, out, spec, reags={{id,n},...}, prods={{id,n},...}}
 local cache = ns.cache or {}
 ns.cache = cache
 ns.tracked = ns.tracked or {}
 -- 价格表与配方评估只保留一份，直到搜索/扫描/复制行情数据变化才重算。
 cache.priceMap = nil
+cache.priceMapAH = nil
 cache.evalMap = nil
 cache.eval = nil
 cache.vendorEvalMap = nil
+cache.vendorEvalKey = nil
+cache.vendorEvalAH = nil
 cache.vendorEval = nil
 ns.vendorRevision = (ns.vendorRevision or 0) + 1
 local RefreshVendorCatalog
@@ -203,6 +207,94 @@ local CONSERVATIVE = {
 	trialMax = TRIAL_MAX,
 }
 ns.conservativeConfig = CONSERVATIVE
+
+-- ============================ 三拍卖行上下文 ============================
+-- 部落 / 联盟 / 中立是三个独立价格市场。位置表和 map ID 只使用公开只读 getter；
+-- 未知位置回退玩家阵营并明确标记 source="fallback"，绝不默认成部落。
+local AH_ORDER = { "horde", "alliance", "neutral" }
+local AH_VALID = { horde = true, alliance = true, neutral = true }
+local AH_LABEL = { horde = "部落", alliance = "联盟", neutral = "中立" }
+local AH_MARKET_KEY = {
+	horde = "forever.pvp.horde.cn",
+	alliance = "forever.pvp.alliance.cn",
+	neutral = "forever.pvp.neutral.cn",
+}
+local AH_BY_MARKET_KEY = { [AH_MARKET_KEY.horde] = "horde", [AH_MARKET_KEY.alliance] = "alliance",
+	[AH_MARKET_KEY.neutral] = "neutral" }
+local AH_ZONES = {
+	horde = { ["奥格瑞玛"] = true, ["雷霆崖"] = true, ["幽暗城"] = true, ["银月城"] = true,
+		["Orgrimmar"] = true, ["Thunder Bluff"] = true, ["Undercity"] = true, ["Silvermoon City"] = true },
+	alliance = { ["暴风城"] = true, ["铁炉堡"] = true, ["达纳苏斯"] = true, ["埃索达"] = true, ["埃克索达"] = true,
+		["Stormwind"] = true, ["Stormwind City"] = true, ["Ironforge"] = true, ["Darnassus"] = true,
+		["The Exodar"] = true, ["Exodar"] = true },
+	neutral = { ["藏宝海湾"] = true, ["加基森"] = true, ["永望镇"] = true, ["Booty Bay"] = true,
+		["Gadgetzan"] = true, ["Everlook"] = true },
+}
+-- 仅精确主城 map ID 兜底；中立拍卖行所在大陆区域没有专用城市 map，不能把整张区域图当成中立。
+local AH_MAP_IDS = {
+	[1454] = "horde", [1456] = "horde", [1458] = "horde", [1954] = "horde",
+	[1453] = "alliance", [1455] = "alliance", [1457] = "alliance", [1947] = "alliance",
+}
+
+local function NormalizeAH(ah)
+	return type(ah) == "string" and AH_VALID[ah] and ah or nil
+end
+
+local function SafeText(fn)
+	if type(fn) ~= "function" then return nil end
+	local ok, value = pcall(fn)
+	if not ok or type(value) ~= "string" then return nil end
+	value = value:match("^%s*(.-)%s*$")
+	return value ~= "" and value or nil
+end
+
+function ns.DetectAuctionHouse()
+	local getters = { GetZoneText, GetRealZoneText, GetSubZoneText, GetMinimapZoneText }
+	local mapID
+	local map = rawget(_G, "C_Map")
+	if type(map) == "table" and type(map.GetBestMapForUnit) == "function" then
+		local ok, value = pcall(map.GetBestMapForUnit, "player")
+		if ok and type(value) == "number" then mapID = value end
+	end
+	for _, getter in ipairs(getters) do
+		local text = SafeText(getter)
+		if text then
+			for _, ah in ipairs(AH_ORDER) do
+				if AH_ZONES[ah][text] then
+					return { ah = ah, source = "zone", detail = text, mapID = mapID, fallback = false }
+				end
+			end
+		end
+	end
+	if mapID and AH_MAP_IDS[mapID] then
+		return { ah = AH_MAP_IDS[mapID], source = "map", detail = "map:" .. tostring(mapID),
+			mapID = mapID, fallback = false }
+	end
+	local faction
+	if type(UnitFactionGroup) == "function" then
+		local ok, value = pcall(UnitFactionGroup, "player")
+		if ok then faction = value end
+	end
+	local ah = faction == "Horde" and "horde" or faction == "Alliance" and "alliance"
+		or faction == "Neutral" and "neutral" or nil
+	return { ah = ah, source = ah and "fallback" or "unknown", detail = tostring(faction or "unavailable"),
+		mapID = mapID, fallback = true }
+end
+
+local function IdentityText(info)
+	info = info or ns.auctionHouse or ns.DetectAuctionHouse()
+	local selected = NormalizeAH(ns.selectedAH)
+	local current = NormalizeAH(info and info.ah)
+	local src = info and info.source or "unknown"
+	local sourceText = src == "zone" and ("区域:" .. tostring(info.detail or "?"))
+		or src == "map" and ("地图:" .. tostring(info.detail or "?"))
+		or src == "fallback" and ("未知位置→" .. tostring(info.detail or "?") .. "阵营回退")
+		or "未识别"
+	local view = selected and ("查看:" .. AH_LABEL[selected]) or "查看:未定"
+	local detected = current and ("当前识别:" .. AH_LABEL[current]) or "当前识别:未知"
+	return view .. " · " .. detected .. "（" .. sourceText .. "）"
+end
+ns.IdentityText = IdentityText
 
 local function EnsureData()
 	local d = WuxianCraftData
@@ -259,6 +351,34 @@ local function ItemInfo(id)
 	return d and d.items and d.items[id] or cache.extraItems and cache.extraItems[id] or nil
 end
 
+-- 新结构：items 只有共享元数据，行情字段只存在于 markets[ah].items。
+-- 旧结构仅在其 market key 精确匹配 ah 时兼容；绝不把旧单市场数据借给另两家。
+local function MarketBucket(d, ah)
+	if not d then return nil end
+	if type(d.markets) == "table" then
+		return type(d.markets[ah]) == "table" and d.markets[ah] or nil
+	end
+	if d.market == AH_MARKET_KEY[ah] and type(d.items) == "table" then
+		return { market = d.market, observedCst = d.observedCst, complete = true, missing = false, items = d.items }
+	end
+	return nil
+end
+
+local function MarketItem(id, ah)
+	local bucket = MarketBucket(cache.data, ah)
+	return bucket and type(bucket.items) == "table" and bucket.items[id] or nil
+end
+
+local function MarketObserved(ah)
+	local bucket = MarketBucket(cache.data, ah)
+	return bucket and bucket.observedCst or nil
+end
+
+local function MarketMissing(ah)
+	local bucket = MarketBucket(cache.data, ah)
+	return bucket == nil or bucket.missing == true
+end
+
 local function ItemName(id)
 	local it = ItemInfo(id)
 	return it and it.name or ("物品#" .. tostring(id))
@@ -301,7 +421,8 @@ end
 
 -- ============================ 实时价格层 ============================
 -- 每条价格记录: { p=价格(铜)|nil, p2=次低挂单价(铜，仅实际观测到才有), q=在售数量,
---                src="ah"|"scan"|"scan0"|"auct"|"gg", t=实时观测时间(秒), absent=true 表示最新整服扫描里没有挂单, pfrom="auct"|"gg" }
+--                src="ah"|"scan"|"scan0"|"gg"|"none", t=实时观测时间(秒), absent=true 表示已归属当前拍卖行的最新扫描没有挂单, pfrom="gg" }
+-- Auctionator 本地键按阵营混合中立，绝不作为任一拍卖行的价格来源。
 local function GetScanner()
 	local df = rawget(_G, "DF_NS")
 	local S = df and df.ProfAuctionScanner
@@ -309,11 +430,43 @@ local function GetScanner()
 	return nil
 end
 
-local function GetAuctionatorDB()
-	local A = rawget(_G, "Auctionator")
-	local D = A and A.Database
-	if D and type(D.GetPrice) == "function" then return D end
-	return nil
+local function HasAHBucket(t)
+	for _, ah in ipairs(AH_ORDER) do
+		if type(t[ah]) == "table" then return true end
+	end
+	return false
+end
+
+local function HasFlatRecords(t)
+	for key in pairs(t) do
+		if not AH_VALID[key] then return true end
+	end
+	return false
+end
+
+-- 旧扁平 live/hist 没有拍卖行归属：完整保留在 db.legacy，再启用只含三桶的新结构。
+-- 旧记录不分配给任何一家，因此不会继续冒充实时价或历史。
+local function MigrateBucket(db, name)
+	local old = db[name]
+	if type(old) ~= "table" then old = {} end
+	local flat = HasFlatRecords(old)
+	local bucketed = HasAHBucket(old)
+	if flat or (not bucketed and next(old) ~= nil) then
+		db.legacy = type(db.legacy) == "table" and db.legacy or {}
+		if db.legacy[name] == nil then db.legacy[name] = old end
+		db.legacy.note = "旧扁平数据拍卖行归属未知，仅作备份；未迁入任何拍卖行"
+		db.legacy.migratedAt = db.legacy.migratedAt or time()
+		local fresh = {}
+		for _, ah in ipairs(AH_ORDER) do
+			fresh[ah] = type(old[ah]) == "table" and old[ah] or {}
+		end
+		db[name] = fresh
+	else
+		if not bucketed then db[name] = {} end
+		for _, ah in ipairs(AH_ORDER) do
+			if type(db[name][ah]) ~= "table" then db[name][ah] = {} end
+		end
+	end
 end
 
 local function GetDB()
@@ -322,17 +475,61 @@ local function GetDB()
 		db = (ns.db and type(ns.db) == "table") and ns.db or {}
 		WuxianCraftDB = db
 	end
-	db.live = db.live or {}
+	MigrateBucket(db, "live")
+	MigrateBucket(db, "hist")
+	if type(db.scanTags) ~= "table" then db.scanTags = {} end
+	if type(db.scanRejections) ~= "table" then db.scanRejections = {} end
+	if type(db.syncStatus) ~= "table" then db.syncStatus = {} end
+	db.schemaVersion = 2
 	ns.db = db
 	return db
 end
+ns.GetDB = GetDB
+
+local function GetSelectedAH()
+	local db = GetDB()
+	local ah = NormalizeAH(ns.selectedAH) or NormalizeAH(db.selectedAH)
+	if not ah then
+		local info = ns.auctionHouse or ns.DetectAuctionHouse()
+		ns.auctionHouse = info
+		ah = NormalizeAH(info and info.ah)
+	end
+	-- 位置与阵营都未知时只落到无数据的“中立”界面桶并标未识别；绝不默认部落。
+	ah = ah or "neutral"
+	ns.selectedAH = ah
+	return ah
+end
+ns.GetSelectedAH = GetSelectedAH
 
 local function InvalidatePrices()
 	cache.priceMap = nil
+	cache.priceMapAH = nil
 	cache.evalMap = nil
 	cache.eval = nil
 	cache.vendorEvalMap = nil
+	cache.vendorEvalKey = nil
+	cache.vendorEvalAH = nil
 	cache.vendorEval = nil
+end
+
+function ns.SelectAuctionHouse(ah, reason)
+	ah = NormalizeAH(ah)
+	if not ah then return false, "invalid_ah" end
+	local db = GetDB()
+	ns.selectedAH = ah
+	db.selectedAH = ah -- 纯界面选择状态，不是观测数据
+	InvalidatePrices()
+	if ns.HideRowCard then ns.HideRowCard() end
+	local w = ns.window
+	if w and w.IsShown and w:IsShown() and ns.Render then ns.Render(true) end
+	return true, reason
+end
+
+function ns.RefreshAuctionHouseIdentity(autoSelect)
+	local info = ns.DetectAuctionHouse()
+	ns.auctionHouse = info
+	if autoSelect and info.ah then ns.SelectAuctionHouse(info.ah, "identified") end
+	return info
 end
 
 -- 实测商人记录只补目录和价格关注集合，不虚构咕咕成交价、活跃排名或在售量。
@@ -396,21 +593,36 @@ end
 ns.RefreshVendorCatalog = RefreshVendorCatalog
 
 -- p2 是该搜索时刻实际观测到的次低挂单，不用外部 7 日参考价冒充。
-local function RecordLive(id, p, q, p2)
-	if not (p and p > 0) then return end
-	if ns.tracked and not ns.tracked[id] then return end
+-- ah 缺省为界面当前选择；搜索捕获显式传物理识别到的拍卖行，避免“查看别家”时写错桶。
+local function RecordLive(id, p, q, p2, ah)
+	if not (p and p > 0) then return false end
+	EnsureData() -- 测试/早期调用也要先建立关注物品集合，不能只依赖登录事件
+	if ns.tracked and not ns.tracked[id] then return false end
+	ah = NormalizeAH(ah) or GetSelectedAH()
 	local db = GetDB()
-	local rec = db.live[id]
+	local bucket = db.live[ah]
+	if type(bucket) ~= "table" then bucket = {}; db.live[ah] = bucket end
+	local rec = bucket[id]
 	if not rec then
 		rec = {}
-		db.live[id] = rec
+		bucket[id] = rec
 	end
 	rec.p, rec.q, rec.t = p, q or 0, time()
 	rec.p2 = (p2 and p2 > 0) and p2 or nil
+	rec.ah = ah
 	InvalidatePrices()
+	return true
+end
+ns.RecordLive = RecordLive
+
+local function PhysicalAH()
+	local info = ns.RefreshAuctionHouseIdentity(false)
+	return NormalizeAH(info and info.ah), info
 end
 
 local function CaptureCommodity(itemID)
+	local ah = PhysicalAH()
+	if not ah then return false end
 	local A = rawget(_G, "C_AuctionHouse")
 	if not A or type(A.GetNumCommoditySearchResults) ~= "function" then return end
 	local ok, n = pcall(A.GetNumCommoditySearchResults, itemID)
@@ -428,11 +640,14 @@ local function CaptureCommodity(itemID)
 			end
 		end
 	end
-	if best then RecordLive(itemID, best, qty, second) end
+	if best then return RecordLive(itemID, best, qty, second, ah) end
+	return false
 end
 
 local function CaptureItemKey(itemKey)
-	if type(itemKey) ~= "table" then return end
+	if type(itemKey) ~= "table" then return false end
+	local ah = PhysicalAH()
+	if not ah then return false end
 	local id = tonumber(itemKey.itemID)
 	if not id then return end
 	if ns.tracked and not ns.tracked[id] then return end
@@ -455,24 +670,78 @@ local function CaptureItemKey(itemKey)
 			end
 		end
 	end
-	if best then RecordLive(id, best, qty, second) end
+	if best then return RecordLive(id, best, qty, second, ah) end
+	return false
 end
 
--- 为所有关注物品算一份价格表（由 GetPriceMap 缓存；行情变化时才重建）
-local function BuildPriceMap()
-	local d = cache.data
-	local pm = { meta = {}, df = {} }
+-- 一个 observedAt 只能归属一个拍卖行。首次打标签后不可改投他行。
+function ns.TagScanSnapshot(observedAt, ah, origin)
+	observedAt = tonumber(observedAt)
+	ah = NormalizeAH(ah)
+	if not observedAt or observedAt <= 0 or not ah then return false end
+	local db = GetDB()
+	local key = tostring(math.floor(observedAt))
+	local existing = db.scanTags[key]
+	if type(existing) == "table" then return existing.ah == ah end
+	local info = ns.auctionHouse or ns.DetectAuctionHouse()
+	db.scanTags[key] = { ah = ah, t = math.floor(observedAt), origin = origin or "unknown",
+		taggedAt = time(), source = info and info.source or nil, detail = info and info.detail or nil }
+	-- 只保留 30 天的标签，避免 SavedVariables 无限增长；历史值本身仍按桶保留。
+	local cutoff = time() - 30 * 86400
+	for tagKey, tag in pairs(db.scanTags) do
+		if type(tag) ~= "table" or (tonumber(tag.t) or 0) < cutoff then db.scanTags[tagKey] = nil end
+	end
+	return true
+end
+
+local function RejectSnapshot(pm, ah, observedAt, reason, tag)
+	local rejected = { observedAt = observedAt, expected = ah, reason = reason,
+		actual = tag and tag.ah or nil }
+	pm.meta.rejectedScan = rejected
+	local key = table.concat({ ah, tostring(observedAt), reason, tostring(tag and tag.ah or "nil") }, ":")
+	if ns._lastScanRejectKey == key then return end
+	ns._lastScanRejectKey = key
+	local db = GetDB()
+	local list = db.scanRejections
+	list[#list + 1] = { observedAt = observedAt, expected = ah, actual = tag and tag.ah or nil,
+		reason = reason, at = time() }
+	while #list > 20 do table.remove(list, 1) end
+end
+
+local function SnapshotAllowed(pm, ah, observedAt)
+	observedAt = tonumber(observedAt)
+	if not observedAt or observedAt <= 0 then
+		RejectSnapshot(pm, ah, observedAt, "missing_observed_at", nil)
+		return false
+	end
+	local tag = GetDB().scanTags[tostring(math.floor(observedAt))]
+	if type(tag) ~= "table" or not NormalizeAH(tag.ah) then
+		RejectSnapshot(pm, ah, observedAt, "untagged", nil)
+		return false
+	end
+	if tag.ah ~= ah then
+		RejectSnapshot(pm, ah, observedAt, "cross_house", tag)
+		return false
+	end
+	return true
+end
+
+-- 为所有关注物品算指定拍卖行的价格表（由 GetPriceMap 按拍卖行缓存）。
+local function BuildPriceMap(ah)
+	ah = NormalizeAH(ah) or GetSelectedAH()
+	local d = EnsureData()
+	local pm = { ah = ah, market = AH_MARKET_KEY[ah], observed = MarketObserved(ah),
+		meta = { ah = ah, market = AH_MARKET_KEY[ah], marketMissing = MarketMissing(ah) }, df = {} }
 	if not d or not d.items then return pm end
 	local S = GetScanner()
-	local AuD = GetAuctionatorDB()
-	local own = (ns.db and ns.db.live) or nil
+	local own = GetDB().live[ah]
 	local now = time()
 	local meta = pm.meta
 	local dfmap = pm.df
 	local priceItems = {}
 	for id, it in pairs(d.items) do priceItems[id] = it end
 	for id, it in pairs(cache.extraItems or {}) do priceItems[id] = it end
-	for id, it in pairs(priceItems) do
+	for id in pairs(priceItems) do
 		local liveT, liveP, liveQ, liveP2, liveSrc, absent
 		if own then
 			local o = own[id]
@@ -484,7 +753,7 @@ local function BuildPriceMap()
 			local ok, p, q, book, valid, smeta = pcall(S.GetAuctionQuote, id)
 			if ok and valid == true then
 				local t = type(smeta) == "table" and tonumber(smeta.observedAt) or nil
-				if t then
+				if SnapshotAllowed(pm, ah, t) then
 					local qn = tonumber(q) or 0
 					local up = (p and p > 0 and qn > 0) and p or 0
 					-- 只认扫描器实际返回的挂单价格簿；找不到严格更高的价格就不编次低价。
@@ -510,67 +779,62 @@ local function BuildPriceMap()
 		if liveT then
 			rec = { p = liveP, q = liveQ or 0, p2 = liveP2, t = liveT, src = liveSrc, absent = absent }
 		end
-		if AuD then
-			local okp, ap = pcall(AuD.GetPrice, AuD, tostring(id))
-			if okp and type(ap) == "number" and ap > 0 then
-				local age
-				if type(AuD.GetPriceAge) == "function" then
-					local oka, av = pcall(AuD.GetPriceAge, AuD, tostring(id))
-					if oka and type(av) == "number" then age = av end
-				end
-				if not rec then
-					rec = { p = ap, q = 0, src = "auct", age = age }
-				elseif not rec.p then
-					rec.p = ap
-					rec.pfrom = "auct"
-					rec.age = age
-				end
-			end
-		end
-		if d.items[id] then
+		local mi = MarketItem(id, ah)
+		if mi then
 			if not rec then
-				rec = { p = it.p, q = it.qty or 0, src = "gg" }
+				rec = { p = tonumber(mi.p) or 0, q = tonumber(mi.qty) or 0, src = "gg" }
 			elseif not rec.p then
-				rec.p = it.p
-				if not rec.pfrom then rec.pfrom = "gg" end
+				rec.p = tonumber(mi.p) or 0
+				rec.pfrom = "gg"
 			end
 		end
-		pm[id] = rec or { p = 0, q = 0, src = "none" }
-		if rec.t then
-			if rec.src == "ah" then
-				if not meta.ownT or rec.t > meta.ownT then meta.ownT = rec.t end
+		local out = rec or { p = 0, q = 0, src = "none" }
+		pm[id] = out
+		if out.t then
+			if out.src == "ah" then
+				if not meta.ownT or out.t > meta.ownT then meta.ownT = out.t end
 			else
-				if not meta.scanT or rec.t > meta.scanT then meta.scanT = rec.t end
+				if not meta.scanT or out.t > meta.scanT then meta.scanT = out.t end
 			end
 		end
 	end
 	return pm
 end
 
--- 价格来源没变时复用同一份表：排序/翻页/重复渲染不再逐物品查询扫描器与 Auctionator。
-local function GetPriceMap()
-	if not cache.priceMap then
-		cache.priceMap = BuildPriceMap()
+-- 价格来源没变时复用同一份表；缓存 key 含拍卖行，切行/新数据都会失效。
+local function GetPriceMap(ah)
+	ah = NormalizeAH(ah) or GetSelectedAH()
+	if not cache.priceMap or cache.priceMapAH ~= ah then
+		cache.priceMap = BuildPriceMap(ah)
+		cache.priceMapAH = ah
 		cache.evalMap = nil
 		cache.eval = nil
+		cache.vendorEvalMap = nil
+		cache.vendorEvalKey = nil
+		cache.vendorEvalAH = nil
+		cache.vendorEval = nil
 	end
 	return cache.priceMap
 end
+ns.GetPriceMap = GetPriceMap
 
--- 把整服扫描快照记入每个关注物品的历史（最新 + 前 10 次，HIST_MAX 条）
-local function UpdateHistory(pm)
+-- 把已通过拍卖行标签校验的扫描快照记入该拍卖行历史（最新 + 前 10 次，HIST_MAX 条）。
+local function UpdateHistory(pm, ah)
+	ah = NormalizeAH(ah) or NormalizeAH(pm and pm.ah) or GetSelectedAH()
+	if pm and pm.ah and pm.ah ~= ah then return false end
 	local db = GetDB()
-	db.hist = db.hist or {}
+	local bucket = db.hist[ah]
+	if type(bucket) ~= "table" then bucket = {}; db.hist[ah] = bucket end
 	local dfm = pm and pm.df
 	if not dfm then return false end
 	local changed = false
 	for id, rec in pairs(dfm) do
 		local t = rec.t
 		if t and t > 0 then
-			local h = db.hist[id]
+			local h = bucket[id]
 			if not h then
 				h = {}
-				db.hist[id] = h
+				bucket[id] = h
 			end
 			local last = h[#h]
 			if not last or last.t < t then
@@ -588,10 +852,11 @@ local function UpdateHistory(pm)
 	end
 	return changed
 end
+ns.UpdateHistory = UpdateHistory
 
 -- 历史有新增/修正时让配方评估失效；价格表本身不变。
-local function RecordHistory(pm)
-	local changed = UpdateHistory(pm)
+local function RecordHistory(pm, ah)
+	local changed = UpdateHistory(pm, ah)
 	if changed then
 		cache.evalMap = nil
 		cache.eval = nil
@@ -599,10 +864,17 @@ local function RecordHistory(pm)
 	return changed
 end
 
--- 趋势：最新一次 vs 前面最多 10 次（价格=最低挂单价，量=在售量）
-local function TrendOf(id)
+local function HistoryOf(id, ah)
 	local db = GetDB()
-	local h = db.hist and db.hist[id]
+	local bucket = db.hist[ah]
+	return type(bucket) == "table" and bucket[id] or nil
+end
+ns.HistoryOf = HistoryOf
+
+-- 趋势：指定拍卖行最新一次 vs 前面最多 10 次（价格=最低挂单价，量=在售量）。
+local function TrendOf(id, ah)
+	ah = NormalizeAH(ah) or GetSelectedAH()
+	local h = HistoryOf(id, ah)
 	if not h or #h < 2 then return nil end
 	local latest = h[#h]
 	local prev = h[#h - 1]
@@ -635,24 +907,17 @@ local function TrendOf(id)
 		end
 	end
 	return { latest = latest, prev = prev, n = n, avgP = avgP, avgQ = avgQ, pmin = pmin, pmax = pmax,
-		priceChg = priceChg, priceVsAvg = priceVsAvg, qtyChg = qtyChg, qtyVsAvg = qtyVsAvg, ups = ups, downs = downs }
+		priceChg = priceChg, priceVsAvg = priceVsAvg, qtyChg = qtyChg, qtyVsAvg = qtyVsAvg, ups = ups, downs = downs, ah = ah }
 end
+ns.TrendOf = TrendOf
 
 local function PriceNote(rec)
 	if not rec then return "无价" end
-	if rec.src == "ah" then return "实时·搜索 " .. AgeStr(rec.t) end
-	if rec.src == "scan" then return "实时·整服扫描 " .. AgeStr(rec.t) end
-	if rec.src == "scan0" then
-		if rec.pfrom == "auct" then return "现在无挂单·用Auctionator价" end
-		return "现在无挂单·用咕咕价"
-	end
-	if rec.src == "auct" then
-		if rec.age then
-			return ("Auctionator（%s）"):format(rec.age <= 0 and "今天扫的" or ("%d天前扫的"):format(rec.age))
-		end
-		return "Auctionator 本地价"
-	end
-	return "咕咕快照"
+	if rec.src == "ah" then return "本拍卖行搜索 " .. AgeStr(rec.t) end
+	if rec.src == "scan" then return "本拍卖行扫描 " .. AgeStr(rec.t) end
+	if rec.src == "scan0" then return "本拍卖行无挂单·咕咕兜底" end
+	if rec.src == "none" then return "缺价" end
+	return "咕咕快照（本拍卖行）"
 end
 
 -- ============================ 计算与排序 ============================
@@ -814,7 +1079,7 @@ function ns.CalculateVendor(input)
 end
 
 local function EvalResult(e)
-	return { item = e.r.item, name = e.r.name, prof = e.r.sk, spec = e.r.spec,
+	return { ah = e.ah, item = e.r.item, name = e.r.name, prof = e.r.sk, spec = e.r.spec,
 		cost = e.cost, revenue = e.revenue, price = e.price, profit = e.profit, roi = e.roi, qty = e.qty,
 		rank = e.rank, tv = e.tv, du = e.du, actDays = e.actDays, pot = e.pot, sp = e.sp, known = e.known,
 		conservativePrice = e.consPrice, conservativePriceSource = e.consPriceSource,
@@ -832,8 +1097,12 @@ local function SortDirText(key, desc)
 	return desc and "高→低" or "低→高"
 end
 
-local function EvalAll(pm)
-	local d = cache.data
+local function EvalAll(pm, ah)
+	local d = EnsureData()
+	local mapAH = NormalizeAH(pm and pm.ah)
+	ah = NormalizeAH(ah) or mapAH or GetSelectedAH()
+	if not d then return {} end
+	if mapAH and mapAH ~= ah then return {} end
 	local fee = tonumber(d.feeRate) or 0.05
 	local ev = {}
 	local function take(rec, acc)
@@ -842,18 +1111,17 @@ local function EvalAll(pm)
 			local s = rec.src
 			if s == "ah" or s == "scan" then acc.live = acc.live + 1
 			elseif s == "scan0" then acc.absent = acc.absent + 1
-			elseif s == "auct" then acc.auct = acc.auct + 1
-			else acc.gg = acc.gg + 1 end
+			elseif s == "gg" then acc.gg = acc.gg + 1 end
 			if rec.t then
 				if not acc.ts or rec.t < acc.ts then acc.ts = rec.t end
 				if not acc.tmax or rec.t > acc.tmax then acc.tmax = rec.t end
 			end
 		else
-			acc.gg = acc.gg + 1
+			acc.none = acc.none + 1
 		end
 	end
 	for _, r in ipairs(d.rows) do
-		local acc = { live = 0, absent = 0, auct = 0, gg = 0, total = 0 }
+		local acc = { live = 0, absent = 0, gg = 0, none = 0, total = 0 }
 		local cost, rev, bad = 0, 0, false
 		for _, p in ipairs(r.reags or {}) do
 			local rec = pm[p[1]]
@@ -875,8 +1143,8 @@ local function EvalAll(pm)
 				bad = true
 			end
 		end
-		local e = { r = r, total = acc.total, live = acc.live, absent = acc.absent, auct = acc.auct,
-			gg = acc.gg, ts = acc.ts, tmax = acc.tmax, bad = bad }
+		local e = { r = r, ah = ah, total = acc.total, live = acc.live, absent = acc.absent,
+			gg = acc.gg, none = acc.none, ts = acc.ts, tmax = acc.tmax, bad = bad }
 		if not bad then
 			local profit = rev * (1 - fee) - cost
 			local prec = pm[r.item]
@@ -887,10 +1155,10 @@ local function EvalAll(pm)
 			e.price = prec and prec.p or 0
 			e.qty = prec and prec.q or 0
 		end
-		e.tr = TrendOf(r.item)
+		e.tr = TrendOf(r.item, ah)
 		e.trend = (e.tr and e.tr.priceChg) or -1e15
-		-- 咕咕成交活跃数据（外部统计，可能缺 tv）
-		local it = d.items[r.item] or {}
+		-- 咕咕成交活跃数据只取当前拍卖行对应市场；缺市场/缺 tv 就不估，绝不借用他行。
+		local it = MarketItem(r.item, ah) or {}
 		local tv = tonumber(it.tv)
 		local gp = (it.p and it.p > 0) and it.p or (e.price or 0)
 		local du = (tv and tv > 0 and gp > 0) and (tv / gp) or nil
@@ -954,26 +1222,29 @@ function ns.GetVendorSettings()
 	return s
 end
 
-local function EvalVendors(pm, settings)
+local function EvalVendors(pm, settings, ah)
 	EnsureData()
+	ah = NormalizeAH(ah) or NormalizeAH(pm and pm.ah) or GetSelectedAH()
+	if pm and pm.ah and pm.ah ~= ah then return { ah = ah, rows = {}, byItem = {}, summary = {} } end
 	local rows, byItem = {}, {}
 	local sum = { doable = 0, daily = 0, occupied = 0, capacity = 0,
 		dailyGroups = 0, total = 0, measured = 0, target = 10000000, gap = 10000000 }
 	for _, vendor in ipairs(cache.vendorCatalog or {}) do
-		local it = ItemInfo(vendor.item) or {}
+		local mi = MarketItem(vendor.item, ah) or {}
 		local rec = pm[vendor.item]
 		local price = rec and rec.p or 0
 		local qty = rec and rec.q or 0
-		if qty <= 0 then qty = tonumber(it.qty) or 0 end
+		if qty <= 0 then qty = tonumber(mi.qty) or 0 end
 		local input = {
 			original = vendor.original, measured = vendor.price, discount = settings.discount,
 			fee = settings.fee, price = price, qty = qty, stack = vendor.stack,
 			capital = settings.capital, minMargin = settings.minMargin,
-			guguPrice = (tonumber(it.p) or 0) > 0 and it.p or price,
-			tv = it.tv, rank = it.tr, available = vendor.available, limited = vendor.limited,
+			guguPrice = (tonumber(mi.p) or 0) > 0 and mi.p or price,
+			tv = mi.tv, rank = mi.tr, available = vendor.available, limited = vendor.limited,
 			nextPrice = rec and rec.p2,
 		}
 		local e = ns.CalculateVendor(input)
+		e.ah = ah
 		for _, key in ipairs({ "name", "item", "q", "icon", "stack", "sell", "original",
 			"rawPrice", "buyStack", "vendor", "observedAt" }) do e[key] = vendor[key] end
 		e.available = vendor.available
@@ -983,7 +1254,7 @@ local function EvalVendors(pm, settings)
 		e.priceSource = rec and rec.src or "none"
 		e.priceNote = rec and PriceNote(rec) or "无价"
 		e.secondPrice = rec and rec.p2
-		e.rank = tonumber(it.tr) or 0
+		e.rank = tonumber(mi.tr) or 0
 		if e.source == "measured" then sum.measured = sum.measured + 1 end
 		if e.risk ~= "red" and e.trialGroups > 0 then sum.doable = sum.doable + 1 end
 		if e.risk ~= "red" and e.daily then sum.daily = sum.daily + e.daily end
@@ -998,18 +1269,20 @@ local function EvalVendors(pm, settings)
 	sum.cost = sum.occupied
 	sum.groups = sum.dailyGroups
 	sum.gap = math.max(0, 10000000 - sum.daily)
-	return { rows = rows, summary = sum, byItem = byItem }
+	return { ah = ah, rows = rows, summary = sum, byItem = byItem }
 end
 
-function ns.GetVendorEval(pm, settings)
-	pm = pm or GetPriceMap()
+function ns.GetVendorEval(pm, settings, ah)
+	ah = NormalizeAH(ah) or NormalizeAH(pm and pm.ah) or GetSelectedAH()
+	pm = pm or GetPriceMap(ah)
 	settings = settings or ns.GetVendorSettings()
-	local key = table.concat({ tonumber(settings.capital) or 10000000, tonumber(settings.discount) or 0.81,
+	local key = table.concat({ ah, tonumber(settings.capital) or 10000000, tonumber(settings.discount) or 0.81,
 		tonumber(settings.fee) or 0.05, tonumber(settings.minMargin) or 5 }, ":")
-	if cache.vendorEvalMap ~= pm or cache.vendorEvalKey ~= key or not cache.vendorEval then
-		cache.vendorEval = EvalVendors(pm, settings)
+	if cache.vendorEvalMap ~= pm or cache.vendorEvalKey ~= key or cache.vendorEvalAH ~= ah or not cache.vendorEval then
+		cache.vendorEval = EvalVendors(pm, settings, ah)
 		cache.vendorEvalMap = pm
 		cache.vendorEvalKey = key
+		cache.vendorEvalAH = ah
 	end
 	return cache.vendorEval
 end
@@ -1024,12 +1297,9 @@ local function RowSource(e, now)
 		return "无挂单", "absent"
 	elseif e.live > 0 or e.absent > 0 then
 		return "部分", "part"
-	elseif e.auct >= e.total then
-		return "A", "old"
-	elseif e.auct > 0 then
-		return "部分", "part"
 	end
-	return "咕咕", "gg"
+	if e.gg > 0 then return "咕咕", "gg" end
+	return "缺价", "gg"
 end
 
 local SRC_COLOR = {
@@ -1311,7 +1581,7 @@ local function cardSourceColor(rec, now)
 		return GREY
 	end
 	if rec.src == "scan0" then return ORANGE end
-	if rec.src == "auct" then return GREY end
+	if rec.src == "none" then return RED end
 	return { 0.62, 0.62, 0.62 }
 end
 
@@ -1319,8 +1589,8 @@ local function cardPriceShort(rec, now)
 	if not rec then return "缺价" end
 	if rec.src == "ah" then return "搜索" .. AgeShort(math.max(0, now - (rec.t or now))) end
 	if rec.src == "scan" then return "扫描" .. AgeShort(math.max(0, now - (rec.t or now))) end
-	if rec.src == "scan0" then return rec.pfrom == "auct" and "无挂·A" or "无挂·咕咕" end
-	if rec.src == "auct" then return "Auctionator" end
+	if rec.src == "scan0" then return "无挂·咕咕" end
+	if rec.src == "none" then return "缺价" end
 	return "咕咕"
 end
 
@@ -1492,7 +1762,7 @@ function ns.ShowRowTooltip(row, e, pm)
 			T(CARD_PAD, y, CARD_INNER, fonts.small, color or C_DIM, text)
 			y = y - 18
 		end
-		section("成本 / AH 贴边", e.source == "measured" and "实测" or "估算")
+		section("成本 / AH 贴边", AH_LABEL[e.ah or GetSelectedAH()] .. " · " .. (e.source == "measured" and "实测" or "估算"))
 		if e.source == "measured" then
 			line(("实测单价 %s · 原始 %s×%s组 · 商人 %s · %s")
 				:format(VendorMoney(e.cost), VendorMoney(e.rawPrice), tostring(e.buyStack or 1),
@@ -1641,7 +1911,7 @@ function ns.ShowRowTooltip(row, e, pm)
 	end
 
 	-- ③ 配方 + 字段网格
-	section("配方 / 概要")
+	section("配方 / 概要", AH_LABEL[e.ah or GetSelectedAH()] .. "拍卖行")
 	local sl, sc = RowSource(e, now)
 	local srcCol = SRC_COLOR[sc] or GREY
 	local srcTxt
@@ -1649,8 +1919,8 @@ function ns.ShowRowTooltip(row, e, pm)
 	elseif sc == "old" then srcTxt = "实时较旧 · " .. tostring(sl)
 	elseif sc == "part" then srcTxt = "部分实时 / 缺价"
 	elseif sc == "absent" then srcTxt = "整服无挂单"
-	elseif sc == "gg" then srcTxt = "咕咕兜底价"
-	else srcTxt = "Auctionator 本地价" end
+	elseif sc == "gg" then srcTxt = "咕咕兜底价（本拍卖行）"
+	else srcTxt = "缺价" end
 	local function kv(x, yy, label, val, col, valW)
 		T(x, yy, 52, fonts.small, C_DIM, label)
 		T(x + 54, yy, valW or 146, fonts.body, col or C_WHITE, val)
@@ -1704,7 +1974,7 @@ function ns.ShowRowTooltip(row, e, pm)
 			T(M_SUM, y, M_SUM_W, fonts.body, RED, "无价", "RIGHT")
 			T(M_SRC, y, M_SRC_W, fonts.small, RED, cardPriceShort(rec, now), "RIGHT")
 		end
-		local treg = TrendOf(recId)
+		local treg = TrendOf(recId, e.ah)
 		local chgTxt, chgCol = "—", C_FAINT
 		if treg and treg.priceChg then
 			chgTxt = ShortPct(treg.priceChg)
@@ -1725,10 +1995,9 @@ function ns.ShowRowTooltip(row, e, pm)
 	end
 
 	-- ⑤ 趋势（最新 / 较上次 / 均值 / 区间 / 最近同步）
-	local db = GetDB()
-	local hist = db.hist and db.hist[r.item]
+	local hist = HistoryOf(r.item, e.ah)
 	if hist and #hist >= 2 then
-		local tr = e.tr or TrendOf(r.item)
+		local tr = e.tr or TrendOf(r.item, e.ah)
 		section(("趋势 · 最近 %d 次同步"):format(#hist))
 		T(200, y - 1, 128, fonts.small, C_FAINT, "最新", "RIGHT")
 		T(336, y - 1, 128, fonts.small, C_FAINT, "较上次", "RIGHT")
@@ -2080,10 +2349,11 @@ function ns.SetMode(mode)
 			end
 		end
 	end
+	if ns.RenderAHSelector then ns.RenderAHSelector() end
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.10.0"
+local WINDOW_VER = "0.11.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -2109,8 +2379,29 @@ local function MakeWindow()
 	w:SetClampedToScreen(true)
 
 	local title = w.TitleText or w:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-	title:SetPoint("TOP", w, "TOP", 0, -6)
+	title:ClearAllPoints()
+	title:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -7)
+	title:SetJustifyH("LEFT")
 	title:SetText("无限千金 · 实时行情")
+	w.title = title
+	-- 三拍卖行选择固定在标题栏右侧；切换只改变查看上下文，不改任何观测数据。
+	w.ahButtons = {}
+	for i, ah in ipairs({ "horde", "alliance", "neutral" }) do
+		local b = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
+		b:SetSize(54, 20)
+		b:SetPoint("TOPRIGHT", w, "TOPRIGHT", -14 - (3 - i) * 58, -4)
+		b:SetText(AH_LABEL[ah])
+		b.ah = ah
+		b:SetScript("OnClick", function() ns.SelectAuctionHouse(ah, "manual") end)
+		b:SetScript("OnEnter", function(self)
+			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+			GameTooltip:AddLine("查看" .. AH_LABEL[ah] .. "拍卖行数据")
+			GameTooltip:AddLine(IdentityText(), 0.85, 0.85, 0.85, true)
+			GameTooltip:Show()
+		end)
+		b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		w.ahButtons[ah] = b
+	end
 	if w.CloseButton then
 		w.CloseButton:SetScript("OnClick", function()
 			if ns.ToggleWindow then ns.ToggleWindow(false) end
@@ -2465,6 +2756,19 @@ w:EnableMouseWheel(true)
 	ns.SetMode(ns.mode)
 	return w
 end
+function ns.RenderAHSelector()
+	local w = ns.window
+	if not w then return end
+	local selected = GetSelectedAH()
+	if w.title then w.title:SetText("无限千金 · " .. AH_LABEL[selected] .. "拍卖行") end
+	for ah, button in pairs(w.ahButtons or {}) do
+		local fs = button:GetFontString()
+		if fs then
+			if ah == selected then fs:SetTextColor(1, 0.82, 0) else fs:SetTextColor(1, 1, 1) end
+		end
+	end
+end
+
 function ns.RenderHeaders()
 	local w = ns.window
 	if not w then return end
@@ -2478,25 +2782,26 @@ function ns.RenderHeaders()
 	end
 end
 
+-- 实时价覆盖统计：只有本拍卖行搜索/扫描算实时；Auctionator 本地库不再计入任何来源。
 local function LiveSummary(pm)
 	local tracked = cache.trackedList or {}
-	local liveN, scanN, ahN, absentN, auctN = 0, 0, 0, 0, 0
+	local liveN, scanN, ahN, absentN = 0, 0, 0, 0
 	for _, id in ipairs(tracked) do
 		local rec = pm[id]
 		if rec then
 			if rec.src == "ah" then liveN = liveN + 1; ahN = ahN + 1
 			elseif rec.src == "scan" then liveN = liveN + 1; scanN = scanN + 1
-			elseif rec.src == "scan0" then absentN = absentN + 1
-			elseif rec.src == "auct" then auctN = auctN + 1 end
+			elseif rec.src == "scan0" then absentN = absentN + 1 end
 		end
 	end
-	return liveN, #tracked, scanN, ahN, absentN, auctN
+	return liveN, #tracked, scanN, ahN, absentN
 end
 
-local function SyncCount(db)
+local function SyncCount(db, ah)
 	local n = 0
-	for _, h in pairs(db.hist or {}) do
-		if #h > n then n = #h end
+	local bucket = type(db.hist) == "table" and db.hist[ah] or nil
+	for _, h in pairs(bucket or {}) do
+		if type(h) == "table" and #h > n then n = #h end
 	end
 	return n
 end
@@ -2536,17 +2841,19 @@ local function FillVendorRow(row, e)
 end
 
 local function RenderVendor(w)
-	ns._pm = GetPriceMap()
+	local ah = GetSelectedAH()
+	local pm = GetPriceMap(ah)
+	ns._pm = pm
 	local settings = ns.GetVendorSettings()
 	w.vendorSettings.capital:SetText(tostring(settings.capital / 10000))
 	w.vendorSettings.discount:SetText(tostring(settings.discount))
 	w.vendorSettings.minMargin:SetText(tostring(settings.minMargin))
 	for key, cb in pairs(w.vendorFilters) do cb:SetChecked(ns.vendorView[key] == true) end
-	local eval = ns.GetVendorEval()
+	local eval = ns.GetVendorEval(pm, settings, ah)
 	local sum = eval.summary
-	FitText(w.sub, ("可做 %d/%d · 保守日利 %s · 首批占用 %s · 可信容量 %s · 日操作 %.1f组 · 距1000G %s")
+	FitText(w.sub, (IdentityText() .. " · 可做 %d/%d · 保守日利 %s · 首批占用 %s · 可信容量 %s · 日操作 %.1f组 · 距1000G %s")
 		:format(sum.doable, sum.total, ShortMoney(sum.daily), ShortMoney(sum.occupied),
-			ShortMoney(sum.capacity), sum.dailyGroups, ShortMoney(sum.gap)), 780)
+			ShortMoney(sum.capacity), sum.dailyGroups, ShortMoney(sum.gap)), 770)
 	for key, h in pairs(w.vendorHeaders) do
 		if h.fs then
 			if ns.vendorView.sort == key then h.fs:SetTextColor(1, 0.82, 0) else h.fs:SetTextColor(0.80, 0.80, 0.80) end
@@ -2582,6 +2889,7 @@ function ns.Render(force)
 	local w = ns.window
 	if not w or (not force and not w:IsShown()) then return end
 	if ns.HideRowCard then ns.HideRowCard() end
+	if ns.RenderAHSelector then ns.RenderAHSelector() end
 	local d = EnsureData()
 	if not d then
 		w.sub:SetText("没有数据：在电脑上运行 skills/wuxian-craft/build_craft.py 生成 WuxianCraft_Data.lua 后重载")
@@ -2597,8 +2905,9 @@ function ns.Render(force)
 	if w.filterTrial then w.filterTrial:SetChecked(ns.view.onlyTrial == true) end
 	if w.filterMine then w.filterMine:SetChecked(ns.view.onlyMine == true) end
 
-	local pm = GetPriceMap()
-	RecordHistory(pm)
+	local ah = GetSelectedAH()
+	local pm = GetPriceMap(ah)
+	RecordHistory(pm, ah)
 	ns._pm = pm
 	local ev = GetEval(pm)
 	local rows, all = Filtered(ev)
@@ -2619,9 +2928,9 @@ function ns.Render(force)
 	local parts = {}
 	if scanN > 0 and meta.scanT then parts[#parts + 1] = "扫描 " .. TimeHM(meta.scanT) end
 	if ahN > 0 and meta.ownT then parts[#parts + 1] = "搜索 " .. TimeHM(meta.ownT) end
-	local srcInfo = #parts > 0 and table.concat(parts, " · ") or ("咕咕 " .. tostring(d.observedCst or "?"))
-	local histN = SyncCount(GetDB())
-	FitText(w.sub, ("%s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
+	local srcInfo = #parts > 0 and table.concat(parts, " · ") or ("咕咕 " .. tostring(pm.observed or "未抓"))
+	local histN = SyncCount(GetDB(), pm.ah)
+	FitText(w.sub, (IdentityText() .. " · %s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
 		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total), 770)
 
 	for _, t in ipairs(w.tabs) do
@@ -2913,6 +3222,48 @@ local function StopAutoTicker()
 	end
 end
 
+local function LatestTaggedSnapshot(ah)
+	local best
+	for _, tag in pairs(GetDB().scanTags) do
+		if type(tag) == "table" and tag.ah == ah then
+			local t = tonumber(tag.t) or 0
+			if not best or t > best then best = t end
+		end
+	end
+	return best
+end
+ns.LatestTaggedSnapshot = LatestTaggedSnapshot
+
+local function SetSyncStatus(ah, ok, reason)
+	local status = GetDB().syncStatus
+	status[ah] = { ok = ok and true or false, reason = reason or "", at = time() }
+end
+
+-- 外部扫描器触发扫描时也要建立上下文；完成时只按扫描当时的物理拍卖行打标签。
+local function RememberScanContext(origin)
+	if ns.scanPending then return end
+	local info = ns.RefreshAuctionHouseIdentity(false)
+	if not info.ah then return end
+	ns.scanPending = { ah = info.ah, origin = origin or "external", startedAt = time(),
+		source = info.source, detail = info.detail }
+end
+ns.RememberScanContext = RememberScanContext
+
+local function TagPendingScanIfComplete()
+	local pending = ns.scanPending
+	local S = GetScanner()
+	if not pending or not S or type(S.FullScanStatus) ~= "function" then return false end
+	local ok, status = pcall(S.FullScanStatus)
+	if not ok or type(status) ~= "table" or status.status ~= "complete" then return false end
+	local observedAt = tonumber(status.observedAt)
+	if not observedAt then return false end
+	local tagged = ns.TagScanSnapshot(observedAt, pending.ah, pending.origin)
+	SetSyncStatus(pending.ah, tagged, tagged and "complete" or "tag_conflict")
+	ns.scanPending = nil
+	return tagged
+end
+ns.TagPendingScanIfComplete = TagPendingScanIfComplete
+
 function ns.AutoSyncNow(manual)
 	local S = GetScanner()
 	if not S or type(S.StartScan) ~= "function" then return false, "no_scanner" end
@@ -2921,21 +3272,38 @@ function ns.AutoSyncNow(manual)
 	if not (type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown()) then
 		return false, "ah_closed"
 	end
+	local info = ns.RefreshAuctionHouseIdentity(false)
+	local physical = NormalizeAH(info.ah)
+	if not physical then return false, "unverified" end
 	if type(S.CanStartScan) == "function" then
 		local ok, why, left = S.CanStartScan()
-		if not ok then return false, why or "cannot" end
+		if not ok then
+			SetSyncStatus(physical, false, why or "cannot")
+			return false, why or "cannot"
+		end
 	end
 	if not manual then
-		local st = type(S.FullScanStatus) == "function" and S.FullScanStatus() or nil
-		local obsT = type(st) == "table" and tonumber(st.observedAt) or nil
-		if obsT and (time() - obsT) < AUTO_SYNC_AGE then return false, "fresh" end
+		local obsT = LatestTaggedSnapshot(physical)
+		if obsT and (time() - obsT) < AUTO_SYNC_AGE then
+			SetSyncStatus(physical, true, "fresh")
+			return false, "fresh"
+		end
 	end
+	-- 在调用前建立上下文：扫描器可能同步通知状态变化；失败/拒绝则立即撤回。
+	local pending = { ah = physical, origin = manual and "manual" or "auto", startedAt = time(),
+		source = info.source, detail = info.detail }
+	ns.scanPending = pending
 	local ok, res = pcall(S.StartScan)
 	if ok and res ~= false then
-		Print(manual and "开始同步最新行情（整服扫描）…" or "拍卖行已开：自动同步最新行情（整服扫描）…")
+		SetSyncStatus(physical, true, "started")
+		Print(manual and ("开始同步" .. AH_LABEL[physical] .. "拍卖行最新行情（整服扫描）…")
+			or ("拍卖行已开：自动同步" .. AH_LABEL[physical] .. "拍卖行最新行情（整服扫描）…"))
 		return true
 	end
-	return false, ok and tostring(res) or "error"
+	if ns.scanPending == pending then ns.scanPending = nil end
+	local why = ok and tostring(res) or "error"
+	SetSyncStatus(physical, false, why)
+	return false, why
 end
 
 local function CancelAutoSync()
@@ -2973,11 +3341,13 @@ end
 function ns.OnScanData(pm)
 	local d = EnsureData()
 	if not d then return end
+	TagPendingScanIfComplete()
 	pm = pm or GetPriceMap()
 	cache.priceMap = pm
+	cache.priceMapAH = pm.ah
 	cache.evalMap = nil
 	cache.eval = nil
-	RecordHistory(pm)
+	RecordHistory(pm, pm.ah)
 	ns._pm = pm
 	if ns.window and ns.window:IsShown() then ns.ScheduleRender(0.4) end
 end
@@ -2992,11 +3362,28 @@ function ns.ScheduleScanData(delay)
 	end)
 end
 
+function ns.OnScannerChanged(id, reason)
+	local S = GetScanner()
+	local status
+	if S and type(S.FullScanStatus) == "function" then
+		local ok, value = pcall(S.FullScanStatus)
+		if ok then status = value end
+	end
+	if type(status) == "table" then
+		if status.status == "scanning" or status.status == "processing" then
+			RememberScanContext("external")
+		elseif status.status == "complete" then
+			TagPendingScanIfComplete()
+		end
+	end
+	ns.ScheduleScanData()
+end
+
 local function HookScanner()
 	EnsureData()
 	local S = GetScanner()
 	if S and type(S.OnChanged) == "function" and not ns._dfHooked then
-		local ok = pcall(S.OnChanged, function() ns.ScheduleScanData() end)
+		local ok = pcall(S.OnChanged, function(id, reason) ns.OnScannerChanged(id, reason) end)
 		if ok then ns._dfHooked = true end
 	end
 end
@@ -3094,23 +3481,35 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 	elseif cmd == "status" or cmd == "数据" then
 		local d = EnsureData()
 		if d then
-			local pm = GetPriceMap()
-			RecordHistory(pm)
-			local liveN, trackedN, scanN, ahN, absentN, auctN = LiveSummary(pm)
+			local ah = GetSelectedAH()
+			local pm = GetPriceMap(ah)
+			RecordHistory(pm, ah)
+			local liveN, trackedN, scanN, ahN, absentN = LiveSummary(pm)
 			local ev = GetEval(pm)
 			local pos = 0
 			for _, e in ipairs(ev) do
 				if (e.profit or -1) > 0 then pos = pos + 1 end
 			end
 			local meta = pm.meta or {}
-			Print(("关注物品 %d 种 · 实时价 %d（扫描 %d / 搜索 %d）· 无挂单 %d · Auctionator %d · 剩咕咕 %d"):format(
-				trackedN, liveN, scanN, ahN, absentN, auctN, trackedN - liveN - absentN - auctN))
-			Print(("整服扫描 %s · 你搜索记录 %s · 咕咕快照 %s · 同步记录 %d/%d 次 · 配方 %d 条（盈利 %d）"):format(
+			Print(IdentityText())
+			Print(("关注物品 %d 种 · 实时价 %d（本拍卖行扫描 %d / 本拍卖行搜索 %d）· 无挂单 %d · 剩咕咕 %d"):format(
+				trackedN, liveN, scanN, ahN, absentN, trackedN - liveN - absentN))
+			Print(("整服扫描 %s · 你搜索记录 %s · 咕咕快照（%s）%s · 同步记录 %d/%d 次 · 配方 %d 条（盈利 %d）"):format(
 				meta.scanT and AgeStr(meta.scanT) or "无", meta.ownT and AgeStr(meta.ownT) or "无",
-				tostring(d.observedCst or "?"), SyncCount(GetDB()), HIST_MAX, #ev, pos))
+				AH_LABEL[ah], tostring(MarketObserved(ah) or "无"), SyncCount(GetDB(), ah), HIST_MAX, #ev, pos))
+			local sync = GetDB().syncStatus[ah]
+			if sync then
+				Print(("本拍卖行同步状态：%s · %s"):format(sync.ok and "已触发" or "无新数据", tostring(sync.reason or "")))
+			end
+			local rej = GetDB().scanRejections
+			local last = rej and rej[#rej]
+			if last then
+				Print(("最近一次丢弃的扫描快照：%s（期望 %s，实际 %s）"):format(
+					tostring(last.reason), tostring(last.expected), tostring(last.actual or "未打标签")))
+			end
 			local tvN, tvZero, actN = 0, 0, 0
 			for _, id in ipairs(cache.trackedList or {}) do
-				local it = d.items[id]
+				local it = MarketItem(id, ah)
 				if it then
 					if it.tv ~= nil then tvN = tvN + 1 end
 					if it.tv == 0 then tvZero = tvZero + 1 end
@@ -3131,12 +3530,12 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 				local b = kp[p.sk]
 				if b then kstr[#kstr + 1] = ("%s %d/%d"):format(p.name, b[1], b[2]) end
 			end
-			local vev = ns.GetVendorEval(pm)
+			local vev = ns.GetVendorEval(pm, nil, ah)
 			local s = vev.summary
 			local status = ns.vendorCollectStatus or (GetDB().vendors and GetDB().vendors.lastStatus)
 			local statusText = status and ((status.reason or "?") .. " · " .. AgeStr(status.at)) or "未采集"
-			Print(("商人 %d 种 · 实测 %d · 可做 %d · 保守日利 %s · 首批占用 %s · 距1000G %s · 最近采集 %s"):format(
-				s.total, s.measured, s.doable, ShortMoney(s.daily), ShortMoney(s.occupied), ShortMoney(s.gap), statusText))
+			Print(("商人（%s 拍卖行价）%d 种 · 实测 %d · 可做 %d · 保守日利 %s · 首批占用 %s · 距1000G %s · 最近采集 %s"):format(
+				AH_LABEL[ah], s.total, s.measured, s.doable, ShortMoney(s.daily), ShortMoney(s.occupied), ShortMoney(s.gap), statusText))
 			Print(("只看我会做的：已学配方 %s 条（按配方法术 IsPlayerSpell 判定；勾顶部「只看我会做」）"):format(table.concat(kstr, " · ")))
 		else
 			Print("没有数据：先在电脑上运行 skills/wuxian-craft/build_craft.py")
@@ -3146,8 +3545,10 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 		if not ok then
 			local reasons = { cooldown = "冷却中（无限副本手册限 15 分钟一次）", inProgress = "正在扫描中",
 				no_scanner = "没有无限副本手册扫描器", fresh = "已经是最新", unavailable = "扫描接口不可用",
-				ah_closed = "拍卖行要先打开（开着拍卖行才能扫描）", buffer = "拍卖行缓存还没好" }
-			Print("没能开始同步：" .. (reasons[why] or tostring(why)))
+				ah_closed = "拍卖行要先打开（开着拍卖行才能扫描）", buffer = "拍卖行缓存还没好",
+				unverified = "当前拍卖行未识别（位置与阵营都未知）" }
+			-- 拒绝时不借用其他拍卖行的数据，只说明本拍卖行没有新数据。
+			Print("本拍卖行无新数据：" .. (reasons[why] or tostring(why)))
 		end
 	else
 		Print("用法：/zzlr 开关 · /zzlr 商人 / /zzlr 制造 切换并显示 · /zzlr 数据 看行情与商人统计 · /zzlr 同步 扫描（拍卖行要开着）")
@@ -3160,22 +3561,24 @@ WB:Expose("toggle", function()
 	return { shown = ns.window:IsShown() }
 end, "开关无限千金窗口，返回现在开着没有")
 
-WB:Expose("report", function()
+WB:Expose("report", function(args)
 	local d = EnsureData()
 	if not d then return { data = false } end
-	local pm = GetPriceMap()
-	RecordHistory(pm)
+	local ah = NormalizeAH(type(args) == "table" and args.ah) or GetSelectedAH()
+	local pm = GetPriceMap(ah)
+	RecordHistory(pm, ah)
 	local ev = GetEval(pm)
 	local rows = Filtered(ev)
-	local out = { data = true, observed = d.observedCst, total = #rows, prof = ns.view.prof, sort = ns.view.sort,
-		hist = SyncCount(GetDB()), top = {} }
+	local out = { data = true, ah = ah, market = AH_MARKET_KEY[ah], observed = MarketObserved(ah),
+		identity = IdentityText(), total = #rows, prof = ns.view.prof, sort = ns.view.sort,
+		hist = SyncCount(GetDB(), ah), top = {} }
 	for i, e in ipairs(rows) do
 		if i > 10 then break end
 		local r = e.r
 		local sl = RowSource(e, time())
 		out.top[i] = { item = r.item, name = r.name, cost = e.cost, price = e.price, profit = e.profit,
 			roi = e.roi, qty = e.qty, spec = r.spec, src = sl,
-			live = e.live, absent = e.absent, auct = e.auct, gg = e.gg, total = e.total,
+			live = e.live, absent = e.absent, gg = e.gg, total = e.total,
 			rank = e.rank, tv = e.tv, du = e.du, actDays = e.actDays, pot = e.pot, sp = e.sp, known = e.known,
 			priceChg = e.tr and e.tr.priceChg or nil, qtyChg = e.tr and e.tr.qtyChg or nil,
 			conservativePrice = e.consPrice, conservativePriceSource = e.consPriceSource,
@@ -3185,27 +3588,31 @@ WB:Expose("report", function()
 			conservativeReason = e.consReason }
 	end
 	return out
-end, "无限千金摘要：当前专业/排序下的前 10 条（实时价重算后的成本/售价/净利润/利润率/价源/趋势）")
+end, "无限千金摘要（按拍卖行）：当前专业/排序下的前 10 条（该拍卖行实时价重算后的成本/售价/净利润/利润率/价源/趋势）；args: {ah='horde'|'alliance'|'neutral'}，默认当前选中/识别拍卖行")
 
-WB:Expose("live", function()
+WB:Expose("live", function(args)
 	local d = EnsureData()
 	if not d then return { data = false } end
-	local pm = GetPriceMap()
-	RecordHistory(pm)
-	local liveN, trackedN, scanN, ahN, absentN, auctN = LiveSummary(pm)
+	local ah = NormalizeAH(type(args) == "table" and args.ah) or GetSelectedAH()
+	local pm = GetPriceMap(ah)
+	RecordHistory(pm, ah)
+	local liveN, trackedN, scanN, ahN, absentN = LiveSummary(pm)
 	local meta = pm.meta or {}
 	local S = GetScanner()
 	local db = GetDB()
+	local histBucket = db.hist[ah] or {}
+	local ownBucket = db.live[ah] or {}
 	local histItems, histMax = 0, 0
-	for id, h in pairs(db.hist or {}) do
+	for id, h in pairs(histBucket) do
 		if ns.tracked and ns.tracked[id] then
 			histItems = histItems + 1
 			if #h > histMax then histMax = #h end
 		end
 	end
 	local actRank, tvKnown, tvZero = 0, 0, 0
-	for id, it in pairs(d.items or {}) do
-		if ns.tracked and ns.tracked[id] then
+	for id in pairs(ns.tracked or {}) do
+		local it = MarketItem(id, ah)
+		if it then
 			if (it.tr or 0) >= ACTIVE_RANK then actRank = actRank + 1 end
 			if it.tv ~= nil then tvKnown = tvKnown + 1 end
 			if it.tv == 0 then tvZero = tvZero + 1 end
@@ -3218,17 +3625,21 @@ WB:Expose("live", function()
 		if sp == 0 or IsPlayerSpell(sp) then knownN = knownN + 1 end
 	end
 	local conservativeN, trialN, lowN = 0, 0, 0
-	for _, e in ipairs(EvalAll(pm)) do
+	for _, e in ipairs(EvalAll(pm, ah)) do
 		if e.consDaily and e.consDaily > 0 then conservativeN = conservativeN + 1 end
 		if (e.trial or 0) > 0 then trialN = trialN + 1 end
 		if e.lowConfidence then lowN = lowN + 1 end
 	end
+	local ownCount = 0
+	for _ in pairs(ownBucket) do ownCount = ownCount + 1 end
 	return {
-		data = true, tracked = trackedN, live = liveN, scan = scanN, ah = ahN, absent = absentN, auct = auctN,
-		gg = trackedN - liveN - absentN - auctN,
-		scanT = meta.scanT, ownT = meta.ownT, observed = d.observedCst,
-		scanner = S ~= nil, auctionator = GetAuctionatorDB() ~= nil,
-		ownCount = (function() local n = 0 for _ in pairs(db.live or {}) do n = n + 1 end return n end)(),
+		data = true, ah = ah, market = AH_MARKET_KEY[ah], identity = IdentityText(),
+		tracked = trackedN, live = liveN, scan = scanN, search = ahN, absent = absentN,
+		gg = trackedN - liveN - absentN,
+		scanT = meta.scanT, ownT = meta.ownT, observed = MarketObserved(ah),
+		marketMissing = MarketMissing(ah),
+		scanner = S ~= nil,
+		ownCount = ownCount,
 		histItems = histItems, histMax = histMax, histMaxAllowed = HIST_MAX,
 		activeRank = actRank, activeRankMin = ACTIVE_RANK, tvKnown = tvKnown, tvZero = tvZero,
 		conservativeKnown = conservativeN, trialReady = trialN, conservativeLowConfidence = lowN,
@@ -3236,36 +3647,38 @@ WB:Expose("live", function()
 			stockShare = CONSERVATIVE_STOCK_SHARE, minStockDays = MIN_TRUST_STOCK_DAYS, trialMax = TRIAL_MAX },
 		mineKnown = knownN, mineTotal = totalN,
 	}
-end, "实时价覆盖情况：关注物品数、实时/扫描/搜索/无挂单/咕咕数量、同步历史次数与时间、咕咕活跃数据覆盖")
+end, "指定拍卖行的实时价覆盖：关注物品数、本拍卖行扫描/搜索/无挂单/咕咕数量、同步历史次数与时间、咕咕活跃数据覆盖；args: {ah}，默认当前选中/识别拍卖行。Auctionator 本地价不作为任何来源")
 
-WB:Expose("sync", function()
+WB:Expose("sync", function(args)
+	local ah = NormalizeAH(type(args) == "table" and args.ah)
 	local ok, why = ns.AutoSyncNow(true)
-	return { started = ok, reason = why or "", now = time() }
-end, "立即开始一次整服行情扫描（无限副本手册；限冷却，拍卖行需要开着）")
+	return { started = ok, reason = why or "", now = time(), ah = ah or GetSelectedAH() }
+end, "立即开始一次整服行情扫描（无限副本手册；限冷却，拍卖行需要开着）；只同步当前物理拍卖行并按其打标签")
 
 WB:Expose("trend", function(args)
 	local id = type(args) == "table" and tonumber(args.item) or nil
 	if not id then return { ok = false, why = "need args.item (item id)" } end
-	local db = GetDB()
-	local h = (db.hist and db.hist[id]) or {}
-	local out = { ok = true, item = id, name = ItemName(id), count = #h, hist = {} }
+	local ah = NormalizeAH(type(args) == "table" and args.ah) or GetSelectedAH()
+	local h = HistoryOf(id, ah) or {}
+	local out = { ok = true, item = id, ah = ah, market = AH_MARKET_KEY[ah], name = ItemName(id), count = #h, hist = {} }
 	for i = 1, #h do
 		out.hist[i] = { t = h[i].t, p = h[i].p, q = h[i].q }
 	end
-	local tr = TrendOf(id)
+	local tr = TrendOf(id, ah)
 	if tr then
 		out.trend = { n = tr.n, priceChg = tr.priceChg, qtyChg = tr.qtyChg, priceVsAvg = tr.priceVsAvg,
 			qtyVsAvg = tr.qtyVsAvg, avgP = tr.avgP, avgQ = tr.avgQ, pmin = tr.pmin, pmax = tr.pmax,
 			ups = tr.ups, downs = tr.downs }
 	end
 	return out
-end, "某个物品的同步历史（最近最多 11 次：时间/最低价/在售量）与趋势（较上次、较前 10 次均值）")
+end, "某个物品在指定拍卖行的同步历史（最近最多 11 次：时间/最低价/在售量）与趋势；args: {item, ah}")
 
 WB:Expose("active", function(args)
 	local d = EnsureData()
 	if not d then return { data = false } end
-	local pm = GetPriceMap()
-	RecordHistory(pm)
+	local ah = NormalizeAH(type(args) == "table" and args.ah) or GetSelectedAH()
+	local pm = GetPriceMap(ah)
+	RecordHistory(pm, ah)
 	local ev = GetEval(pm)
 	local minRank = type(args) == "table" and tonumber(args.minRank) or 0
 	local prof = type(args) == "table" and tonumber(args.prof) or nil
@@ -3284,24 +3697,26 @@ WB:Expose("active", function(args)
 		if av == bv then return (a.profit or 0) > (b.profit or 0) end
 		return av > bv
 	end)
-	local out = { data = true, total = #list, minRank = minRank, sort = sortKey, top = {} }
+	local out = { data = true, ah = ah, market = AH_MARKET_KEY[ah], total = #list, minRank = minRank,
+		sort = sortKey, top = {} }
 	for i, e in ipairs(list) do
 		if i > limit then break end
 		out.top[i] = EvalResult(e)
 	end
 	return out
-end, "按乐观日利潜（默认，向后兼容）或保守日利排序的活跃盈利配方；args: {minRank, prof, mine, limit, sort='conservative'}")
+end, "按乐观日利潜（默认，向后兼容）或保守日利排序的活跃盈利配方（指定拍卖行）；args: {minRank, prof, mine, limit, sort='conservative', ah}")
 
 WB:Expose("conservative", function(args)
 	local d = EnsureData()
 	if not d then return { data = false } end
-	local pm = BuildPriceMap()
-	UpdateHistory(pm)
+	local ah = NormalizeAH(type(args) == "table" and args.ah) or GetSelectedAH()
+	local pm = BuildPriceMap(ah)
+	UpdateHistory(pm, ah)
 	local prof = type(args) == "table" and tonumber(args.prof) or nil
 	local mine = type(args) == "table" and args.mine and true or false
 	local limit = type(args) == "table" and tonumber(args.limit) or 15
 	local list = {}
-	for _, e in ipairs(EvalAll(pm)) do
+	for _, e in ipairs(EvalAll(pm, ah)) do
 		if e.consDaily and e.consDaily > 0 and (e.trial or 0) > 0
 			and (not prof or e.r.sk == prof) and ((not mine) or e.known) then
 			list[#list + 1] = e
@@ -3311,7 +3726,7 @@ WB:Expose("conservative", function(args)
 		if a.consDaily == b.consDaily then return (a.trialItems or 0) < (b.trialItems or 0) end
 		return a.consDaily > b.consDaily
 	end)
-	local out = { data = true, total = #list, config = { undercut = CONSERVATIVE_UNDERCUT,
+	local out = { data = true, ah = ah, market = AH_MARKET_KEY[ah], total = #list, config = { undercut = CONSERVATIVE_UNDERCUT,
 		demandShare = CONSERVATIVE_DEMAND_SHARE, stockShare = CONSERVATIVE_STOCK_SHARE,
 		minStockDays = MIN_TRUST_STOCK_DAYS, trialMax = TRIAL_MAX }, top = {} }
 	for i, e in ipairs(list) do
@@ -3319,18 +3734,19 @@ WB:Expose("conservative", function(args)
 		out.top[i] = EvalResult(e)
 	end
 	return out
-end, "按保守日利从高到低返回可信且可试单的配方；args: {prof, mine, limit}")
+end, "按保守日利从高到低返回可信且可试单的配方（指定拍卖行）；args: {prof, mine, limit, ah}")
 
 WB:Expose("vendor", function(args)
 	local d = EnsureData()
 	if not d then return { data = false, top = {} } end
 	args = type(args) == "table" and args or {}
+	local ah = NormalizeAH(args.ah) or GetSelectedAH()
 	local item = tonumber(args.item)
 	local limit = math.max(1, math.min(100, math.floor(tonumber(args.limit) or 50)))
 	local key = ({ consDaily = "daily", profit = "profit", roi = "roi", padding = "padding",
 		units = "units", cost = "cost", price = "price" })[args.sort] or "daily"
 	local desc = args.desc ~= false
-	local ev = ns.GetVendorEval()
+	local ev = ns.GetVendorEval(GetPriceMap(ah), nil, ah)
 	local list = {}
 	for _, e in ipairs(ev.rows) do
 		if not item or e.item == item then list[#list + 1] = e end
@@ -3340,7 +3756,7 @@ WB:Expose("vendor", function(args)
 		if av == bv then return a.item < b.item end
 		return desc and av > bv or av < bv
 	end)
-	local out = { data = true, total = #list, sort = key, desc = desc,
+	local out = { data = true, ah = ah, market = AH_MARKET_KEY[ah], total = #list, sort = key, desc = desc,
 		settings = { capital = ns.GetVendorSettings().capital, discount = ns.GetVendorSettings().discount,
 			fee = ns.GetVendorSettings().fee, minMargin = ns.GetVendorSettings().minMargin },
 		summary = {}, collection = ns.vendorCollectStatus or (GetDB().vendors and GetDB().vendors.lastStatus), top = {} }
@@ -3361,7 +3777,7 @@ WB:Expose("vendor", function(args)
 			trialItems = e.trialItems, risk = e.risk, lowConfidence = e.lowConfidence, reason = e.reason }
 	end
 	return out
-end, "商人套利：估算/实测成本、AH价、净利/ROI、安全垫、保守日利/首批/风险与汇总；args: {item, limit=1..100, sort='consDaily'|'profit'|'roi'|'padding'|'units'|'cost'|'price', desc}")
+end, "商人套利（指定拍卖行）：估算/实测成本、该拍卖行 AH 价、净利/ROI、安全垫、保守日利/首批/风险与汇总；args: {item, limit=1..100, sort='consDaily'|'profit'|'roi'|'padding'|'units'|'cost'|'price', desc, ah}")
 
 -- ============================ 渲染调度 ============================
 function ns.ScheduleRender(delay)
@@ -3388,18 +3804,24 @@ events:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
 events:RegisterEvent("ITEM_SEARCH_RESULTS_ADDED")
 events:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
 events:RegisterEvent("MERCHANT_SHOW")
+events:RegisterEvent("ZONE_CHANGED")
+events:RegisterEvent("ZONE_CHANGED_INDOORS")
+events:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 events:SetScript("OnEvent", function(_, event, arg1)
 	if event == "ADDON_LOADED" then
 		if arg1 == addonName then
-			WuxianCraftDB = WuxianCraftDB or {}
-			WuxianCraftDB.live = WuxianCraftDB.live or {}
-			WuxianCraftDB.hist = WuxianCraftDB.hist or {}
-			ns.db = WuxianCraftDB
-			-- 清理超过 7 天的搜索记录
+			local db = GetDB() -- 顺带完成旧扁平 live/hist 的备份迁移
+			-- 清理超过 7 天的搜索记录（逐拍卖行桶内清理）
 			local now = time()
-			for id, o in pairs(ns.db.live) do
-				if type(o) ~= "table" or not o.t or (now - o.t) > 7 * 86400 then ns.db.live[id] = nil end
+			for _, ah in ipairs(AH_ORDER) do
+				local bucket = db.live[ah]
+				if type(bucket) == "table" then
+					for id, o in pairs(bucket) do
+						if type(o) ~= "table" or not o.t or (now - o.t) > 7 * 86400 then bucket[id] = nil end
+					end
+				end
 			end
+			ns.RefreshAuctionHouseIdentity(false)
 			-- 文件加载末尾的首次摆放早于 SavedVariables；数据库就绪后按保存角度重摆。
 			ns.EnsureLauncher()
 		end
@@ -3409,6 +3831,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
 		ns.EnsureLauncher()
 		HookScanner()
 		local d = EnsureData()
+		ns.RefreshAuctionHouseIdentity(false)
 		if d then
 			ns.OnScanData()
 			local ah = rawget(_G, "AuctionHouseFrame")
@@ -3417,17 +3840,24 @@ events:SetScript("OnEvent", function(_, event, arg1)
 				StartAutoTicker()
 				ScheduleAutoSync()
 			end
-			Print(("已加载 · %d 条配方（兜底咕咕 %s）· 实时价取 无限副本手册扫描 / 拍卖行搜索 / Auctionator，打开拍卖行自动同步并记录趋势。输入 /zzlr 或点拍卖行标题栏「无限千金」按钮开窗口"):format(
-				#d.rows, tostring(d.observedCst or "?")))
-			WB:Emit("login", { rows = #d.rows })
+			Print(("已加载 · %d 条配方 · %s · 实时价只取本拍卖行搜索/扫描，咕咕快照兜底（%s），打开拍卖行自动识别并同步。输入 /zzlr 或点拍卖行标题栏「无限千金」按钮开窗口"):format(
+				#d.rows, IdentityText(), tostring(MarketObserved(GetSelectedAH()) or "无")))
+			WB:Emit("login", { rows = #d.rows, ah = GetSelectedAH() })
 		else
 			Print("已加载：没有数据文件 WuxianCraft_Data.lua，先运行 skills/wuxian-craft/build_craft.py")
 		end
 	elseif event == "AUCTION_HOUSE_SHOW" then
+		-- 打开拍卖行即按所在城市识别并切换到该拍卖行；玩家仍可手动切到另外两家查看。
+		ns.RefreshAuctionHouseIdentity(true)
 		RefreshAHButton()
 		StartAutoTicker()
 		ScheduleAutoSync()
 		ns.ScheduleRender(0.5)
+	elseif event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS" or event == "ZONE_CHANGED_NEW_AREA" then
+		local ah = rawget(_G, "AuctionHouseFrame")
+		local shown = type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown()
+		ns.RefreshAuctionHouseIdentity(shown and true or false)
+		if ns.window and ns.window:IsShown() then ns.ScheduleRender(0.2) end
 	elseif event == "AUCTION_HOUSE_CLOSED" then
 		GameTooltip:Hide()
 		StopAutoTicker()
@@ -3452,6 +3882,8 @@ events:SetScript("OnEvent", function(_, event, arg1)
 			Print("商人只读采集未完成：" .. tostring(result.reason))
 		end
 	elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
+		-- 玩家/外部插件触发的整服复制：先记下当时的物理拍卖行，完成时才打标签。
+		RememberScanContext("replicate")
 		InvalidatePrices()
 		ns.ScheduleRender(2.0)
 	end
@@ -3475,15 +3907,15 @@ function ns.OnReload(state)
 	if type(WuxianCraftDB) ~= "table" then
 		WuxianCraftDB = (state and type(state.db) == "table") and state.db or {}
 	end
-	ns.db = WuxianCraftDB
-	ns.db.live = ns.db.live or {}
-	ns.db.hist = ns.db.hist or {}
+	-- 走 GetDB：保持 live/hist 的拍卖行分桶（并备份任何旧扁平数据），不把它们摊平。
+	GetDB()
 	if state and state.view then ns.view = state.view end
 	cache.data = nil
 	InvalidatePrices()
 	ns._dfHooked = nil
 	ns.EnsureLauncher()
 	HookScanner()
+	ns.RefreshAuctionHouseIdentity(false)
 	pcall(ns.OnScanData)
 	local ah = rawget(_G, "AuctionHouseFrame")
 	if type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown() then
