@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.10.0：同窗口支持制造配方 / 商人套利
+-- 无限千金（WuxianCraft）0.10.1：同窗口支持制造配方 / 商人套利
 -- 数据：WuxianCraft_Data.lua（配方结构 + 物品表咕咕兜底价 + 咕咕成交活跃数据，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低）：
 --   1) 你在拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -2807,9 +2807,10 @@ local launcherAtan2 = math.atan2 or math.atan
 
 local function LauncherAngle()
 	local db = rawget(_G, "WuxianCraftDB")
+	if type(db) ~= "table" then db = ns.db end
 	local a = type(db) == "table" and tonumber(db.minimapAngle) or nil
-	if not a then return LAUNCHER_DEFAULT_ANGLE end
-	return a
+	if not a or a ~= a or a == math.huge or a == -math.huge then return LAUNCHER_DEFAULT_ANGLE end
+	return a % 360
 end
 
 local function PlaceLauncher(btn, angleDeg)
@@ -3399,10 +3400,13 @@ events:SetScript("OnEvent", function(_, event, arg1)
 			for id, o in pairs(ns.db.live) do
 				if type(o) ~= "table" or not o.t or (now - o.t) > 7 * 86400 then ns.db.live[id] = nil end
 			end
+			-- 文件加载末尾的首次摆放早于 SavedVariables；数据库就绪后按保存角度重摆。
+			ns.EnsureLauncher()
 		end
 		HookScanner()
 		ns.OnScanData()
 	elseif event == "PLAYER_LOGIN" then
+		ns.EnsureLauncher()
 		HookScanner()
 		local d = EnsureData()
 		if d then
