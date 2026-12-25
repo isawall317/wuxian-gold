@@ -141,7 +141,8 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.10.0（窗口仍 1010×546，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.10.1（窗口仍 1010×546，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
+- 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
   - 拍卖行标题栏按钮「无限千金」（`WuxianCraftAHButton`，在无限副本手册「行情扫描」按钮左边）；
