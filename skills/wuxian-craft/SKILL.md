@@ -6,8 +6,8 @@
 
 - **GoldRadar DB 懒初始化**：`EnsureDB()` 让 `ns.db` 始终指向 `GoldRadarDB`，只在 `names/ids/history` 缺表时补默认值；文件加载、`ADDON_LOADED`、事件、`StartCycle`、`ReplaceInQueueWithScan`、`HistoryOf`、`RefreshWindow`、斜杠命令和 expose 都受保护。已有表保持原引用，不清空/覆盖玩家清单、ID、历史。
 - **GoldRadar ItemKey 校验**：`GetBrowseResults()` 条目只取 `result.itemKey`，并要求它是 table、`itemID` 为正数、存在的 `itemLevel/itemSuffix/battlePetSpeciesID` 为数字后才用 `pcall(C_AuctionHouse.GetItemKeyInfo, key)`；不再用 `(result.itemKey or result)` 把整条结果当 ItemKey。无效条目或查询失败只跳过当前条目，继续匹配后续合法条目；`ITEM_KEY_ITEM_INFO_RECEIVED` 使用同一校验。
-- **WuxianCraft 受保护调用收窄**：真实点击行的同步链仍执行 Auctionator/原生拍卖行搜索、`C_TradeSkillUI.OpenRecipe`（失败才同步退回 `OpenTradeSkill`）和已显示面板的 `SelectRecipe`。延时回调只读 `ProfessionsFrame:IsShown()` 与 `CurrentCraftRecipeID()`；不再延时调用 `OpenTradeSkill`/`SelectRecipe`/外部搜索 UI。同步打开失败立即提示并退出；轮询 20 次仍未选中只提示玩家重试。
-- **离线回归**：`tests/test_workshop_lua_errors.py` 用 Lupa 执行真实 Lua，覆盖 nil DB、已有存档保留、无 itemKey/空 table/数字/非法可选字段/查询失败的 browse 结果并继续匹配，以及延时回调不执行受保护 API、真实点击同步选中。
+- **WuxianCraft 受保护调用收窄**：真实点击行的同步链仍执行 Auctionator/原生拍卖行搜索、`C_TradeSkillUI.OpenRecipe`（失败才同步退回 `OpenTradeSkill`）和已显示面板的 `SelectRecipe`。搜索 API 抛错或明确返回 `false` 视为失败；切购买页失败立即返回 `ah_mode_failed`，所有同步入口失败后提示「拍卖行搜索没触发」并退出。延时回调只读 `ProfessionsFrame:IsShown()` 与 `CurrentCraftRecipeID()`；不再延时调用 `OpenTradeSkill`/`SelectRecipe`/外部搜索 UI。同步打开失败立即提示并退出；轮询 20 次仍未选中只提示玩家重试。
+- **离线回归**：`tests/test_workshop_lua_errors.py` 用 Lupa 执行真实 Lua，覆盖 nil DB、已有存档保留、无 itemKey/空 table/数字/非法可选字段/查询失败的 browse 结果并继续匹配，以及延时回调不执行受保护 API、真实点击同步选中、搜索/切页明确返回 `false` 时同步提示且不重试。
 - **未验证项**：没有打开拍卖行/制作面板，也没有用 `run`/`try` 调受保护函数；真实反查与真实点击仍需玩家复测。
 
 ## 三拍卖行分离（0.11.0，Issue #16）

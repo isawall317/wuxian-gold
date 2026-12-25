@@ -321,6 +321,89 @@ class WuxianCraftProtectedCallTests(unittest.TestCase):
         self.assertEqual(self.lua.globals().currentRecipeID, 321)
         self.assertIn("SelectRecipe", before)
 
+    def test_explicit_search_failure_is_reported_without_a_timer_retry(self):
+        self.lua.execute(r"""
+            AuctionHouseFrame = CreateFrame("Frame")
+            AuctionHouseFrame._shown = true
+            AuctionHouseFrameDisplayMode = { Buy = "Buy" }
+            AuctionHouseFrame.GetDisplayMode = function() return "Buy" end
+            AuctionHouseFrame.SearchBar = CreateFrame("Frame")
+            AuctionHouseFrame.SearchBar.SearchBox = CreateFrame("Frame")
+            AuctionHouseFrame.SearchBar.StartSearch = function()
+                record("StartSearch")
+                return false
+            end
+            DF_NS = { DungeonDG = { AHSearchName = function() record("DFSearch") end } }
+        """)
+        entry = self.lua.table(item=1, name="测试物品")
+        result = self.ns.ClickVendorRow(None, entry)
+        before = self.lua.eval("callsText()")
+        self.lua.execute("drainTimers()")
+        self.assertEqual(result[0], False)
+        self.assertEqual(result[1], "ah_fail")
+        self.assertEqual(self.lua.eval("callsText()"), before)
+        self.assertNotIn("DFSearch", before)
+
+    def test_failed_auctionator_search_falls_back_synchronously_to_native_search(self):
+        self.lua.execute(r"""
+            Auctionator = { API = { v1 = { MultiSearchExact = function()
+                record("Auctionator")
+                return false
+            end } } }
+            AuctionHouseFrame = CreateFrame("Frame")
+            AuctionHouseFrame._shown = true
+            AuctionHouseFrameDisplayMode = { Buy = "Buy" }
+            AuctionHouseFrame.GetDisplayMode = function() return "Buy" end
+            AuctionHouseFrame.SearchBar = CreateFrame("Frame")
+            AuctionHouseFrame.SearchBar.SearchBox = CreateFrame("Frame")
+            AuctionHouseFrame.SearchBar.StartSearch = function() record("StartSearch") end
+        """)
+        entry = self.lua.table(item=1, name="测试物品")
+        result = self.ns.ClickVendorRow(None, entry)
+        self.assertEqual(result[0], True)
+        self.assertEqual(result[1], "ah_start")
+        self.assertEqual(self.lua.eval("callsText()"), "Auctionator|StartSearch")
+
+    def test_failed_display_mode_switch_stops_before_starting_search(self):
+        self.lua.execute(r"""
+            AuctionHouseFrame = CreateFrame("Frame")
+            AuctionHouseFrame._shown = true
+            AuctionHouseFrameDisplayMode = { Buy = "Buy" }
+            AuctionHouseFrame.GetDisplayMode = function() return "Other" end
+            AuctionHouseFrame.SetDisplayMode = function()
+                record("SetDisplayMode")
+                return false
+            end
+            AuctionHouseFrame.SearchBar = CreateFrame("Frame")
+            AuctionHouseFrame.SearchBar.SearchBox = CreateFrame("Frame")
+            AuctionHouseFrame.SearchBar.StartSearch = function() record("StartSearch") end
+        """)
+        entry = self.lua.table(item=1, name="测试物品")
+        result = self.ns.ClickVendorRow(None, entry)
+        self.assertEqual(result[0], False)
+        self.assertEqual(result[1], "ah_mode_failed")
+        self.assertEqual(self.lua.eval("callsText()"), "SetDisplayMode")
+
+    def test_click_row_reports_a_synchronous_search_failure(self):
+        self.lua.execute(r"""
+            AuctionHouseFrame = CreateFrame("Frame")
+            AuctionHouseFrame._shown = true
+            AuctionHouseFrameDisplayMode = { Buy = "Buy" }
+            AuctionHouseFrame.GetDisplayMode = function() return "Other" end
+            AuctionHouseFrame.SetDisplayMode = function()
+                record("SetDisplayMode")
+                return false
+            end
+            AuctionHouseFrame.SearchBar = CreateFrame("Frame")
+            AuctionHouseFrame.SearchBar.SearchBox = CreateFrame("Frame")
+            AuctionHouseFrame.SearchBar.StartSearch = function() record("StartSearch") end
+        """)
+        entry = self.lua.table(known=False)
+        entry["r"] = self.lua.table(item=1, name="测试物品", sk=0, sp=0)
+        self.ns.ClickRow(None, entry)
+        self.assertEqual(self.lua.eval("callsText()"), "SetDisplayMode")
+        self.assertIn("拍卖行搜索没触发", self.lua.eval("table.concat(prints, '\\n')"))
+
     def test_delayed_native_search_fallback_does_not_call_external_search(self):
         self.lua.execute(r"""
             AuctionHouseFrame = CreateFrame("Frame")
