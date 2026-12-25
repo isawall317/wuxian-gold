@@ -396,11 +396,11 @@ class IndustryMetricsTests(unittest.TestCase):
         self.assertEqual(exposed["ah"], "horde")
         self.assertEqual(exposed["item"]["pure"], 100)
         self.assertIsNone(self.lua.globals().exposes["chain_write"])
-        self.assertEqual(self.ns.window["_craftVer"], "0.13.0")
-        self.assertEqual(self.ns.window["_inventoryVer"], "0.13.0")
+        self.assertEqual(self.ns.window["_craftVer"], "0.13.1")
+        self.assertEqual(self.ns.window["_inventoryVer"], "0.13.1")
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn("## Version: 0.13.0", toc)
+        self.assertIn("## Version: 0.13.1", toc)
         self.assertLess(toc.index("WuxianCraft.lua"), toc.index("Inventory.lua"))
 
     def test_real_snapshot_converges_and_matches_prototype_landmarks(self):
