@@ -2,6 +2,14 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 三条 Lua 报错修复（0.11.1 / GoldRadar 0.1.1，Issue #20）
+
+- **GoldRadar DB 懒初始化**：`EnsureDB()` 让 `ns.db` 始终指向 `GoldRadarDB`，只在 `names/ids/history` 缺表时补默认值；文件加载、`ADDON_LOADED`、事件、`StartCycle`、`ReplaceInQueueWithScan`、`HistoryOf`、`RefreshWindow`、斜杠命令和 expose 都受保护。已有表保持原引用，不清空/覆盖玩家清单、ID、历史。
+- **GoldRadar ItemKey 校验**：`GetBrowseResults()` 条目只取 `result.itemKey`，并要求它是 table、`itemID` 为正数、存在的 `itemLevel/itemSuffix/battlePetSpeciesID` 为数字后才用 `pcall(C_AuctionHouse.GetItemKeyInfo, key)`；不再用 `(result.itemKey or result)` 把整条结果当 ItemKey。无效条目或查询失败只跳过当前条目，继续匹配后续合法条目；`ITEM_KEY_ITEM_INFO_RECEIVED` 使用同一校验。
+- **WuxianCraft 受保护调用收窄**：真实点击行的同步链仍执行 Auctionator/原生拍卖行搜索、`C_TradeSkillUI.OpenRecipe`（失败才同步退回 `OpenTradeSkill`）和已显示面板的 `SelectRecipe`。搜索 API 抛错或明确返回 `false` 视为失败；切购买页失败立即返回 `ah_mode_failed`，所有同步入口失败后提示「拍卖行搜索没触发」并退出。延时回调只读 `ProfessionsFrame:IsShown()` 与 `CurrentCraftRecipeID()`；不再延时调用 `OpenTradeSkill`/`SelectRecipe`/外部搜索 UI。同步打开失败立即提示并退出；轮询 20 次仍未选中只提示玩家重试。
+- **离线回归**：`tests/test_workshop_lua_errors.py` 用 Lupa 执行真实 Lua，覆盖 nil DB、已有存档保留、无 itemKey/空 table/数字/非法可选字段/查询失败的 browse 结果并继续匹配，以及延时回调不执行受保护 API、真实点击同步选中、搜索/切页明确返回 `false` 时同步提示且不重试。
+- **未验证项**：没有打开拍卖行/制作面板，也没有用 `run`/`try` 调受保护函数；真实反查与真实点击仍需玩家复测。
+
 ## 三拍卖行分离（0.11.0，Issue #16）
 
 - **拍卖行识别**（`ns.DetectAuctionHouse()`）：依次读 `GetZoneText/GetRealZoneText/GetSubZoneText/GetMinimapZoneText`，再读 `C_Map.GetBestMapForUnit("player")` 的稳定地图 ID，最后回退 `UnitFactionGroup("player")`。不使用任何受保护 API。结果 `{ah, source, detail, fallback}`：
@@ -57,11 +65,11 @@
 - 界面：14 个专业标签改成**两行**（`w.tabBar` 7 列/行，按钮 72×22，列距 76、行距 26；标签区 14..542，筛选复选框仍在右侧）；`HEADER_Y=-112`、`ROW_START_Y=-134`、窗口 `1010×546`，`WINDOW_VER="0.9.0"`。行数/表头/备注/按钮垂直间距实测无重叠。
 - 行名过长（工程学传送器等 295px）用新 `FitText(fs, text, maxW)`（UTF-8 边界二分截断 + `…`，用行内 FontString 自身测宽）限制在 `COL.cost - COL.name - 6 = 154px`；离屏遍历 14 专业 162 页 2301 行：0 列溢出、0 卡片溢出/重叠（卡片检查同 0.8.1，最大高 657）。
 
-## 点击条目（0.9.2；0.9.3 修复）
+## 点击条目（0.9.2；0.9.3 修复；0.11.1 收窄受保护调用）
 
-- 点击行（`row:SetScript("OnClick", ...)` → `ns.ClickRow`）：① 拍卖行开着时按产物名搜索（0.9.2 走原生购买页；0.9.3 改为：先调 Auctionator API `MultiSearchExact("WuxianCraft", {name})`（它切到 Auctionator Shopping 标签；本服 AH 开着 Auctionator 现代版标签，原生搜索栏可能被盖住）→ 失败/没装则切 `AuctionHouseFrameDisplayMode.Buy` 用 `SearchBar:SetSearchText` + `bar:StartSearch()` → `SearchBox:OnEnterPressed` → 脚本 `GetScript("OnEnterPressed")` → `f:SendBrowseQuery(name,0,0,{})` → `C_AuctionHouse.SendBrowseQuery`；原生路径 0.6s 内没等到 `AUCTION_HOUSE_BROWSE_RESULTS_UPDATED/ADDED/FAILURE` 事件就退回 `DF_NS.DungeonDG.AHSearchName(name)`。`ns.SearchInAH` 已暴露（可在 run 里用 addon 命名空间测，非受保护）；拍卖行没开只提示不搜。② 已学配方（`e.known`）→ 打开专业制作面板并选中该配方（`C_TradeSkillUI.OpenRecipe(sp)`，退回 `OpenTradeSkill(r.sk)`，轮询 `CraftingPage.SchematicForm:GetRecipeInfo().recipeID`/`SelectRecipe` 最多 20×0.2s，`OpenRecipe` 3 次仍没开面板就调 `OpenTradeSkill`）；未学/没学该专业只搜拍卖行并 Print 提示。
+- 点击行（`row:SetScript("OnClick", ...)` → `ns.ClickRow`）：① 拍卖行开着时在**当前点击的同步调用链**里按产物名搜索：先调 Auctionator API `MultiSearchExact("WuxianCraft", {name})`（切到 Auctionator Shopping 标签），失败/没装则切 `AuctionHouseFrameDisplayMode.Buy`，再用 `SearchBar:SetSearchText` + `bar:StartSearch()` → `SearchBox:OnEnterPressed` → 脚本 `GetScript("OnEnterPressed")` → `f:SendBrowseQuery(name,0,0,{})` → `C_AuctionHouse.SendBrowseQuery`；不再用 0.6 秒延时回调调用 `DF_NS.DungeonDG.AHSearchName`。拍卖行没开只提示不搜。② 已学配方（`e.known`）→ 同步打开专业制作面板并选中该配方（`C_TradeSkillUI.OpenRecipe(sp)`，调用失败才同步退回 `OpenTradeSkill(r.sk)`；面板已显示时同步 `CraftingPage.SelectRecipe`）。之后最多 20×0.2 秒只读轮询 `ProfessionsFrame:IsShown()`/`SchematicForm:GetRecipeInfo().recipeID`，不再重试任何受保护调用；未选中只提示玩家重试。未学/没学该专业只搜拍卖行并 Print 提示。
 - 0.9.3 修复（玩家实测「拍卖行没搜到」+ 日志里已学配方误报「还没学会」）：① 原 0.9.2 调原生 `SearchBar.SearchBox.OnEnterPressed`/`f:SendBrowseQuery(name)` 被盖住/参数不对，改用 Auctionator API 优先 + 原生 `SearchBar:StartSearch()` 多路退回；② 「还没学会」根因是打开面板前调 `C_TradeSkillUI.GetRecipeInfo(sp).learned`（面板没开时是 false）——0.9.3 学过没有只看 `IsPlayerSpell(sp)`，`SelectRecipe` 只在面板已显示后调 `GetRecipeInfo`；③ `ns._ahEvt` 记浏览结果事件（`ns._ahEvtFrame` 复用）。`check` 0 error；**待游戏重开后真实点击验证**。
-- 坑：`OpenRecipe`/`OpenTradeSkill` 是受保护操作：从 WoWBridge `run`/`try`（tainted）调用会触发 `ADDON_ACTION_BLOCKED *** ForceTaint_Strong ***`，ProfessionsFrame 不会打开；只有玩家真实点击（硬件事件）能过。别用 run/try 测这段（AH 的 `ns.SearchInAH` 非受保护，可用 run 测）。
+- 坑：`OpenRecipe`/`OpenTradeSkill`/`SelectRecipe` 及拍卖行搜索 UI 都是可能受保护的操作：从 WoWBridge `run`/`try`（tainted）调用会触发 `ADDON_ACTION_BLOCKED/ADDON_ACTION_FORBIDDEN`，面板不会按预期打开；只有玩家真实点击（硬件事件）的同步链能过。不要用 run/try 测点击路径，也不要从 timer/事件回调补调这些 API。
 
 ## 布局与防重叠（0.7.0，玩家反馈整体挤）
 
@@ -160,7 +168,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.11.0（`WINDOW_VER="0.11.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部新增「部落/联盟/中立」选择器，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.11.1（`WINDOW_VER="0.11.1"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；

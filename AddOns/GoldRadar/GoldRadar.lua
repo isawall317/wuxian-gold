@@ -27,6 +27,18 @@ ns.MoneyStr = MoneyStr
 
 local DEFAULT_NAMES = { "火鳍鲷鱼", "石鳞鱼油", "石鳞鳗鱼", "黑口鱼", "冬鱿鱼", "魔暴龙皮", "石盾药水", "黑莲花" }
 
+-- SavedVariables 可能尚未加载，热加载也可能留下空命名空间；只在缺表时补齐，不重建已有数据。
+local function EnsureDB()
+	if type(GoldRadarDB) ~= "table" then GoldRadarDB = {} end
+	local db = GoldRadarDB
+	ns.db = db
+	if type(db.names) ~= "table" then db.names = DEFAULT_NAMES end
+	if type(db.ids) ~= "table" then db.ids = {} end
+	if type(db.history) ~= "table" then db.history = {} end
+	return db
+end
+EnsureDB()
+
 -- 事件：热加载会把文件再跑一遍，所以事件框体只建一次，留在 ns 里
 local events = ns.events or CreateFrame("Frame")
 ns.events = events
@@ -95,8 +107,9 @@ local function SetStatus(text)
 end
 
 local function HistoryOf(itemID)
-	ns.db.history[itemID] = ns.db.history[itemID] or {}
-	return ns.db.history[itemID]
+	local db = EnsureDB()
+	db.history[itemID] = db.history[itemID] or {}
+	return db.history[itemID]
 end
 
 -- 把一条结果写进历史并刷新窗口
@@ -173,21 +186,24 @@ local function Next()
 	end)
 end
 
--- 拍卖行开着没（本客户端只有 AuctionHouseFrame，AuctionFrame 是旧版名字）
+-- 拍卖行开着没（本客户端只有 AuctionHouseFrame，AuctionFrame 是旧版名字；动态读取兼容按需加载的 UI）
 local function AHOpen()
-	return (AuctionHouseFrame and AuctionHouseFrame:IsShown())
-		or (AuctionFrame and AuctionFrame:IsShown()) or false
+	local current = rawget(_G, "AuctionHouseFrame")
+	if current and current:IsShown() then return true end
+	local legacy = rawget(_G, "AuctionFrame")
+	return legacy and legacy:IsShown() or false
 end
 
 local function StartCycle()
+	local db = EnsureDB()
 	if scan.state == "running" then return end
 	if not AHOpen() then
 		SetStatus("拍卖行没开着，没法扫描")
 		return
 	end
 	local queue = {}
-	for _, name in ipairs(ns.db.names) do
-		local id = ns.db.ids[name]
+	for _, name in ipairs(db.names) do
+		local id = db.ids[name]
 		if id then
 			local key = C_AuctionHouse.MakeItemKey(id)
 			table.insert(queue, { kind = "scan", name = name, id = id, key = key })
@@ -208,17 +224,33 @@ ns.StartCycle = StartCycle
 
 -- 名字反查成功后：browse 这步就算完成，把查价步骤追加到本轮队尾（一轮就出价格）
 local function ReplaceInQueueWithScan(step)
+	local db = EnsureDB()
 	if not scan.queue then return end
-	if ns.db.ids[step.name] then
+	if db.ids[step.name] then
 		step.done = true
 		table.insert(scan.queue, {
 			kind = "scan",
 			name = step.name,
-			id = ns.db.ids[step.name],
-			key = C_AuctionHouse.MakeItemKey(ns.db.ids[step.name]),
+			id = db.ids[step.name],
+			key = C_AuctionHouse.MakeItemKey(db.ids[step.name]),
 		})
 	end
 	Next()
+end
+
+-- 浏览结果只允许取 itemKey；缺 itemKey 的条目不是 ItemKey，绝不能把整条结果回退传进去。
+local ITEM_KEY_NUMBER_FIELDS = { "itemLevel", "itemSuffix", "battlePetSpeciesID" }
+local function BrowseResultItemInfo(result)
+	if type(result) ~= "table" then return nil end
+	local key = result.itemKey
+	if type(key) ~= "table" then return nil end
+	if type(key.itemID) ~= "number" or not (key.itemID > 0) then return nil end
+	for _, field in ipairs(ITEM_KEY_NUMBER_FIELDS) do
+		if key[field] ~= nil and type(key[field]) ~= "number" then return nil end
+	end
+	local ok, info = pcall(C_AuctionHouse.GetItemKeyInfo, key)
+	if not ok or type(info) ~= "table" then return nil end
+	return key, info
 end
 
 -- ============================ 事件处理 ============================
@@ -232,16 +264,14 @@ events:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
 events:RegisterEvent("ITEM_KEY_ITEM_INFO_RECEIVED")
 
 events:SetScript("OnEvent", function(_, event, arg1)
+	local db = EnsureDB()
 	if event == "ADDON_LOADED" and arg1 == addonName then
-		GoldRadarDB = GoldRadarDB or {}
-		ns.db = GoldRadarDB
-		ns.db.names = ns.db.names or DEFAULT_NAMES
-		ns.db.ids = ns.db.ids or {}
-		ns.db.history = ns.db.history or {}
-	elseif event == "PLAYER_LOGIN" and ns.db then
-		Print(("已加载，输入 /goldradar 开窗口。清单 %d 项，已解析 %d 项 ID。"):format(#ns.db.names, (function()
+		-- SavedVariables 就绪后再对一次；EnsureDB 只补缺表，不覆盖已有清单/ID/历史。
+		EnsureDB()
+	elseif event == "PLAYER_LOGIN" then
+		Print(("已加载，输入 /goldradar 开窗口。清单 %d 项，已解析 %d 项 ID。"):format(#db.names, (function()
 			local c = 0
-			for _ in pairs(ns.db.ids) do c = c + 1 end
+			for _ in pairs(db.ids) do c = c + 1 end
 			return c
 		end)()))
 		WB:Emit("login", {})
@@ -259,13 +289,12 @@ events:SetScript("OnEvent", function(_, event, arg1)
 	elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" and scan.state == "running" then
 		local step = scan.current
 		if not (step and step.kind == "browse") then return end
-		-- 在浏览结果里找精确同名物品，记下它的 ID（GetBrowseResults 每项是 { itemKey = ItemKey, ... }）
+		-- 在浏览结果里找精确同名物品，记下它的 ID（只接受 result.itemKey）
 		local results = C_AuctionHouse.GetBrowseResults()
 		for _, result in ipairs(results) do
-			local key = type(result) == "table" and (result.itemKey or result) or nil
-			local info = key and C_AuctionHouse.GetItemKeyInfo(key)
-			if info and info.itemName == step.name and key.itemID and key.itemID > 0 then
-				ns.db.ids[step.name] = key.itemID
+			local key, info = BrowseResultItemInfo(result)
+			if info and info.itemName == step.name then
+				db.ids[step.name] = key.itemID
 				step.done = true
 				Print(("%s → ID %d（已记住，下次直接查）"):format(step.name, key.itemID))
 				ReplaceInQueueWithScan(step)
@@ -304,10 +333,9 @@ events:SetScript("OnEvent", function(_, event, arg1)
 		-- 物品数据到齐了，重查一遍浏览结果
 		local results = C_AuctionHouse.GetBrowseResults()
 		for _, result in ipairs(results) do
-			local key = type(result) == "table" and (result.itemKey or result) or nil
-			local info = key and C_AuctionHouse.GetItemKeyInfo(key)
-			if info and info.itemName == step.name and key.itemID and key.itemID > 0 then
-				ns.db.ids[step.name] = key.itemID
+			local key, info = BrowseResultItemInfo(result)
+			if info and info.itemName == step.name then
+				db.ids[step.name] = key.itemID
 				step.done = true
 				Print(("%s → ID %d（已记住）"):format(step.name, key.itemID))
 				ReplaceInQueueWithScan(step)
@@ -319,14 +347,15 @@ end)
 
 -- ============================ 窗口刷新 ============================
 function ns.RefreshWindow()
-	if not (ns.window and ns.window:IsShown() and ns.db) then return end
+	local db = EnsureDB()
+	if not (ns.window and ns.window:IsShown()) then return end
 	local w = ns.window
 	if w.status then w.status:SetText(scan.status or "待机") end
 	local shown = 0
-	for _, name in ipairs(ns.db.names) do
+	for _, name in ipairs(db.names) do
 		if shown >= ROWS then break end
-		local id = ns.db.ids[name]
-		local h = id and ns.db.history[id]
+		local id = db.ids[name]
+		local h = id and db.history[id]
 		local line, color
 		if not id then
 			line = name .. "：ID 未解析，开拍卖行后自动反查"
@@ -369,6 +398,7 @@ end
 -- ============================ 斜杠命令 ============================
 SLASH_GOLDRADAR1 = "/goldradar"
 SlashCmdList["GOLDRADAR"] = function(msg)
+	EnsureDB()
 	msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
 	local cmd, rest = msg:match("^(%S*)%s*(.*)$")
 	cmd = cmd:lower()
@@ -430,6 +460,7 @@ WB:Expose("scan_now", function()
 end, "立刻开始一轮扫描（拍卖行开着才行）")
 
 WB:Expose("get_report", function()
+	EnsureDB()
 	local report = {}
 	for _, name in ipairs(ns.db.names) do
 		local id = ns.db.ids[name]
@@ -450,6 +481,9 @@ function ns.OnUnload()
 end
 
 function ns.OnReload(state)
-	ns.db = (state and state.db) or GoldRadarDB
+	if type(GoldRadarDB) ~= "table" and state and type(state.db) == "table" then
+		GoldRadarDB = state.db
+	end
+	EnsureDB()
 	Print("已热加载")
 end
