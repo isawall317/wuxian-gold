@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.11.1：修复点击条目的异步受保护调用；同窗口支持制造配方 / 商人套利；部落 / 联盟 / 中立三拍卖行价格数据完全分离
+-- 无限千金（WuxianCraft）0.12.0：保留点击条目的异步受保护调用修复；同窗口支持制造配方 / 商人套利 / 原料库存；部落 / 联盟 / 中立三拍卖行价格数据完全分离
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -1383,7 +1383,7 @@ local function Filtered(ev)
 	return rows, all
 end
 
-ns.mode = ns.mode == "vendor" and "vendor" or "craft"
+ns.mode = (ns.mode == "vendor" or ns.mode == "inventory") and ns.mode or "craft"
 ns.vendorView = ns.vendorView or {
 	sort = "consDaily", desc = true, page = 1,
 	onlyDoable = false, onlyActive = false, onlyMeasuredUnlimited = false, onlyManageable = false,
@@ -2293,9 +2293,10 @@ function ns.ClickVendorRow(_, e)
 end
 
 function ns.SetMode(mode)
-	ns.mode = mode == "vendor" and "vendor" or "craft"
+	ns.mode = (mode == "vendor" or mode == "inventory") and mode or "craft"
 	local w = ns.window
 	if not w then return end
+	local craft = ns.mode == "craft"
 	local vendor = ns.mode == "vendor"
 	for modeName, b in pairs(w.modeButtons or {}) do
 		local fs = b:GetFontString()
@@ -2304,10 +2305,10 @@ function ns.SetMode(mode)
 		end
 	end
 	for _, h in pairs(w.headers or {}) do
-		if vendor then h:Hide() else h:Show() end
+		if craft then h:Show() else h:Hide() end
 	end
 	if w.srcHeader then
-		if vendor then w.srcHeader:Hide() else w.srcHeader:Show() end
+		if craft then w.srcHeader:Show() else w.srcHeader:Hide() end
 	end
 	for _, item in ipairs(w.vendorControls or {}) do
 		if vendor then item:Show() else item:Hide() end
@@ -2318,26 +2319,28 @@ function ns.SetMode(mode)
 	for _, item in ipairs({ w.tabBar, w.filter, w.filterLabel, w.filterActive, w.filterActiveLabel,
 		w.filterMine, w.filterMineLabel, w.filterTrial, w.filterTrialLabel }) do
 		if item then
-			if vendor then item:Hide() else item:Show() end
+			if craft then item:Show() else item:Hide() end
 		end
 	end
 	for _, row in ipairs(w.rows or {}) do
 		for key, fs in pairs(row.fs or {}) do
 			fs:ClearAllPoints()
-			if vendor then
-				fs:Hide()
-			else
+			if craft then
 				fs:SetPoint("LEFT", row, "LEFT", COL[key] - 8, 0)
 				fs:SetWidth(COL_W[key] or 60)
 				fs:Show()
+			else
+				fs:Hide()
 			end
 		end
+		if ns.mode == "inventory" then row:Hide() end
 	end
+	if ns.ApplyInventoryMode then ns.ApplyInventoryMode(w, ns.mode == "inventory") end
 	if ns.RenderAHSelector then ns.RenderAHSelector() end
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.11.1"
+local WINDOW_VER = "0.12.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -2395,13 +2398,14 @@ local function MakeWindow()
 	local sub = w.sub or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
 	sub:ClearAllPoints()
 	sub:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -30)
-	sub:SetPoint("TOPRIGHT", w, "TOPRIGHT", -220, -30)
+	sub:SetPoint("TOPRIGHT", w, "TOPRIGHT", -290, -30)
 	sub:SetJustifyH("LEFT")
 	sub:SetTextColor(0.78, 0.78, 0.78)
 	sub:SetText("")
 	w.sub = sub
 	w.modeButtons = {}
-	for _, spec in ipairs({ { "craft", "制造配方", -190, 84 }, { "vendor", "商人套利", -102, 88 } }) do
+	for _, spec in ipairs({ { "craft", "制造配方", -280, 84 }, { "vendor", "商人套利", -192, 88 },
+		{ "inventory", "原料库存", -100, 88 } }) do
 		local mode, text, right = spec[1], spec[2], spec[3]
 		local b = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
 		b:SetSize(spec[4], 20)
@@ -2689,7 +2693,8 @@ local function MakeWindow()
 		prev:SetPoint("BOTTOMLEFT", w, "BOTTOMLEFT", 14, 14)
 		prev:SetText("上一页")
 		prev:SetScript("OnClick", function()
-			local view = ns.mode == "vendor" and ns.vendorView or ns.view
+			local view = (ns.mode == "vendor" and ns.vendorView)
+				or (ns.mode == "inventory" and ns.inventoryView) or ns.view
 			if view.page > 1 then
 				view.page = view.page - 1
 				ns.Render()
@@ -2703,7 +2708,8 @@ local function MakeWindow()
 		nextb:SetPoint("BOTTOMRIGHT", w, "BOTTOMRIGHT", -14, 14)
 		nextb:SetText("下一页")
 		nextb:SetScript("OnClick", function()
-			local view = ns.mode == "vendor" and ns.vendorView or ns.view
+			local view = (ns.mode == "vendor" and ns.vendorView)
+				or (ns.mode == "inventory" and ns.inventoryView) or ns.view
 			if view.page < (view.pages or 1) then
 				view.page = view.page + 1
 				ns.Render()
@@ -2877,6 +2883,10 @@ function ns.Render(force)
 	local d = EnsureData()
 	if not d then
 		w.sub:SetText("没有数据：在电脑上运行 skills/wuxian-craft/build_craft.py 生成 WuxianCraft_Data.lua 后重载")
+		return
+	end
+	if ns.mode == "inventory" then
+		if ns.RenderInventory then ns.RenderInventory(w) end
 		return
 	end
 	if ns.mode == "vendor" then
@@ -3494,6 +3504,9 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 	if cmd == "商人" or cmd == "vendor" then
 		ns.SetMode("vendor")
 		ToggleWindow(true)
+	elseif cmd == "库存" or cmd == "inventory" then
+		ns.SetMode("inventory")
+		ToggleWindow(true)
 	elseif cmd == "制造" or cmd == "craft" then
 		ns.SetMode("craft")
 		ToggleWindow(true)
@@ -3572,7 +3585,7 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 			Print("本拍卖行无新数据：" .. (reasons[why] or tostring(why)))
 		end
 	else
-		Print("用法：/zzlr 开关 · /zzlr 商人 / /zzlr 制造 切换并显示 · /zzlr 数据 看行情与商人统计 · /zzlr 同步 扫描（拍卖行要开着）")
+		Print("用法：/zzlr 开关 · /zzlr 商人 / /zzlr 制造 / /zzlr 库存 切换并显示 · /zzlr 数据 看行情与商人统计 · /zzlr 同步 扫描（拍卖行要开着）")
 	end
 end
 

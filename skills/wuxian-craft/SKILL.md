@@ -2,6 +2,25 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 原料库存 P0（0.12.0，Issue #17，基于 0.11.1 / 4066f3f）
+
+- **同一窗口第三模式**：顶部为「制造配方 / 商人套利 / 原料库存」，窗口仍为 1010×546，`Inventory.lua` 只在 `WuxianCraftFrame` 下建子 Frame。`/zzlr 库存`（或 `inventory`）切换并显示，旧 `/zzlr 制造`、`/zzlr 商人` 和小地图/AH 按钮保持原用途；载入、背包/银行事件不会自动开窗。本版叠加在三拍卖行隔离和 0.11.1 的受保护调用修复上，没有回退这些行为。
+- **关注清单**：每角色默认置顶黑莲花 `13468`。可输入数字 ID、物品链接，或聚焦「物品ID/链接」后 Shift 点击/粘贴物品；支持移除关注和切换置顶，移除不删除历史批次。名称仅取 `C_Item.GetItemInfo`、`C_Item.GetItemInfoInstant` 和 `WuxianCraftData.items`，都缺失时显示 `物品 #id`，不猜名称。
+- **独立角色台账**：`WuxianCraftDB.inventory={version=1,chars={[charKey]={identity,watch,lots,entries,imported,nextLot,nextEntry}}}`；`charKey` 优先 `UnitGUID("player")`，API 不可用时退回 `角色名-服务器`。关注项为 `{itemID,pinned,addedAt}`。批次为 `{id,itemID,quantity,remaining,unitCost,totalCost,remainingCost,time,source,ah,dedupeKey,timeSource,evidence}`，金额全部是非负铜整数单价/总价，数量是正整数；未知成本保持 `nil` 并计入 `unknownQuantity`，不按 0 处理。
+  - lot 的 `quantity/totalCost` 是原始采购，`remaining/remainingCost` 是当前未消耗部分；`source=manual|journalator|opening`，采购 AH 可记录 `horde/alliance/neutral/unknown`，绝不写进 `live/hist` 或商人台账。`entries` 保存采购、期初及盘点调整流水，`imported[dedupeKey]=lotID` 防重。
+  - 持仓只在成本完整时给 `holdingCost=ΣremainingCost`，加权均价只按已知成本部分计算 `ΣknownRemainingCost/knownRemainingQuantity`，界面和 expose 同时返回完整性与未知数量。FIFO 按 `time,id` 排序，部分分配按该 lot 剩余成本比例取整；负盘点逐 lot 扣减并写调整流水，不能把实盘/台账差异静默变成 0 成本库存。
+  - 「记采购」要求单价或总价二选一，「期初/盘点」以当前实盘数量为目标：正差建 opening lot（允许未知成本），负差走 FIFO。两者均接受纯铜数及 `铜/c/copper`、`金/g/gold`；金支持小数并舍入到铜，拒绝负数、银、缺成本和非法数量，非法输入不写库。按钮只写本插件 SavedVariables，不调用交易、邮件或购买 API。
+- **只读实盘**：用受 `pcall` 保护的 `C_Item.GetItemCount(itemID,includeBank,false,includeReagentBank,includeAccountBank)`，通过同一 API 的累计口径差值拆分背包/角色银行/材料银行/账号银行；secret、失败、负数差值都记未知。`BANKFRAME_OPENED` 只作为观测证据，另检查 `C_Container.GetContainerNumSlots`；账号银行还要求 `C_Bank.FetchViewableBankTypes()` 含 `Enum.BankType.Account` 且有已加载账号容器。未加载的银行不能当 0。报告区分实测总数、各分项、`physicalScope/accountIncluded/observedAt/reason`，未知显示 `—`；不含邮件在途和在售挂单，实盘与台账剩余始终分开。
+- **当前 AH 估值**：只接收 `ns.GetPriceMap(ns.GetSelectedAH())`，不跨部落/联盟/中立兜底。复用 `ns.CalculateConservative` 的 `consPrice`（有可信次低价时 `min(最低价,次低价×95%)`，否则 `最低价×95%`）；`保守净收入=consPrice×out×(1-fee)`，fee 沿用数据文件的 5%。
+  - `重置成本=实盘×当前最低价`；`保守估值=实盘×当前原料保守净价`；只有实盘已知、实盘=台账且成本完整时才给 `浮盈=保守估值-持仓成本`。差异、未知实盘或未知成本都返回低可信原因且不输出确定盈亏。
+  - 每条相关配方要求其他材料及产物当前 AH 价齐全，缺价跳过；其他材料全按当前 AH 最低价，不把未知当 0。`保本=(保守净收入-其他材料成本)/单耗`，`做成品目标=(保守净收入-其他材料成本-保守净收入×10%)/单耗`，`转卖目标=当前原料保守净价×(1-10%)`，主目标取二者最大值。每条配方另给 `craftCount=floor(实盘/单耗)`，只表示该关注原料足够，不代表其他材料充足，也不表示已学配方或实际可成交。
+  - 状态：实盘未知为「待盘点」；价格/台账/成本不明为低可信；当前价不高于目标为「可买/偏低」，否则「不建议追价」。目标价不是买入或收益承诺。
+- **Journalator 可选导入**：只有玩家点击「导入 Journalator」才在 `pcall` 下读取已加载的 `Journalator.State.Logs.Invoices`，或 `Journalator.Archiving.GetRange(0,"Invoices")`；不依赖 `API.v1`，不修改 Journalator，不在登录、开窗、渲染或 expose 时读取/写库。只导入当前角色/服务器的 buyer 发票和当前关注物品，要求 `count>0`、铜整数 `value>0`、`itemLink`（特殊链可按唯一关注名匹配）、`time`；`value` 为整笔总价，`unitCost=value/count`，lot 保存票面 `time` 和 `timeSource/evidence.timeSource="mail_processed"`，AH 固定 `unknown`。
+  - 去重键含 `角色:服务器:邮件处理时间:itemID:count:value`；重复不新增。缺字段、角色不符、非关注和非 buyer 分别报告/忽略。未安装、无已加载记录、监控未开启或读取失败明确提示，空记录不伪装导入成功，手工功能不受影响。尚未由玩家真实点击导入；发票只能证明邮件处理记录，不能证明实物已转入背包。
+- **只读 expose**：`WB:Expose("inventory", function(args) ... end)` 支持 `{item=id}`，返回默认关注、角色身份、当前 AH、实盘/台账、批次/成本、当前价/来源/时间、估值、每配方目标与可做次数、差异及低可信原因。使用不初始化库存存档的临时角色视图；没有采购、盘点、导入、关注修改、交易或窗口控制接口。
+- **离线回归**：`tests/test_inventory_p0.py` 用 Lupa 执行真实主 Lua 和库存模块，覆盖铜/金解析、角色隔离、默认关注、非法不写库、FIFO/部分成本和未知成本、三 AH 公式与缺材料跳过、低可信估值、银行分项/未加载、Journalator 字段/时间/去重/空记录、只读 expose 无副作用及第三模式切换。合并 0.11.1 后全套 40 项通过。
+- **玩家验证边界**：新 Lua 文件和 `.toc` 需完整重启游戏才永久生效；真实点击三模式、Shift 链接、添加/置顶/移除、记采购、期初/盘点、Journalator 导入，以及银行/材料银行/账号银行实际打开后的缓存和分项仍需玩家验证。自动测试不点击这些按钮，不打开银行/拍卖行/商人，不导入真实台账，也不验证实际成交。
+
 ## 三条 Lua 报错修复（0.11.1 / GoldRadar 0.1.1，Issue #20）
 
 - **GoldRadar DB 懒初始化**：`EnsureDB()` 让 `ns.db` 始终指向 `GoldRadarDB`，只在 `names/ids/history` 缺表时补默认值；文件加载、`ADDON_LOADED`、事件、`StartCycle`、`ReplaceInQueueWithScan`、`HistoryOf`、`RefreshWindow`、斜杠命令和 expose 都受保护。已有表保持原引用，不清空/覆盖玩家清单、ID、历史。
@@ -168,14 +187,14 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua`；版本 0.11.1（`WINDOW_VER="0.11.1"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题要完整重启游戏后才会出现在插件列表；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua`；版本 0.12.0（`WINDOW_VER="0.12.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存」三模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
   - 拍卖行标题栏按钮「无限千金」（`WuxianCraftAHButton`，在无限副本手册「行情扫描」按钮左边）；
   - 窗口右上角 X；或 `/zzlr`、`/wuxiancraft`。
-- 命令：`/zzlr` 开关；`/zzlr 商人` / `/zzlr 制造` 切模式并显示；`/zzlr 数据` 打印实时价覆盖、同步记录数和商人汇总；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
+- 命令：`/zzlr` 开关；`/zzlr 商人` / `/zzlr 制造` / `/zzlr 库存` 切模式并显示；`/zzlr 数据` 打印实时价覆盖、同步记录数和商人汇总；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
 - 交互：专业标签（炼金术/制皮/烹饪）、表头排序（物品/成本/售价/利润/利润率/在售/趋势/活跃/保守日利，同列再点反转）、只看盈利、只看活跃、只看可试、只看我会做、翻页/滚轮、悬停重点卡片（见上）、价格来源、咕咕活跃与最近 11 次同步趋势。
-- `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report {ah}`、`live {ah}`、`sync`、`trend {item=id, ah}`、`active {minRank, prof, mine, limit, sort, ah}`、`conservative {prof, mine, limit, ah}`、`vendor {item, limit, sort, desc, ah}`；除 `toggle` 外都返回 `ah`/`market`，默认当前选中/识别拍卖行。
+- `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report {ah}`、`live {ah}`、`sync`、`trend {item=id, ah}`、`active {minRank, prof, mine, limit, sort, ah}`、`conservative {prof, mine, limit, ah}`、`vendor {item, limit, sort, desc, ah}`、`inventory {item=id}`；库存 expose 为只读，不初始化库存存档；其余行情 exposes 除 `toggle` 外都返回 `ah`/`market`，默认当前选中/识别拍卖行。
 - 热加载小坑：`ns` 命名空间对象跨热加载保留，`MakeWindow` 用 `_craftVer` 判断版本不符时重建窗口；`WuxianCraftDB` 用 `GetDB()` 确保始终指向全局表并完成分桶迁移。
 - **0.11.0 未验证项**（需玩家操作，不用 `run`/`try` 代替）：实际走进联盟/中立拍卖行后的自动识别与切换；在三家各搜索一次后实时价只落各自桶；扫描冷却/完成在真实客户端的标签时序；玩家屏幕上的三行 × 两模式布局目视（离屏检查见 PR）。
