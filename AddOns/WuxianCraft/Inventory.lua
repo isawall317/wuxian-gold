@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.12.0：原料库存 P0
+-- 无限千金（WuxianCraft）0.13.0：原料库存 P0 + 产业链暴露/叶子成本占比
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator 是可选只读来源：只有玩家点击「导入 Journalator」才会读取其已加载发票。
@@ -839,6 +839,7 @@ local function BuildInventoryReport(pm, itemFilter, char)
 	local fee = FiniteNumber(data.feeRate) or 0.05
 	local out = { version = INVENTORY_VERSION, ah = pm and pm.ah or ns.GetSelectedAH(),
 		character = CopyTable(char.identity), targetRate = TARGET_RATE, items = {} }
+	local chain = ns.GetChain and ns.GetChain(pm, out.ah) or nil
 	itemFilter = Inventory.ParseItemID(itemFilter)
 	for _, entry in ipairs(SortedWatch(char)) do
 		local id = entry.itemID
@@ -872,6 +873,17 @@ local function BuildInventoryReport(pm, itemFilter, char)
 				lowConfidence = valuation.lowConfidence, reasons = CopyTable(valuation.reasons),
 				difference = valuation.difference, replacementCost = valuation.replacementCost,
 				conservativeValue = valuation.conservativeValue, profit = valuation.profit }
+			local chainItem = chain and ns.Chain.Get(chain, id) or nil
+			row.chainKind = chainItem and (chainItem.isLeaf and "叶子" or "中间品") or nil
+			row.downstreamCount = chainItem and chainItem.downstreamCount or nil
+			row.downstreamExamples = chainItem and chainItem.downstreamExamples or {}
+			row.listedQty = chainItem and chainItem.listedQty or nil
+			row.pureCraftCost = chainItem and chainItem.pure or nil
+			row.bestAcquisitionCost = chainItem and chainItem.best or nil
+			row.acquisitionChoice = chainItem and chainItem.choice or nil
+			row.acquisitionReason = chainItem and chainItem.reason or nil
+			row.alternatives = chainItem and chainItem.alternatives or nil
+			row.leafShares = chain and chainItem and ns.Chain.LeafShares(chain, id, 3) or {}
 			row.status = StatusFor(row)
 			out.items[#out.items + 1] = row
 		end
@@ -896,7 +908,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.12.0"
+local UI_VER = "0.13.0"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 130 },
@@ -975,6 +987,33 @@ local function RowTooltip(row)
 			e.costComplete and "" or "（含未知成本，已知部分 " .. Money(e.knownCost) .. "）"), 0.85, 0.85, 0.85, true)
 	GameTooltip:AddLine(("当前价 %s · %s"):format(Money(e.currentPrice), e.priceSourceLabel or "缺价"),
 		0.85, 0.85, 0.85, true)
+	if e.chainKind then
+		GameTooltip:AddLine(("产业链：%s · 结构下游 %s · 当前在售 %s")
+			:format(e.chainKind, e.downstreamCount == nil and "—" or tostring(e.downstreamCount),
+				e.listedQty == nil and "—" or tostring(e.listedQty)), 0.8, 0.9, 1, true)
+		if #(e.downstreamExamples or {}) > 0 then
+			local names = {}
+			for _, example in ipairs(e.downstreamExamples) do names[#names + 1] = example.name or tostring(example.item) end
+			GameTooltip:AddLine("下游示例：" .. table.concat(names, "、"), 0.75, 0.8, 0.85, true)
+		end
+		GameTooltip:AddLine(("本行直购 %s · 纯自制 %s · 混合取得 %s（%s）")
+			:format(Money(e.currentPrice), Money(e.pureCraftCost), Money(e.bestAcquisitionCost),
+				e.acquisitionReason or "缺价"), 0.85, 0.85, 0.85, true)
+		for _, share in ipairs(e.leafShares or {}) do
+			GameTooltip:AddLine(("叶子成本：%s · 单件用量 %.3f · 成本占比 %.1f%% · 在售 %s")
+				:format(share.name or tostring(share.product), share.quantity or 0, share.costSharePct or 0,
+					share.listedQty == nil and "—" or tostring(share.listedQty)), 0.8, 0.9, 1, true)
+		end
+		if e.chainKind == "叶子" and #(e.leafShares or {}) == 0 then
+			GameTooltip:AddLine("叶子成本占比：—（本行缺价或下游纯链未知）", 1, 0.75, 0.3, true)
+		end
+		if e.alternatives then
+			GameTooltip:AddLine(("替代路线：%s %s → %s %s · 次便宜溢价 %.1f%%")
+				:format(e.alternatives.cheapestProf or "?", e.alternatives.cheapestRecipe or "?",
+					e.alternatives.secondProf or "?", e.alternatives.secondRecipe or "?",
+					e.alternatives.premiumPct or 0), 0.8, 0.9, 1, true)
+		end
+	end
 	GameTooltip:AddLine(("保守净价 %s · 保守估值 %s · 浮盈 %s")
 		:format(Money(e.conservativeNet), Money(e.valuation.conservativeValue), Money(e.valuation.profit)),
 		0.85, 0.85, 0.85, true)

@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.12.0：保留点击条目的异步受保护调用修复；同窗口支持制造配方 / 商人套利 / 原料库存；部落 / 联盟 / 中立三拍卖行价格数据完全分离
+-- 无限千金（WuxianCraft）0.13.0：现有制造/库存页接入买/造全链成本、原料暴露/叶子占比、替代路线与继续制造静态候选；同窗口三模式与三拍卖行隔离保持不变
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
@@ -183,6 +183,12 @@ cache.vendorEvalMap = nil
 cache.vendorEvalKey = nil
 cache.vendorEvalAH = nil
 cache.vendorEval = nil
+cache.chain = nil
+cache.chainMap = nil
+cache.chainAH = nil
+cache.chainData = nil
+cache.chainTopology = nil
+cache.chainTopologyData = nil
 ns.vendorRevision = (ns.vendorRevision or 0) + 1
 local RefreshVendorCatalog
 
@@ -510,6 +516,10 @@ local function InvalidatePrices()
 	cache.vendorEvalKey = nil
 	cache.vendorEvalAH = nil
 	cache.vendorEval = nil
+	cache.chain = nil
+	cache.chainMap = nil
+	cache.chainAH = nil
+	cache.chainData = nil
 end
 
 function ns.SelectAuctionHouse(ah, reason)
@@ -813,6 +823,10 @@ local function GetPriceMap(ah)
 		cache.vendorEvalKey = nil
 		cache.vendorEvalAH = nil
 		cache.vendorEval = nil
+		cache.chain = nil
+		cache.chainMap = nil
+		cache.chainAH = nil
+		cache.chainData = nil
 	end
 	return cache.priceMap
 end
@@ -997,6 +1011,554 @@ local function CalculateConservative(input)
 end
 ns.CalculateConservative = CalculateConservative
 
+-- ============================ 产业链指标（0.13.0） ============================
+-- 拓扑只随配方数据变化；价格相关结果只按当前拍卖行的 priceMap 身份缓存。
+-- 纯自制从有本行价格的叶子做同步松弛，绝不拿可生产节点的直购价播种。
+local Chain = {}
+ns.Chain = Chain
+
+local function ChainNumber(value)
+	if type(value) == "boolean" then return nil end
+	local ok, number = pcall(tonumber, value)
+	if not ok or type(number) ~= "number" or number ~= number
+		or number == math.huge or number == -math.huge then return nil end
+	return number
+end
+
+local function ChainPositive(value)
+	local number = ChainNumber(value)
+	return number and number > 0 and number or nil
+end
+
+local function ChainFee(data)
+	local fee = ChainNumber(type(data) == "table" and data.feeRate or nil) or 0.05
+	return fee >= 0 and fee < 1 and fee or 0.05
+end
+
+local function ChainPrice(pm, id)
+	local rec = type(pm) == "table" and pm[id] or nil
+	return ChainPositive(type(rec) == "table" and rec.p or nil)
+end
+
+local function ChainQuantity(pm, id)
+	local rec = type(pm) == "table" and pm[id] or nil
+	local quantity = ChainNumber(type(rec) == "table" and rec.q or nil)
+	return quantity and quantity >= 0 and quantity or nil
+end
+
+function Chain.DirectSaleNet(pm, id, fee)
+	local rec = type(pm) == "table" and pm[id] or nil
+	local price = ChainPrice(pm, id)
+	if not price then return nil end
+	fee = ChainNumber(fee) or 0.05
+	local cons = CalculateConservative({ cost = 1, revenue = price, price = price,
+		qty = ChainQuantity(pm, id) or 0, out = 1, fee = fee, known = true,
+		nextPrice = type(rec) == "table" and ChainPositive(rec.p2) or nil })
+	local consPrice = ChainPositive(cons and cons.price)
+	if not consPrice then return nil end
+	return consPrice * (1 - fee)
+end
+
+function Chain.ConservativeNet(pm, row, data)
+	local fee = ChainFee(data)
+	local revenue = 0
+	for _, product in ipairs(row.prods or {}) do
+		local price, quantity = ChainPrice(pm, product[1]), ChainPositive(product[2])
+		if not price or not quantity then return nil end
+		revenue = revenue + price * quantity
+	end
+	local out = ChainPositive(row.out) or 1
+	local mainPrice = ChainPrice(pm, row.item)
+	if revenue <= 0 or not mainPrice then return nil end
+	local main = pm[row.item]
+	local cons = CalculateConservative({ cost = 1, revenue = revenue, price = mainPrice,
+		qty = ChainQuantity(pm, row.item) or 0, out = out, fee = fee, known = true,
+		nextPrice = type(main) == "table" and ChainPositive(main.p2) or nil })
+	local consPrice = ChainPositive(cons and cons.price)
+	if not consPrice then return nil end
+	return consPrice * out * (1 - fee), consPrice
+end
+
+local function BuildChainTopology(data)
+	local topology = { nodes = {}, nodeSet = {}, producers = {}, consumers = {}, recipes = {},
+		forward = {}, reverse = {}, cyclic = {}, cycleDependent = {}, exposure = {}, recipeByRow = {} }
+	local function node(value)
+		local id = ChainPositive(value)
+		if not id or id ~= math.floor(id) then return nil end
+		if not topology.nodeSet[id] then
+			topology.nodeSet[id] = true
+			topology.nodes[#topology.nodes + 1] = id
+			topology.producers[id], topology.consumers[id] = {}, {}
+			topology.forward[id], topology.reverse[id] = {}, {}
+		end
+		return id
+	end
+	for id in pairs(data.items or {}) do node(id) end
+	for index, row in ipairs(data.rows or {}) do
+		local item = ChainPositive(row.item)
+		local out = row.out == nil and 1 or ChainPositive(row.out)
+		local valid = item and out and type(row.reags) == "table" and #row.reags > 0
+			and type(row.prods) == "table" and #row.prods > 0 or false
+		local reags, prods = {}, {}
+		if valid then
+			for _, pair in ipairs(row.reags) do
+				local id, quantity = ChainPositive(pair[1]), ChainPositive(pair[2])
+				if not id or not quantity then valid = false; break end
+				reags[#reags + 1] = { id, quantity }
+			end
+			for _, pair in ipairs(row.prods) do
+				local id, quantity = ChainPositive(pair[1]), ChainPositive(pair[2])
+				if not id or not quantity then valid = false; break end
+				prods[#prods + 1] = { id, quantity }
+			end
+		end
+		if valid then
+			item = node(item)
+			local edge = { index = index, item = item, out = out, reags = reags, prods = prods,
+				prof = row.prof or "", sk = tonumber(row.sk) or 0, recipe = row.recipe or row.name or "", row = row }
+			topology.recipes[#topology.recipes + 1] = edge
+			topology.recipeByRow[row] = edge
+			topology.producers[item][#topology.producers[item] + 1] = edge
+			for _, pair in ipairs(reags) do
+				local id = node(pair[1])
+				topology.consumers[id][#topology.consumers[id] + 1] = edge
+				topology.forward[id][item] = true
+				topology.reverse[item][id] = true
+			end
+			for _, pair in ipairs(prods) do node(pair[1]) end
+		end
+	end
+	table.sort(topology.nodes)
+
+	-- 迭代 Kosaraju：只标记环，不用递归，深链和自环也不会爆栈。
+	local visited, finish = {}, {}
+	for _, start in ipairs(topology.nodes) do
+		if not visited[start] then
+			visited[start] = true
+			local stack = { { id = start, expanded = false } }
+			while #stack > 0 do
+				local frame = table.remove(stack)
+				if frame.expanded then
+					finish[#finish + 1] = frame.id
+				else
+					stack[#stack + 1] = { id = frame.id, expanded = true }
+					for neighbor in pairs(topology.forward[frame.id]) do
+						if not visited[neighbor] then
+							visited[neighbor] = true
+							stack[#stack + 1] = { id = neighbor, expanded = false }
+						end
+					end
+				end
+			end
+		end
+	end
+	local assigned = {}
+	for index = #finish, 1, -1 do
+		local start = finish[index]
+		if not assigned[start] then
+			assigned[start] = true
+			local component, stack = {}, { start }
+			while #stack > 0 do
+				local current = table.remove(stack)
+				component[#component + 1] = current
+				for neighbor in pairs(topology.reverse[current]) do
+					if not assigned[neighbor] then
+						assigned[neighbor] = true
+						stack[#stack + 1] = neighbor
+					end
+				end
+			end
+			if #component > 1 then
+				for _, id in ipairs(component) do topology.cyclic[id] = true end
+			elseif topology.forward[start][start] then
+				topology.cyclic[start] = true
+			end
+		end
+	end
+
+	-- 材料→配方→主产物；节点和配方都去重，菱形不重复，环不会无限遍历。
+	for _, start in ipairs(topology.nodes) do
+		local descendants, seenRecipes, seenNodes = {}, {}, { [start] = true }
+		local queue, head = { start }, 1
+		while queue[head] do
+			local current = queue[head]
+			head = head + 1
+			for _, edge in ipairs(topology.consumers[current] or {}) do
+				if not seenRecipes[edge.index] then
+					seenRecipes[edge.index] = true
+					descendants[edge.item] = true
+					if not seenNodes[edge.item] then
+						seenNodes[edge.item] = true
+						queue[#queue + 1] = edge.item
+					end
+				end
+			end
+		end
+		descendants[start] = nil
+		local list = {}
+		for id in pairs(descendants) do list[#list + 1] = id end
+		table.sort(list)
+		topology.exposure[start] = list
+	end
+	-- 环本身及其所有结构下游都保留“环”原因，避免把未知环的传播误标成普通缺价。
+	for id in pairs(topology.cyclic) do
+		topology.cycleDependent[id] = true
+		for _, downstream in ipairs(topology.exposure[id] or {}) do
+			topology.cycleDependent[downstream] = true
+		end
+	end
+	return topology
+end
+
+local function ChainCandidate(edge, costs, depths)
+	local total, depth = 0, 0
+	for _, pair in ipairs(edge.reags) do
+		local unit, inputDepth = costs[pair[1]], depths[pair[1]]
+		if unit == nil or inputDepth == nil then return nil end
+		total = total + unit * pair[2]
+		if inputDepth > depth then depth = inputDepth end
+	end
+	local unit = ChainPositive(total / edge.out)
+	if not unit then return nil end
+	return unit, depth + 1
+end
+
+local function ChainRouteCost(edge, costs)
+	return ChainCandidate(edge, costs, setmetatable({}, { __index = function() return 0 end }))
+end
+
+local function BuildChain(data, pm, ah)
+	local topology
+	if cache.chainTopology and cache.chainTopologyData == data then
+		topology = cache.chainTopology
+	else
+		topology = BuildChainTopology(data)
+		cache.chainTopology, cache.chainTopologyData = topology, data
+	end
+	local chain = { data = data, pm = pm, ah = ah, topology = topology,
+		nodeCount = #topology.nodes, recipeCount = #topology.recipes, items = {},
+		requirements = {}, recipeMetrics = {}, leafShareCache = {}, converged = false, iterations = 0 }
+	local costs, depths, selected = {}, {}, {}
+	for _, id in ipairs(topology.nodes) do
+		if #topology.producers[id] == 0 then
+			costs[id], depths[id] = ChainPrice(pm, id), 0
+		end
+	end
+	local maxRounds = #topology.nodes + 1
+	for round = 1, maxRounds do
+		chain.iterations = round
+		local newCosts, newDepths, newSelected = {}, {}, {}
+		for _, id in ipairs(topology.nodes) do
+			newCosts[id], newDepths[id], newSelected[id] = costs[id], depths[id], selected[id]
+		end
+		local changed = false
+		for _, edge in ipairs(topology.recipes) do
+			local unit, depth = ChainCandidate(edge, costs, depths)
+			if unit then
+				local old, oldDepth, oldEdge = newCosts[edge.item], newDepths[edge.item], newSelected[edge.item]
+				local better = old == nil or unit < old
+				local tiedBetter = old ~= nil and unit == old and (oldDepth == nil or depth < oldDepth
+					or (depth == oldDepth and (oldEdge == nil or edge.index < oldEdge.index)))
+				if better or tiedBetter then
+					newCosts[edge.item], newDepths[edge.item], newSelected[edge.item] = unit, depth, edge
+					changed = true
+				end
+			end
+		end
+		costs, depths, selected = newCosts, newDepths, newSelected
+		if not changed then
+			chain.converged = true
+			break
+		end
+	end
+	if not chain.converged then
+		-- 持续降本未收敛时，所有可生产节点的中间结果都不可展示；叶子本行价仍客观可用。
+		for _, id in ipairs(topology.nodes) do
+			if #topology.producers[id] > 0 then costs[id], depths[id], selected[id] = nil, nil, nil end
+		end
+	end
+	chain.costs, chain.depths, chain.selected = costs, depths, selected
+
+	for _, id in ipairs(topology.nodes) do
+		local producers = topology.producers[id]
+		local direct, pure = ChainPrice(pm, id), costs[id]
+		local isLeaf = #producers == 0
+		local best, choice, reasonCode, reason
+		if not chain.converged and not isLeaf then
+			best, choice, reasonCode = direct, direct and "buy" or "unknown", "not_converged"
+			reason = "纯链路未收敛；不输出自制成本"
+		elseif isLeaf then
+			pure, best = direct, direct
+			choice = direct and "buy" or "unknown"
+			reasonCode = direct and "leaf" or "missing_price"
+			reason = direct and "叶子按本行直购价" or "叶子缺价"
+		elseif direct and pure then
+			if direct < pure then
+				best, choice, reasonCode, reason = direct, "buy", "buy_cheaper", "买更便宜"
+			elseif pure < direct then
+				best, choice, reasonCode, reason = pure, "craft", "craft_cheaper", "自制更便宜"
+			else
+				best, choice, reasonCode, reason = direct, "same", "same", "买/造成本相同"
+			end
+		elseif direct then
+			best, choice = direct, "buy"
+			local dependsOnCycle = topology.cycleDependent[id] == true
+			reasonCode = dependsOnCycle and "unknown_cycle" or "missing_price"
+			reason = dependsOnCycle and "纯链路含未知环；仅本行直购可用" or "仅本行直购可用；纯自制缺价"
+		elseif pure then
+			best, choice, reasonCode, reason = pure, "craft", "craft_only", "仅纯自制路径可用"
+		else
+			choice = "unknown"
+			local dependsOnCycle = topology.cycleDependent[id] == true
+			reasonCode = dependsOnCycle and "unknown_cycle" or "missing_price"
+			reason = dependsOnCycle and "纯链路含未知环" or "缺价"
+		end
+		local downstream = topology.exposure[id] or {}
+		local examples = {}
+		for index = 1, math.min(3, #downstream) do
+			local downstreamID = downstream[index]
+			examples[index] = { item = downstreamID, name = ItemName(downstreamID) }
+		end
+		chain.items[id] = { item = id, name = ItemName(id), direct = direct, pure = pure, best = best,
+			choice = choice, reasonCode = reasonCode, reason = reason, isLeaf = isLeaf,
+			listedQty = ChainQuantity(pm, id), downstreamCount = #downstream, downstream = downstream,
+			downstreamExamples = examples, depth = depths[id], routeCount = #producers,
+			cyclic = topology.cycleDependent[id] or nil, leaves = {} }
+	end
+
+	-- 同物品的已知纯自制路线排名；缺价路线不参与，不用 0 让路线获胜。
+	for _, id in ipairs(topology.nodes) do
+		local producers = topology.producers[id]
+		if #producers >= 2 then
+			local routes = {}
+			for _, edge in ipairs(producers) do
+				local unit = ChainRouteCost(edge, costs)
+				if unit then routes[#routes + 1] = { cost = unit, edge = edge } end
+			end
+			if #routes >= 2 then
+				table.sort(routes, function(a, b)
+					if a.cost == b.cost then return a.edge.index < b.edge.index end
+					return a.cost < b.cost
+				end)
+				local first, second = routes[1], routes[2]
+				chain.items[id].alternatives = {
+					cheapestCost = first.cost, secondCost = second.cost,
+					cheapestProf = first.edge.prof, secondProf = second.edge.prof,
+					cheapestRecipe = first.edge.recipe, secondRecipe = second.edge.recipe,
+					cheapestIndex = first.edge.index, secondIndex = second.edge.index,
+					premiumPct = (second.cost - first.cost) / first.cost * 100,
+					knownRoutes = #routes, allRoutes = #producers,
+				}
+			end
+		end
+	end
+
+	-- 按 depth 顺序展开已选路径；depth 防御检查保证即使数据异常也不会沿环递归。
+	local order = {}
+	for _, id in ipairs(topology.nodes) do if costs[id] ~= nil then order[#order + 1] = id end end
+	table.sort(order, function(a, b)
+		if depths[a] == depths[b] then return a < b end
+		return (depths[a] or math.huge) < (depths[b] or math.huge)
+	end)
+	for _, id in ipairs(order) do
+		if #topology.producers[id] == 0 then
+			chain.requirements[id] = { [id] = 1 }
+		else
+			local edge = selected[id]
+			if edge then
+				local expanded, complete = {}, true
+				for _, pair in ipairs(edge.reags) do
+					local required = chain.requirements[pair[1]]
+					if not required or depths[pair[1]] == nil or depths[id] == nil
+						or depths[pair[1]] >= depths[id] then complete = false; break end
+					for leaf, quantity in pairs(required) do
+						expanded[leaf] = (expanded[leaf] or 0) + quantity * pair[2] / edge.out
+					end
+				end
+				if complete then chain.requirements[id] = expanded end
+			end
+		end
+	end
+	for _, id in ipairs(order) do
+		local required, pure = chain.requirements[id], costs[id]
+		if #topology.producers[id] > 0 and required and pure and pure > 0 then
+			local leaves = {}
+			for leaf, quantity in pairs(required) do
+				local price = ChainPrice(pm, leaf)
+				leaves[#leaves + 1] = { item = leaf, name = ItemName(leaf), quantity = quantity,
+					price = price, listedQty = ChainQuantity(pm, leaf),
+					costSharePct = price and (price * quantity / pure * 100) or nil }
+			end
+			table.sort(leaves, function(a, b)
+				local ac, bc = a.costSharePct or -1, b.costSharePct or -1
+				if ac == bc then return a.item < b.item end
+				return ac > bc
+			end)
+			chain.items[id].leaves = leaves
+		end
+	end
+	return chain
+end
+Chain.Build = BuildChain
+
+function Chain.Get(chain, id)
+	id = tonumber(id)
+	return chain and id and chain.items[id] or nil
+end
+
+function Chain.LeafShares(chain, id, limit)
+	id = tonumber(id)
+	limit = math.max(1, math.floor(tonumber(limit) or 3))
+	if not chain or not id then return {} end
+	local key = id .. ":" .. limit
+	local cached = chain.leafShareCache[key]
+	if cached then return cached end
+	local rows, item = {}, Chain.Get(chain, id)
+	if item and item.isLeaf and item.direct then
+		for _, product in ipairs(chain.topology.exposure[id] or {}) do
+			local required = chain.requirements[product]
+			local quantity, pure = required and required[id], chain.items[product] and chain.items[product].pure or nil
+			if quantity and pure and pure > 0 then
+				rows[#rows + 1] = { item = id, product = product, name = ItemName(product), quantity = quantity,
+					price = item.direct, listedQty = item.listedQty, costSharePct = item.direct * quantity / pure * 100 }
+			end
+		end
+	end
+	table.sort(rows, function(a, b)
+		if a.costSharePct == b.costSharePct then return a.product < b.product end
+		return a.costSharePct > b.costSharePct
+	end)
+	local out = {}
+	for index = 1, math.min(limit, #rows) do out[index] = rows[index] end
+	chain.leafShareCache[key] = out
+	return out
+end
+
+local function ChainInputCost(row, items, field, pm)
+	local total = 0
+	for _, pair in ipairs(row.reags or {}) do
+		local quantity = ChainPositive(pair[2])
+		local item = items[pair[1]]
+		local unit = field == "direct" and ChainPrice(pm, pair[1]) or item and item[field] or nil
+		if not quantity or not unit then return nil end
+		total = total + unit * quantity
+	end
+	return ChainNumber(total)
+end
+
+function Chain.EvaluateRecipe(chain, row, pm)
+	if not chain or type(row) ~= "table" or chain.pm ~= pm or not chain.topology.recipeByRow[row] then
+		return nil
+	end
+	local cached = chain.recipeMetrics[row]
+	if cached then return cached end
+	local one = ChainInputCost(row, chain.items, "direct", pm)
+	local full = ChainInputCost(row, chain.items, "pure", pm)
+	local best = ChainInputCost(row, chain.items, "best", pm)
+	local buyCount, craftCount, unknownCount = 0, 0, 0
+	local hasCycle = false
+	for _, pair in ipairs(row.reags or {}) do
+		local item = chain.items[pair[1]]
+		if not item or not item.best then unknownCount = unknownCount + 1
+		elseif item.choice == "craft" then craftCount = craftCount + 1
+		else buyCount = buyCount + 1 end
+		if item and item.cyclic then hasCycle = true end
+	end
+	local advice, reasonCode
+	if not chain.converged then
+		advice, reasonCode = "纯链路未收敛；只显示可证明的本行直购", "not_converged"
+	elseif not best then
+		advice = hasCycle and "部分材料缺价或含未知环" or "部分材料买/造均缺价"
+		reasonCode = hasCycle and "unknown_cycle" or "missing_price"
+	elseif craftCount > 0 and buyCount > 0 then
+		advice, reasonCode = ("建议混合取得：买 %d 项，自制 %d 项"):format(buyCount, craftCount), "mixed"
+	elseif craftCount > 0 then
+		advice, reasonCode = "建议自制上游：纯自制路径更低或唯一可用", "craft_upstream"
+	else
+		advice, reasonCode = "建议买上游：本行直购不超过纯自制", "buy_upstream"
+	end
+	local reason
+	if one and full then
+		if full > one then reason = "纯自制比一层贵 " .. MoneyStr(full - one) .. "；不要盲目全自制"
+		elseif full < one then reason = "纯自制比一层省 " .. MoneyStr(one - full) .. "；混合仍逐项取低"
+		else reason = "一层与纯自制成本相同" end
+	elseif not full then
+		reason = "纯自制缺价或含未知环；未知不按 0"
+	else
+		reason = "一层材料缺价；纯自制与混合使用可证明路径"
+	end
+	local net, consPrice = Chain.ConservativeNet(pm, row, chain.data)
+	local continuations = {}
+	if full and net then
+		for _, pair in ipairs(row.reags or {}) do
+			local item, quantity = chain.items[pair[1]], ChainPositive(pair[2])
+			if item and not item.isLeaf and item.direct and item.pure and quantity then
+				local directNet = Chain.DirectSaleNet(pm, pair[1], ChainFee(chain.data))
+				if directNet then
+					local continuation = (net - (full - item.pure * quantity)) / quantity
+					continuations[#continuations + 1] = { item = pair[1], name = item.name, quantity = quantity,
+						directNet = directNet, continuationValue = continuation, uplift = continuation - directNet,
+						product = row.item, productName = row.name or ItemName(row.item), staticCandidate = true }
+				end
+			end
+		end
+	end
+	table.sort(continuations, function(a, b)
+		if a.uplift == b.uplift then return a.item < b.item end
+		return a.uplift > b.uplift
+	end)
+	local item = chain.items[row.item]
+	local metric = { item = row.item, oneLayerCost = one, fullChainCost = full, bestAcquisitionCost = best,
+		deltaFullVsOne = one and full and (full - one) or nil,
+		deltaBestVsOne = one and best and (best - one) or nil,
+		conservativeNet = net, conservativePrice = consPrice, advice = advice, reason = reason,
+		reasonCode = reasonCode, buyCount = buyCount, craftCount = craftCount, unknownCount = unknownCount,
+		alternatives = item and item.alternatives or nil, leaves = item and item.leaves or {},
+		continuations = continuations, staticCandidate = true }
+	chain.recipeMetrics[row] = metric
+	return metric
+end
+
+local function GetChain(pm, ah)
+	ah = NormalizeAH(ah) or NormalizeAH(pm and pm.ah) or GetSelectedAH()
+	pm = pm or GetPriceMap(ah)
+	if pm and pm.ah and pm.ah ~= ah then return nil end
+	local data = EnsureData()
+	if not data or not pm then return nil end
+	if cache.chain and cache.chainMap == pm and cache.chainAH == ah and cache.chainData == data then
+		return cache.chain
+	end
+	cache.chain = BuildChain(data, pm, ah)
+	cache.chainMap, cache.chainAH, cache.chainData = pm, ah, data
+	return cache.chain
+end
+ns.GetChain = GetChain
+
+local function PublicChainItem(chain, item)
+	if not item then return nil end
+	local out = {}
+	for key, value in pairs(item) do
+		if key ~= "cyclic" then out[key] = value end
+	end
+	if item.isLeaf then out.leafShares = Chain.LeafShares(chain, item.item, 3) end
+	return out
+end
+
+WB:Expose("chain", function(args)
+	args = type(args) == "table" and args or {}
+	local ah = NormalizeAH(args.ah) or GetSelectedAH()
+	local chain = GetChain(GetPriceMap(ah), ah)
+	if not chain then return { data = false, readOnly = true, ah = ah } end
+	local out = { data = true, readOnly = true, ah = ah, converged = chain.converged,
+		iterations = chain.iterations, nodeCount = chain.nodeCount, recipeCount = chain.recipeCount }
+	local id = tonumber(args.item)
+	if id then
+		out.found = Chain.Get(chain, id) ~= nil
+		out.item = PublicChainItem(chain, Chain.Get(chain, id))
+	end
+	return out
+end, "产业链只读指标：当前/指定拍卖行的直购、纯自制、买/造取低、结构下游、叶子展开、替代路线与叶子成本占比；args: {item, ah}，无写入或游戏操作")
+
 -- 商人套利只使用传入数字，不查询界面、商人或拍卖行，也不写 DB。
 -- 成本为实测单价，未采集时才是 sell×4×折扣；挂价是当前最低价再贴边 1 铜。
 function ns.CalculateVendor(input)
@@ -1103,6 +1665,7 @@ local function EvalAll(pm, ah)
 	ah = NormalizeAH(ah) or mapAH or GetSelectedAH()
 	if not d then return {} end
 	if mapAH and mapAH ~= ah then return {} end
+	local chain = GetChain(pm, ah)
 	local fee = tonumber(d.feeRate) or 0.05
 	local ev = {}
 	local function take(rec, acc)
@@ -1182,6 +1745,7 @@ local function EvalAll(pm, ah)
 		e.trial, e.trialItems, e.lowConfidence, e.consReason = cons.trial, cons.trialItems,
 			cons.lowConfidence, cons.reason
 		e.consStockDays = cons.stockDays
+		e.chain = chain and Chain.EvaluateRecipe(chain, r, pm) or nil
 		ev[#ev + 1] = e
 	end
 	return ev
@@ -1892,6 +2456,47 @@ function ns.ShowRowTooltip(row, e, pm)
 		y = y - 19
 	end
 
+	-- ② 产业链：一层 / 纯自制 / 混合取得共用同一保守出售口径，中间步骤不扣手续费。
+	local chain = pm and GetChain(pm, e.ah) or nil
+	local cm = e.chain or (chain and Chain.EvaluateRecipe(chain, r, pm) or nil)
+	if cm then
+		local function chainMoney(value) return value and MoneyStr(value) or "—" end
+		local function chainLine(text, color)
+			T(CARD_PAD, y, CARD_INNER, fonts.small, color or C_DIM, text)
+			y = y - 18
+		end
+		section("产业链 · 买/造", AH_LABEL[e.ah or GetSelectedAH()] .. " · 静态候选")
+		chainLine("一层成本 " .. chainMoney(cm.oneLayerCost) .. " · 纯自制 " .. chainMoney(cm.fullChainCost))
+		chainLine("混合取得 " .. chainMoney(cm.bestAcquisitionCost) .. " · " .. tostring(cm.advice or "—"),
+			cm.bestAcquisitionCost and SOFT or ORANGE)
+		chainLine("原因：" .. tostring(cm.reason or "—"), C_FAINT)
+		if cm.leaves and #cm.leaves > 0 then
+			chainLine("叶子成本（最便宜纯链 · 前3）", C_HEAD)
+			for index = 1, math.min(3, #cm.leaves) do
+				local leaf = cm.leaves[index]
+				local share = leaf.costSharePct and ("%.1f%%"):format(leaf.costSharePct) or "—"
+				chainLine(("%s ×%.3f · 占比 %s · 在售 %s"):format(leaf.name or ItemName(leaf.item),
+					leaf.quantity or 0, share, tostring(leaf.listedQty or "—")))
+			end
+		end
+		if cm.alternatives then
+			local alt = cm.alternatives
+			chainLine(("替代路线：%s %s · 成本 %s"):format(alt.cheapestProf or "?",
+				alt.cheapestRecipe or "?", chainMoney(alt.cheapestCost)), C_DIM)
+			chainLine(("次便宜：%s %s · 成本 %s · 溢价 %.1f%%"):format(alt.secondProf or "?",
+				alt.secondRecipe or "?", chainMoney(alt.secondCost), alt.premiumPct or 0), C_DIM)
+		end
+		for index = 1, math.min(2, #(cm.continuations or {})) do
+			local value = cm.continuations[index]
+			chainLine(("%s：直卖 %s → 继续制造 %s · 差 %s"):format(value.name or ItemName(value.item),
+				chainMoney(value.directNet), chainMoney(value.continuationValue), chainMoney(value.uplift)),
+				value.uplift and value.uplift >= 0 and SOFT or ORANGE)
+		end
+		if #(cm.continuations or {}) > 0 then
+			chainLine("继续制造为整配方摊派的静态候选，非成交承诺；未计制作时间/冷却/配方是否已学。", C_FAINT)
+		end
+	end
+
 	-- ② 活跃 / 库存天 条形
 	if not e.bad then
 		local drew = 0
@@ -2340,7 +2945,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.12.0"
+local WINDOW_VER = "0.13.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -3376,6 +3981,10 @@ function ns.OnScanData(pm)
 	cache.priceMapAH = pm.ah
 	cache.evalMap = nil
 	cache.eval = nil
+	cache.chain = nil
+	cache.chainMap = nil
+	cache.chainAH = nil
+	cache.chainData = nil
 	RecordHistory(pm, pm.ah)
 	ns._pm = pm
 	if ns.window and ns.window:IsShown() then ns.ScheduleRender(0.4) end
