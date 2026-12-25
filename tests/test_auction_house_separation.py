@@ -13,6 +13,7 @@ LUA_PATH = os.path.join(ROOT, "AddOns", "WuxianCraft", "WuxianCraft.lua")
 
 STUBS = r"""
 exposes = {}
+rawequalRef = function(a, b) return rawequal(a, b) end
 local function object()
     local o = { _shown = false, _text = "", _scripts = {} }
     function o:SetSize(w, h) self._w, self._h = w, h end
@@ -257,6 +258,111 @@ class AuctionHouseLuaTests(unittest.TestCase):
         self.assertEqual(self.lua.globals().scanStarts, 1)
         pending = self.ns.scanPending
         self.assertEqual(pending["ah"], "neutral")
+
+    def test_terminal_scan_states_clear_pending_before_a_new_house_scan(self):
+        self.lua.execute('''
+            WuxianCraftDB = {}
+            scanState = { status = "ready" }
+            DF_NS = { ProfAuctionScanner = {
+                FullScanStatus = function() return scanState end,
+                GetAuctionQuote = function() return nil, nil, nil, false, nil end,
+            } }
+            GetZoneText = function() return "奥格瑞玛" end
+            GetRealZoneText = function() return "奥格瑞玛" end
+        ''')
+        terminals = ("failed", "cancelled", "noresponse", "unavailable", "incomplete", "unverified", "ready")
+        for index, terminal in enumerate(terminals):
+            with self.subTest(terminal=terminal):
+                self.ns.scanPending = None
+                self.lua.execute("WuxianCraftDB = {}")
+                self.lua.execute('GetZoneText = function() return "奥格瑞玛" end')
+                self.lua.globals().scanState = self.lua.table(status="scanning", startedAt=1000 + index)
+                self.ns.OnScannerChanged(None, "scan-status")
+                self.assertEqual(self.ns.scanPending["ah"], "horde")
+                self.lua.globals().scanState = self.lua.table(status=terminal)
+                self.ns.OnScannerChanged(None, "scan-status")
+                self.assertIsNone(self.ns.scanPending)
+                self.assertEqual(self.ns.GetDB()["syncStatus"]["horde"]["reason"], terminal)
+
+                self.lua.execute('GetZoneText = function() return "加基森" end')
+                self.lua.globals().scanState = self.lua.table(status="scanning", startedAt=2000 + index)
+                self.ns.OnScannerChanged(None, "scan-status")
+                self.assertEqual(self.ns.scanPending["ah"], "neutral")
+                observed_at = 3000 + index
+                self.lua.globals().scanState = self.lua.table(status="complete", observedAt=observed_at)
+                self.ns.OnScannerChanged(None, "scan-status")
+                self.assertIsNone(self.ns.scanPending)
+                self.assertEqual(self.ns.GetDB()["scanTags"][str(observed_at)]["ah"], "neutral")
+
+    def test_late_replicate_with_old_complete_does_not_arm_or_retag(self):
+        self.lua.execute('''
+            WuxianCraftDB = {}
+            scanState = { status = "scanning", startedAt = 4100 }
+            DF_NS = { ProfAuctionScanner = {
+                FullScanStatus = function() return scanState end,
+                GetAuctionQuote = function() return nil, nil, nil, false, nil end,
+            } }
+            GetZoneText = function() return "奥格瑞玛" end
+            GetRealZoneText = function() return "奥格瑞玛" end
+        ''')
+        self.ns.OnScannerChanged(None, "scan-status")
+        self.lua.globals().scanState = self.lua.table(status="complete", observedAt=4200)
+        self.ns.OnScannerChanged(None, "scan-status")
+        self.assertIsNone(self.ns.scanPending)
+        original = self.ns.GetDB()["scanTags"]["4200"]
+        self.assertEqual(original["ah"], "horde")
+
+        # 玩家已经走到中立拍卖行，迟到的复制事件才到：扫描器状态仍是上一次的 complete。
+        self.lua.execute('''
+            GetZoneText = function() return "加基森" end
+            GetRealZoneText = function() return "加基森" end
+        ''')
+        on_event = self.ns.events["GetScript"](self.ns.events, "OnEvent")
+        on_event(None, "REPLICATE_ITEM_LIST_UPDATE")
+        self.assertIsNone(self.ns.scanPending)
+        self.ns.OnScannerChanged(None, "scan-status")
+        self.assertIsNone(self.ns.scanPending)
+        self.assertTrue(self.lua.globals().rawequalRef(self.ns.GetDB()["scanTags"]["4200"], original))
+        self.assertEqual(self.ns.GetDB()["scanTags"]["4200"]["ah"], "horde")
+        self.assertIsNone(self.ns.GetDB()["syncStatus"]["neutral"])
+        self.assertEqual(self.ns.GetDB()["syncStatus"]["horde"]["reason"], "complete")
+
+    def test_new_started_at_replaces_stale_pending_and_auto_pending_is_retained(self):
+        self.lua.execute('''
+            WuxianCraftDB = {}
+            AuctionHouseFrame = { IsShown = function() return true end }
+            scanState = { status = "ready" }
+            DF_NS = { ProfAuctionScanner = {
+                CanStartScan = function() return true end,
+                StartScan = function() return true end,
+                FullScanStatus = function() return scanState end,
+                GetAuctionQuote = function() return nil, nil, nil, false, nil end,
+            } }
+            GetZoneText = function() return "奥格瑞玛" end
+            GetRealZoneText = function() return "奥格瑞玛" end
+        ''')
+        self.lua.globals().result = self.lua.table(self.ns.AutoSyncNow(False))
+        started = self.lua.globals().result[1]
+        self.assertTrue(started)
+        automatic = self.ns.scanPending
+        self.assertIsNone(automatic["startedAt"])
+        self.lua.globals().scanState = self.lua.table(status="scanning", startedAt=5100)
+        self.ns.OnScannerChanged(None, "scan-status")
+        self.assertTrue(self.lua.globals().rawequalRef(self.ns.scanPending, automatic))
+        self.assertEqual(automatic["startedAt"], 5100)
+        self.assertEqual(automatic["origin"], "auto")
+
+        self.lua.execute('GetZoneText = function() return "加基森" end')
+        self.lua.globals().scanState = self.lua.table(status="scanning", startedAt=5200)
+        self.ns.OnScannerChanged(None, "scan-status")
+        replacement = self.ns.scanPending
+        self.assertFalse(self.lua.globals().rawequalRef(replacement, automatic))
+        self.assertEqual((replacement["ah"], replacement["startedAt"], replacement["origin"]),
+                         ("neutral", 5200, "external"))
+        self.lua.globals().scanState = self.lua.table(status="complete", observedAt=5300)
+        self.ns.OnScannerChanged(None, "scan-status")
+        self.assertEqual(self.ns.GetDB()["scanTags"]["5300"]["ah"], "neutral")
+        self.assertIsNone(self.ns.scanPending)
 
 
 if __name__ == "__main__":

@@ -3239,27 +3239,62 @@ local function SetSyncStatus(ah, ok, reason)
 	status[ah] = { ok = ok and true or false, reason = reason or "", at = time() }
 end
 
--- 外部扫描器触发扫描时也要建立上下文；完成时只按扫描当时的物理拍卖行打标签。
-local function RememberScanContext(origin)
-	if ns.scanPending then return end
+local function ReadScanStatus()
+	local S = GetScanner()
+	if not S or type(S.FullScanStatus) ~= "function" then return nil end
+	local ok, status = pcall(S.FullScanStatus)
+	return ok and type(status) == "table" and status or nil
+end
+
+local function ClearScanPending(reason)
+	local pending = ns.scanPending
+	if not pending then return false end
+	ns.scanPending = nil
+	SetSyncStatus(pending.ah, false, reason or "cancelled")
+	return true
+end
+ns.ClearScanPending = ClearScanPending
+
+-- startedAt 只采用扫描器的代次时间；AutoSync 的本地请求时间另存 requestedAt。
+-- 同一 pending 首次收到 scanning 时补记 startedAt；代次改变则放弃旧上下文并按当前位置重建。
+local function RememberScanContext(origin, startedAt)
+	startedAt = tonumber(startedAt)
+	local pending = ns.scanPending
+	if pending then
+		if not startedAt or pending.startedAt == startedAt then return pending end
+		if not pending.startedAt then
+			pending.startedAt = startedAt
+			return pending
+		end
+		ns.scanPending = nil
+	end
 	local info = ns.RefreshAuctionHouseIdentity(false)
-	if not info.ah then return end
-	ns.scanPending = { ah = info.ah, origin = origin or "external", startedAt = time(),
-		source = info.source, detail = info.detail }
+	if not info.ah then return nil end
+	ns.scanPending = { ah = info.ah, origin = origin or "external", startedAt = startedAt,
+		requestedAt = time(), source = info.source, detail = info.detail }
+	return ns.scanPending
 end
 ns.RememberScanContext = RememberScanContext
 
-local function TagPendingScanIfComplete()
+local function TagPendingScanIfComplete(status)
 	local pending = ns.scanPending
-	local S = GetScanner()
-	if not pending or not S or type(S.FullScanStatus) ~= "function" then return false end
-	local ok, status = pcall(S.FullScanStatus)
-	if not ok or type(status) ~= "table" or status.status ~= "complete" then return false end
+	if not pending then return false end
+	status = status or ReadScanStatus()
+	if type(status) ~= "table" or status.status ~= "complete" then return false end
 	local observedAt = tonumber(status.observedAt)
-	if not observedAt then return false end
+	if not observedAt then
+		-- 完成却没有可归属的快照时间：本次上下文作废并记录原因，绝不猜测。
+		ClearScanPending("missing_observed_at")
+		return false
+	end
+	-- complete 不带代次时间：快照早于本次扫描的起点就说明它是旧完成，不是本次扫描的结果。
+	-- 保留 pending 等真正的完成通知，绝不给旧 observedAt 打标签。
+	local floor = tonumber(pending.startedAt) or tonumber(pending.requestedAt)
+	if floor and observedAt < floor then return false end
+	-- 先清 pending：一次完成通知只结算一次，之后重复的 complete 一律忽略。
+	ns.scanPending = nil
 	local tagged = ns.TagScanSnapshot(observedAt, pending.ah, pending.origin)
 	SetSyncStatus(pending.ah, tagged, tagged and "complete" or "tag_conflict")
-	ns.scanPending = nil
 	return tagged
 end
 ns.TagPendingScanIfComplete = TagPendingScanIfComplete
@@ -3290,7 +3325,7 @@ function ns.AutoSyncNow(manual)
 		end
 	end
 	-- 在调用前建立上下文：扫描器可能同步通知状态变化；失败/拒绝则立即撤回。
-	local pending = { ah = physical, origin = manual and "manual" or "auto", startedAt = time(),
+	local pending = { ah = physical, origin = manual and "manual" or "auto", requestedAt = time(),
 		source = info.source, detail = info.detail }
 	ns.scanPending = pending
 	local ok, res = pcall(S.StartScan)
@@ -3363,17 +3398,19 @@ function ns.ScheduleScanData(delay)
 end
 
 function ns.OnScannerChanged(id, reason)
-	local S = GetScanner()
-	local status
-	if S and type(S.FullScanStatus) == "function" then
-		local ok, value = pcall(S.FullScanStatus)
-		if ok then status = value end
-	end
+	local status = ReadScanStatus()
 	if type(status) == "table" then
-		if status.status == "scanning" or status.status == "processing" then
-			RememberScanContext("external")
-		elseif status.status == "complete" then
-			TagPendingScanIfComplete()
+		local name = status.status
+		if name == "scanning" or name == "processing" then
+			-- 只有扫描器确实在进行中才建立上下文；代次（startedAt）变了就按当前位置重建，
+			-- 否则残留的旧 pending 会把下一次扫描记到上一家拍卖行。
+			RememberScanContext("external", status.startedAt)
+		elseif name == "complete" then
+			TagPendingScanIfComplete(status)
+		else
+			-- failed / cancelled / noresponse / unavailable / incomplete / unverified / ready：
+			-- 本次扫描已终结，撤回上下文并记录原因，等下一次扫描重新识别拍卖行。
+			ClearScanPending(tostring(name or "unknown"))
 		end
 	end
 	ns.ScheduleScanData()
@@ -3862,6 +3899,8 @@ events:SetScript("OnEvent", function(_, event, arg1)
 		GameTooltip:Hide()
 		StopAutoTicker()
 		CancelAutoSync()
+		-- 防御性撤回：拍卖行关了，本次扫描上下文不再可信，别留给下一次扫描。
+		ClearScanPending("ah_closed")
 		ns.ScheduleRender(0.5)
 	elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "COMMODITY_SEARCH_RESULTS_ADDED" then
 		if type(arg1) == "number" and ns.tracked and ns.tracked[arg1] then
@@ -3882,8 +3921,14 @@ events:SetScript("OnEvent", function(_, event, arg1)
 			Print("商人只读采集未完成：" .. tostring(result.reason))
 		end
 	elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
-		-- 玩家/外部插件触发的整服复制：先记下当时的物理拍卖行，完成时才打标签。
-		RememberScanContext("replicate")
+		-- 只有扫描器确实处于 scanning/processing 时才记下当时的物理拍卖行；
+		-- 迟到的复制事件（状态仍是旧 complete/ready/终态）绝不新 armed pending，
+		-- 否则随后的旧 complete 通知会把旧 observedAt 当成本次完成重新打标签。
+		local status = ReadScanStatus()
+		local name = type(status) == "table" and status.status or nil
+		if name == "scanning" or name == "processing" then
+			RememberScanContext("replicate", status.startedAt)
+		end
 		InvalidatePrices()
 		ns.ScheduleRender(2.0)
 	end
