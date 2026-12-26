@@ -110,7 +110,8 @@ function Inventory.CollectRequiredReagents(schematic)
 	for _, slot in ipairs(slots) do
 		if type(slot) ~= "table" then
 			result.skippedInvalid = result.skippedInvalid + 1
-		elseif slot.optional == true or (basic ~= nil and slot.reagentType ~= nil and slot.reagentType ~= basic) then
+		elseif slot.required == false or slot.optional == true
+			or (basic ~= nil and slot.reagentType ~= nil and slot.reagentType ~= basic) then
 			result.skippedOptional = result.skippedOptional + 1
 		else
 			local choices = type(slot.reagents) == "table" and slot.reagents or {}

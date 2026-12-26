@@ -226,6 +226,31 @@ class InventoryLinkageTests(unittest.TestCase):
         self.assertEqual(result["skippedMultiple"], 2)
         self.assertEqual(result["skippedInvalid"], 1)
 
+    def test_recipe_reagent_parser_honors_explicit_required_flag_and_basic_type(self):
+        self.lua.execute("Enum = { CraftingReagentType = { Basic = 1 } }")
+        schematic = self.lua.eval(r"""{
+            reagentSlotSchematics = {
+                { required = false, reagentType = 1, quantityRequired = 1,
+                  reagents = { { itemID = 7006 } } },
+                { required = true, reagentType = 1, quantityRequired = 3,
+                  reagents = { { itemID = 7007 } } },
+                { required = true, reagentType = 2, quantityRequired = 1,
+                  reagents = { { itemID = 7008 } } },
+                { required = true, reagentType = 1, quantityRequired = 1,
+                  reagents = { { itemID = 7009 }, { itemID = 7010 } } },
+                { required = true, reagentType = 1, quantityRequired = 1, reagents = {} },
+                { required = true, reagentType = 1, quantityRequired = 0,
+                  reagents = { { itemID = 7011 } } },
+            }
+        }""")
+        result = self.ns.Inventory.CollectRequiredReagents(schematic)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][1]["itemID"], 7007)
+        self.assertEqual(result["items"][1]["quantity"], 3)
+        self.assertEqual(result["skippedOptional"], 2)
+        self.assertEqual(result["skippedMultiple"], 2)
+        self.assertEqual(result["skippedInvalid"], 1)
+
     def make_professions_frame(self):
         self.lua.execute(r"""
             currentRecipeID = 4321
