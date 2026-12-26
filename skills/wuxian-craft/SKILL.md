@@ -2,6 +2,16 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 采购与制作自动记账（0.15.0，Issue #31，基于 0.14.0）
+
+- **Journalator 自动入库**：保留原「导入 Journalator」按钮只导入已关注物品的手动口径；新增的 `SyncJournalatorPurchases` 自动路径允许未关注的新 buyer 物品入库并自动关注。只读 `Journalator.State.Logs.Invoices`（必要时沿用只读 `Archiving.GetRange`），从 `itemLink` 取 itemID，`count/value` 为整批数量/总铜价，`unitCost=floor(value/count+0.5)`，`time` 沿用邮件处理时间并标 `timeSource="mail_processed"`，永不修改 Journalator 表/文件。
+- **回填、增量与归属**：`ADDON_LOADED`（WuxianCraft/Journalator）、`PLAYER_LOGIN`、`PLAYER_ENTERING_WORLD`、`MAIL_INBOX_UPDATE`、`MAIL_CLOSED`、`AUCTION_HOUSE_CLOSED` 后只安排一次可取消的 0.5 秒尾随去抖同步；没有 `NewTicker`/`OnUpdate` 轮询，不开面板。同步只入当前角色/服务器且要求 buyer source 中有角色证据，缺角色或角色不符跳过；本客户端 `GetRealmName/GetNormalizedRealmName` 可能为空，因此角色归属用 `UnitName` 第一/第二返回值组合出 Journalator 的 `角色 服务器`（例如 `盲眼 萨法`，空格/连字符归一化），realm 域优先对比当前 `Journalator.State.Source.realm`（如实测的 `PvE`），空值不伪造归属。去重继续使用 `imported[key]=lotID` 和现有 `角色:服务器:time:itemID:count:value` 键；同批重扫不重复建 lot，已导入的旧物品也不会因自动同步反复重新关注。
+- **制作完成事件**：客户端手册已确认 `TRADE_SKILL_CRAFT_BEGIN(recipeSpellID)` 与 `TRADE_SKILL_ITEM_CRAFTED_RESULT(data)` 可用。begin 时只读 `C_TradeSkillUI.GetRecipeSchematic(recipeID,false)` 并缓存当前配方；result 的 `itemID/quantity` 是实际产出，保存 `itemGUID/operationID/isCrit/bonusCraft/multicraft` 和 `outputExact=true`，不拿默认配方产量冒充实际产量。无 begin 时只读当前已打开配方面板回退；`TRADE_SKILL_CLOSE` 清缓存。连续制作按每个 result 分别处理，`recipeID+operationID+itemGUID+itemID+quantity` 有完整证据时去重。
+- **必需材料与原子 FIFO**：沿用 `CollectRequiredReagents`，只处理必需、Basic、唯一选择槽位；可选材料跳过，多选/无效必需槽位跳过并把产出标成成本不完整。相同 itemID 跨槽位先合并总需求，再检查所有材料已关注且 FIFO 数量足够，最后统一提交扣料；任何材料缺量、未关注、无配方/读配方失败、产出 itemID/quantity 无效都跳过本次入账，不扣其他材料、不把 lot 扣成负数，库存状态区显示原因。
+- **消耗和产出归档**：每种材料写 `craft_consume` 流水（含逐 lot FIFO 分配、已知成本/完整性）并减少 `remaining/remainingCost`；产物自动关注并新增 `source="crafted"` lot，写 `craft_output` 流水。成本完整时 lot 成本等于本次全部必需材料成本，总产量按 result 实际数量，不把暴击/多产再乘一次成本；任一批次成本未知或必需槽位被跳过时，产物的成本保持 `nil`，`knownConsumedCost` 和各项 skipped 计数留下保守证据，未知不按 0。库存现有估值/做实次数/低可信口径继续复用，打开库存页时由现有调度重绘。
+- **兼容与安全**：`inventory.version` 仍为 1，旧 `watch/lots/entries/imported/nextLot/nextEntry` 存档原样可用；手工采购、盘点、手动关注/取消、0.14.0 浏览刷新及外部面板自有按钮全部保留。新增路径没有 hook、聊天发送、贸易/邮件动作、自动制作/购买/出售、保护 API 或定时轮询；不修改 Auctionator/Journalator/暴雪/平台插件。
+- **离线回归与实机边界**：`tests/test_inventory_auto_accounting.py` 覆盖真实 Journalator 字段模型、首次回填/增量/重复/角色与服务器过滤、自动关注、旧存档、事件去抖、FIFO/多槽聚合、多件与连续制作、重复 result、暴击字段、缺料/未关注/无效配方原子跳过、未知成本和静态安全。真实游戏仅只读确认了 Journalator 0.173 数据/事件 API 手册；没有同步游戏 AddOns、没有从工具发起制作或点击面板，实际 backfill 的数量与显示、真实制作事件时序、完整重启后的无 Lua 报错/无 FORBIDDEN 仍需玩家验证。协调者同步后需完整重启游戏（toc/文件版本更新），让 Journalator 采购邮件正常生成记录，再手工制作一次并检查原料与产物。
+
 ## 库存联动与浏览结果实时刷新（0.14.0，Issue #29，基于 0.13.1）
 
 - **浏览品类只读刷新**：`AUCTION_HOUSE_BROWSE_RESULTS_UPDATED` 在事件内只读 `C_AuctionHouse.GetBrowseResults()`，`AUCTION_HOUSE_BROWSE_RESULTS_ADDED` 直接消费事件载荷；仅接受正整数 `itemKey.itemID`、`minPrice>0`、非负整数 `totalQuantity` 且已追踪的物品，以 `PhysicalAH()` 归属调用 `RecordLive(id,minPrice,totalQuantity,nil,physicalAH)`。浏览结果没有可信次低价，`p2` 固定为 nil；不写手动查看桶、不写扫描标签、不借 Auctionator 本地价格。
@@ -217,7 +227,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua`；版本 0.14.0（`WINDOW_VER="0.14.0"`、`Inventory.lua` 的 `UI_VER="0.14.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存」三模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua`；版本 0.15.0（`WINDOW_VER="0.15.0"`、`Inventory.lua` 的 `UI_VER="0.15.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存」三模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；

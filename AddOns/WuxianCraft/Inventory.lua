@@ -1,7 +1,7 @@
--- 无限千金（WuxianCraft）0.14.0：原料库存 + 拍卖行/专业面板显式关注按钮 + 新增关注原料价格追踪
+-- 无限千金（WuxianCraft）0.15.0：Journalator 采购自动入库 + 制作完成 FIFO 扣料与实际产出归档
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
--- Journalator 是可选只读来源：只有玩家点击「导入 Journalator」才会读取其已加载发票。
+-- Journalator 是可选只读来源：登录/邮箱等事件自动同步，原「导入 Journalator」手动按钮保留。
 local addonName, ns = ...
 local WB = ns.WB or {
 	Expose = function() end,
@@ -14,7 +14,7 @@ local DEFAULT_ITEM = 13468
 local TARGET_RATE = 0.10
 local AH_VALID = { horde = true, alliance = true, neutral = true }
 local AH_LABEL = { horde = "部落", alliance = "联盟", neutral = "中立", unknown = "未知" }
-local SOURCE_LABEL = { manual = "手工", journalator = "Journalator", opening = "期初/盘点" }
+local SOURCE_LABEL = { manual = "手工", journalator = "Journalator", opening = "期初/盘点", crafted = "制作" }
 local TARGET_RATE_TEXT = "目标净利率=保守净收入的10%"
 
 local function Trim(value)
@@ -141,22 +141,25 @@ end
 
 -- ============================ 角色隔离存档 ============================
 local function CharacterIdentity()
-	local character, realm, guid
+	local character, realm, unitRealm, guid
 	if type(UnitGUID) == "function" then
 		local ok, value = pcall(UnitGUID, "player")
 		if ok then guid = Readable(value) end
 	end
 	if type(UnitName) == "function" then
-		local ok, value = pcall(UnitName, "player")
-		if ok then character = Readable(value) end
+		local ok, value, server = pcall(UnitName, "player")
+		if ok then character, unitRealm = Readable(value), Readable(server) end
 	end
 	if type(GetRealmName) == "function" then
 		local ok, value = pcall(GetRealmName)
 		if ok then realm = Readable(value) end
 	end
 	character = character or "unknown-character"
+	-- 本客户端 GetRealmName 为空，但 UnitName 第二返回值有服务器；Journalator 角色名用空格连接。
+	if unitRealm then character = character .. " " .. unitRealm end
 	realm = realm or "unknown-realm"
-	return { key = guid or (character .. "-" .. realm), guid = guid, character = character, realm = realm }
+	return { key = guid or (character .. "-" .. realm), guid = guid, character = character, realm = realm,
+		unitRealm = unitRealm }
 end
 
 local function RecoverValue(db, field, value)
@@ -444,7 +447,7 @@ end
 function ns.AddInventoryLot(itemID, quantity, unitCost, totalCost, source, ah, evidence, dedupeKey, lotTime)
 	itemID = Inventory.ParseItemID(itemID)
 	quantity = Inventory.ParseQuantity(quantity)
-	source = (source == "journalator" or source == "opening") and source or "manual"
+	source = (source == "journalator" or source == "opening" or source == "crafted") and source or "manual"
 	if not itemID then return nil, "invalid_item" end
 	if not quantity then return nil, "invalid_quantity" end
 	unitCost = FiniteNumber(unitCost)
@@ -456,7 +459,7 @@ function ns.AddInventoryLot(itemID, quantity, unitCost, totalCost, source, ah, e
 		if not IsInteger(totalCost) or totalCost <= 0 then return nil, "invalid_total_cost" end
 		if unitCost ~= nil and (not IsInteger(unitCost) or unitCost <= 0) then return nil, "invalid_unit_cost" end
 		if unitCost == nil then unitCost = math.floor(totalCost / quantity + 0.5) end
-	elseif source ~= "opening" then
+	elseif source ~= "opening" and source ~= "crafted" then
 		return nil, "missing_cost"
 	end
 	local char = ns.GetInventoryChar()
@@ -467,13 +470,19 @@ function ns.AddInventoryLot(itemID, quantity, unitCost, totalCost, source, ah, e
 		unitCost = unitCost, totalCost = totalCost, remainingCost = totalCost, time = acquiredAt,
 		source = source, ah = NormalizeAH(ah) or "unknown", evidence = CopyTable(evidence),
 		dedupeKey = dedupeKey,
-		timeSource = source == "journalator" and "mail_processed" or nil,
+		timeSource = source == "journalator" and "mail_processed"
+			or source == "crafted" and "craft_result" or nil,
 	}
 	char.lots[#char.lots + 1] = lot
 	if dedupeKey then char.imported[dedupeKey] = lot.id end
-	AddEntry(char, { type = source == "opening" and "opening" or "purchase", lotID = lot.id,
+	local entryType = source == "opening" and "opening" or source == "crafted" and "craft_output" or "purchase"
+	AddEntry(char, { type = entryType, lotID = lot.id,
 		itemID = itemID, quantity = quantity, unitCost = unitCost, totalCost = totalCost,
-		source = source, ah = lot.ah, time = lot.time, dedupeKey = dedupeKey, evidence = lot.evidence })
+		source = source, ah = lot.ah, time = lot.time, dedupeKey = dedupeKey,
+		craftOperationID = FiniteNumber(lot.evidence.operationID),
+		costComplete = lot.evidence.costComplete,
+		knownCost = FiniteNumber(lot.evidence.knownConsumedCost),
+		evidence = lot.evidence })
 	return lot
 end
 
@@ -759,6 +768,10 @@ local function NormalizeName(value)
 	return Trim(value):lower()
 end
 
+local function NormalizeCharacter(value)
+	return (NormalizeName(value):gsub("[-%s]+", " "))
+end
+
 function Inventory.MapInvoices(invoices, watched, existing, context)
 	context = type(context) == "table" and context or {}
 	existing = type(existing) == "table" and existing or {}
@@ -782,20 +795,22 @@ function Inventory.MapInvoices(invoices, watched, existing, context)
 				end
 				if #matches == 1 then id = matches[1] end
 			end
-			if not id or not watched[id] then
+			if not id or (not watched[id] and context.autoWatch ~= true) then
 				result.ignored = result.ignored + 1
 			else
 				local count = FiniteNumber(invoice.count)
 				local value = FiniteNumber(invoice.value)
 				local at = FiniteNumber(invoice.time)
 				local source = type(invoice.source) == "table" and invoice.source or {}
-				local character = Readable(source.character or source.characterName or source.name) or context.character
+				local character = Readable(source.character or source.characterName or source.name)
+				if context.autoWatch ~= true then character = character or context.character end
 				local realm = Readable(source.realm) or context.realm
 				local reason
-				if not count or not IsInteger(count) or count <= 0 then reason = "invalid_count"
+				if context.autoWatch == true and not character then reason = "missing_character"
+				elseif not count or not IsInteger(count) or count <= 0 then reason = "invalid_count"
 				elseif not value or not IsInteger(value) or value <= 0 then reason = "invalid_value"
 				elseif not at or not IsInteger(at) or at <= 0 then reason = "invalid_time"
-				elseif context.character and character and NormalizeName(character) ~= NormalizeName(context.character) then
+				elseif context.character and character and NormalizeCharacter(character) ~= NormalizeCharacter(context.character) then
 					reason = "other_character"
 				elseif context.realm and realm and NormalizeName(realm) ~= NormalizeName(context.realm) then
 					reason = "other_realm"
@@ -839,22 +854,47 @@ local function ReadJournalatorInvoices()
 	return nil, "invoices_unavailable"
 end
 
-function ns.ImportJournalator()
+local function ImportJournalator(autoWatch, trigger)
 	local invoices, source = ReadJournalatorInvoices()
-	if not invoices then return { ok = false, reason = source or "unavailable", added = 0, duplicates = 0, skipped = 0 } end
-	if #invoices == 0 then return { ok = false, reason = "no_records", added = 0, duplicates = 0, skipped = 0 } end
+	if not invoices then return { ok = false, reason = source or "unavailable", added = 0, watched = 0,
+		duplicates = 0, skipped = 0 } end
+	if #invoices == 0 then return { ok = false, reason = "no_records", added = 0, watched = 0,
+		duplicates = 0, skipped = 0 } end
 	local char = ns.GetInventoryChar()
 	local watched = {}
 	for _, entry in ipairs(char.watch) do watched[entry.itemID] = ItemMetadata(entry.itemID).name end
-	local mapped = Inventory.MapInvoices(invoices, watched, char.imported, char.identity)
-	local added = 0
+	local context = CopyTable(char.identity)
+	-- Journalator 的 realm 是 PvE/PvP 等记录域，可能不同于 UnitName 的具体服务器名。
+	local journalatorSource = rawget(_G, "Journalator")
+	journalatorSource = journalatorSource and journalatorSource.State and journalatorSource.State.Source or nil
+	local journalatorRealm = type(journalatorSource) == "table" and Readable(journalatorSource.realm) or nil
+	if journalatorRealm then context.realm = journalatorRealm end
+	context.autoWatch = autoWatch == true
+	context.autoWatch = autoWatch == true
+	local mapped = Inventory.MapInvoices(invoices, watched, char.imported, context)
+	local added, watchedAdded = 0, 0
 	for _, candidate in ipairs(mapped.candidates) do
+		candidate.evidence.trigger = trigger
 		local lot = ns.AddInventoryLot(candidate.itemID, candidate.quantity, candidate.unitCost,
 			candidate.totalCost, "journalator", "unknown", candidate.evidence, candidate.dedupeKey, candidate.time)
-		if lot then added = added + 1 end
+		if lot then
+			added = added + 1
+			if autoWatch and ns.AddInventoryWatch(candidate.itemID) then watchedAdded = watchedAdded + 1 end
+		end
 	end
-	return { ok = true, source = source, scanned = mapped.total, added = added,
-		duplicates = #mapped.duplicates, skipped = #mapped.skipped, skippedReasons = mapped.skipped }
+	return { ok = true, source = source, scanned = mapped.total, added = added, watched = watchedAdded,
+		ignored = mapped.ignored, duplicates = #mapped.duplicates, skipped = #mapped.skipped,
+		skippedReasons = mapped.skipped }
+end
+
+-- 手动按钮保持原口径：只导入玩家已关注的物品。
+function ns.ImportJournalator()
+	return ImportJournalator(false, "manual_button")
+end
+
+-- 自动回填/增量同步允许新物品进入台账，再自动关注；重复记录不会重置玩家的移除关注操作。
+function ns.SyncJournalatorPurchases(trigger)
+	return ImportJournalator(true, trigger or "event")
 end
 
 -- ============================ 只读报告 ============================
@@ -958,7 +998,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.14.0"
+local UI_VER = "0.15.0"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 130 },
@@ -1240,8 +1280,7 @@ function ns.MakeInventoryUI(w)
 	w.inventoryStatus:SetWidth(378)
 	w.inventoryStatus:SetJustifyH("LEFT")
 	w.inventoryStatus:SetTextColor(0.82, 0.82, 0.82)
-	SetStatus("手工台账可用；导入需玩家点击")
-
+	SetStatus("采购自动同步与制作自动归档已启用；手工台账可用")
 	Label("数量", 14, -83, 30)
 	Input("quantity", 46, -80, 48)
 	Label("单价", 102, -83, 30)
@@ -1461,11 +1500,187 @@ local function EnsureProfessionWatchButton()
 end
 ns.EnsureProfessionWatchButton = EnsureProfessionWatchButton
 
+-- ============================ 制作完成自动归档 ============================
+local function FinishCraft(result)
+	ns.inventoryLastCraftResult = result
+	return result
+end
+
+local function BeginCraft(recipeID)
+	recipeID = FiniteNumber(recipeID)
+	if not recipeID or not IsInteger(recipeID) or recipeID <= 0 then
+		ns.inventoryCraft = { error = "invalid_recipe" }
+		return false, "invalid_recipe"
+	end
+	local api = rawget(_G, "C_TradeSkillUI")
+	if type(api) ~= "table" or type(api.GetRecipeSchematic) ~= "function" then
+		ns.inventoryCraft = { recipeID = recipeID, error = "api_unavailable" }
+		return false, "api_unavailable"
+	end
+	local ok, schematic = pcall(api.GetRecipeSchematic, recipeID, false)
+	if not ok or type(schematic) ~= "table" then
+		ns.inventoryCraft = { recipeID = recipeID, error = "read_failed" }
+		return false, "read_failed"
+	end
+	ns.inventoryCraft = { recipeID = recipeID, required = Inventory.CollectRequiredReagents(schematic) }
+	return true
+end
+
+local function WatchedItem(char, itemID)
+	for _, entry in ipairs(char.watch or {}) do
+		if entry.itemID == itemID then return true end
+	end
+	return false
+end
+
+local function CraftDedupeKey(data, recipeID, itemID, quantity)
+	local operationID = FiniteNumber(data.operationID)
+	local itemGUID = Readable(data.itemGUID)
+	if not operationID or not IsInteger(operationID) or operationID <= 0 or not itemGUID then return nil end
+	return table.concat({ "craft", tostring(recipeID), tostring(operationID), tostring(itemGUID),
+		tostring(itemID), tostring(quantity) }, ":")
+end
+
+local function RecordCraftResult(data)
+	if type(data) ~= "table" then return FinishCraft({ ok = false, reason = "invalid_result" }) end
+	local itemID = Inventory.ParseItemID(data.itemID or data.hyperlink)
+	local quantity = Inventory.ParseQuantity(data.quantity)
+	if not itemID then return FinishCraft({ ok = false, reason = "invalid_item" }) end
+	if not quantity then return FinishCraft({ ok = false, reason = "invalid_quantity", itemID = itemID }) end
+	local craft = ns.inventoryCraft
+	if not craft then
+		local recipeID = type(ns.CurrentCraftRecipeID) == "function" and ns.CurrentCraftRecipeID() or nil
+		if not recipeID then return FinishCraft({ ok = false, reason = "no_recipe", itemID = itemID }) end
+		BeginCraft(recipeID)
+		craft = ns.inventoryCraft
+	end
+	if not craft then return FinishCraft({ ok = false, reason = "no_recipe", itemID = itemID }) end
+	if craft.error then return FinishCraft({ ok = false, reason = craft.error, itemID = itemID,
+		recipeID = craft.recipeID }) end
+	if not craft.required then return FinishCraft({ ok = false, reason = "no_recipe", itemID = itemID }) end
+	local char = ns.GetInventoryChar()
+	local dedupeKey = CraftDedupeKey(data, craft.recipeID, itemID, quantity)
+	if dedupeKey and ExistingDedupe(char, dedupeKey) then
+		return FinishCraft({ ok = true, duplicate = true, itemID = itemID, quantity = quantity,
+			recipeID = craft.recipeID })
+	end
+
+	-- 同一材料可能占多个槽位；先合并需求并预检全部分配，再一次性提交，避免部分扣料。
+	local required, order = {}, {}
+	for _, reagent in ipairs(craft.required.items or {}) do
+		if not required[reagent.itemID] then order[#order + 1] = reagent.itemID end
+		required[reagent.itemID] = (required[reagent.itemID] or 0) + reagent.quantity
+	end
+	local plans, knownCost = {}, 0
+	local costComplete = craft.required.skippedMultiple == 0 and craft.required.skippedInvalid == 0
+	for _, reagentID in ipairs(order) do
+		if not WatchedItem(char, reagentID) then
+			return FinishCraft({ ok = false, reason = "not_watched", itemID = reagentID,
+				outputItemID = itemID, recipeID = craft.recipeID })
+		end
+		local allocation = Inventory.AllocateFIFO(char.lots, reagentID, required[reagentID])
+		if allocation.shortage > 0 then
+			return FinishCraft({ ok = false, reason = "ledger_shortage", itemID = reagentID,
+				shortage = allocation.shortage, outputItemID = itemID, recipeID = craft.recipeID })
+		end
+		if not allocation.complete then costComplete = false end
+		knownCost = knownCost + allocation.knownCost
+		plans[#plans + 1] = { itemID = reagentID, allocation = allocation }
+	end
+	if #plans == 0 then costComplete = false end
+	local operationID = FiniteNumber(data.operationID)
+	for _, plan in ipairs(plans) do
+		local allocation = plan.allocation
+		local parts = {}
+		for _, part in ipairs(allocation.allocations) do
+			local lot = part.lot
+			lot.remaining = (FiniteNumber(lot.remaining) or 0) - part.quantity
+			if part.cost ~= nil then
+				lot.remainingCost = math.max(0, (FiniteNumber(lot.remainingCost) or 0) - part.cost)
+			end
+			parts[#parts + 1] = { lotID = part.lotID, quantity = part.quantity, cost = part.cost }
+		end
+		AddEntry(char, { type = "craft_consume", itemID = plan.itemID, quantity = allocation.quantity,
+			totalCost = allocation.totalCost, knownCost = allocation.knownCost, costComplete = allocation.complete,
+			source = "crafted", ah = "unknown", time = Now(), craftOperationID = operationID,
+			evidence = { type = "craft_consumption", recipeID = craft.recipeID, operationID = operationID,
+				outputItemID = itemID, outputQuantity = quantity, fifo = true, allocations = parts } })
+	end
+	local lot, reason = ns.AddInventoryLot(itemID, quantity, nil, costComplete and knownCost or nil, "crafted",
+		"unknown", { type = "craft_result", recipeID = craft.recipeID, operationID = operationID,
+			itemGUID = Readable(data.itemGUID), itemLink = data.hyperlink, outputExact = true,
+			isCrit = data.isCrit == true, bonusCraft = data.bonusCraft == true,
+			multicraft = FiniteNumber(data.multicraft) or 0, costComplete = costComplete,
+			knownConsumedCost = knownCost, skippedOptional = craft.required.skippedOptional,
+			skippedMultiple = craft.required.skippedMultiple, skippedInvalid = craft.required.skippedInvalid },
+		dedupeKey)
+	if not lot then return FinishCraft({ ok = false, reason = reason or "output_write_failed",
+		itemID = itemID, recipeID = craft.recipeID }) end
+	ns.AddInventoryWatch(itemID)
+	return FinishCraft({ ok = true, itemID = itemID, quantity = quantity, lotID = lot.id,
+		recipeID = craft.recipeID, operationID = operationID, totalCost = lot.totalCost,
+		knownCost = knownCost, costComplete = costComplete, skippedOptional = craft.required.skippedOptional,
+		skippedMultiple = craft.required.skippedMultiple, skippedInvalid = craft.required.skippedInvalid })
+end
+
+local CRAFT_REASON = {
+	no_recipe = "读不到当前配方", invalid_recipe = "配方ID无效", api_unavailable = "客户端不支持读取配方",
+	read_failed = "配方读取失败", not_watched = "材料未在库存关注", ledger_shortage = "材料台账不足",
+	invalid_item = "产出物品无效", invalid_quantity = "产出数量无效", invalid_result = "制作结果载荷无效",
+	output_write_failed = "产出写入失败",
+}
+local function OnCraftResult(data)
+	local result = RecordCraftResult(data)
+	if result.duplicate then return end
+	if result.ok then
+		SetStatus(("制作已归档：%d × 物品 #%d · 消耗成本 %s%s")
+			:format(result.quantity, result.itemID, Money(result.totalCost),
+				result.costComplete and "" or "（成本不完整）"), result.costComplete and { 0.3, 0.95, 0.45 } or { 1, 0.75, 0.3 })
+	else
+		local itemText = result.itemID or result.outputItemID or "—"
+		local shortageText = result.shortage and ("（缺 " .. tostring(result.shortage) .. "）") or ""
+		SetStatus(("制作未入账：%s · 材料/物品 #%s%s · 未扣成负数")
+			:format(CRAFT_REASON[result.reason] or tostring(result.reason), tostring(itemText), shortageText),
+			{ 0.95, 0.4, 0.4 })
+	end
+	if ns.mode == "inventory" and ns.window and ns.window:IsShown() and ns.ScheduleRender then ns.ScheduleRender(0.2) end
+end
+
+-- Journalator 0.173 没有公开 EventBus；只在登录与邮箱/AH 事件后做一次尾随去抖读取。
+local JOURNALATOR_SYNC_DELAY = 0.5
+local function ScheduleJournalatorSync(trigger)
+	local timers = rawget(_G, "C_Timer")
+	if ns._journalatorSyncTimer and ns._journalatorSyncTimer.Cancel then
+		ns._journalatorSyncTimer:Cancel()
+	end
+	ns._journalatorSyncTimer = nil
+	if type(timers) ~= "table" or type(timers.After) ~= "function" then return false, "timer_unavailable" end
+	ns._journalatorSyncTimer = timers.After(JOURNALATOR_SYNC_DELAY, function()
+		ns._journalatorSyncTimer = nil
+		local result = ns.SyncJournalatorPurchases(trigger)
+		if result.added > 0 then
+			SetStatus(("Journalator 自动同步：新增 %d 批 · 自动关注 %d 种 · 重复 %d · 跳过 %d")
+				:format(result.added, result.watched or 0, result.duplicates, result.skipped), { 0.3, 0.95, 0.45 })
+			if ns.mode == "inventory" and ns.window and ns.window:IsShown() and ns.ScheduleRender then
+				ns.ScheduleRender(0.2)
+			end
+		end
+	end)
+	return true
+end
+
+if ns._journalatorSyncTimer and ns._journalatorSyncTimer.Cancel then ns._journalatorSyncTimer:Cancel() end
+ns._journalatorSyncTimer = nil
+
 local eventFrame = ns.inventoryEventFrame or CreateFrame("Frame")
 ns.inventoryEventFrame = eventFrame
 eventFrame:UnregisterAllEvents()
 eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("PLAYER_LOGIN")
+eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
+eventFrame:RegisterEvent("MAIL_INBOX_UPDATE")
+eventFrame:RegisterEvent("MAIL_CLOSED")
+eventFrame:RegisterEvent("AUCTION_HOUSE_CLOSED")
 eventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
 eventFrame:RegisterEvent("BANKFRAME_OPENED")
 eventFrame:RegisterEvent("BANKFRAME_CLOSED")
@@ -1475,22 +1690,40 @@ eventFrame:RegisterEvent("COMMODITY_SEARCH_RESULTS_ADDED")
 eventFrame:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
 eventFrame:RegisterEvent("ITEM_SEARCH_RESULTS_ADDED")
 eventFrame:RegisterEvent("TRADE_SKILL_SHOW")
+eventFrame:RegisterEvent("TRADE_SKILL_CLOSE")
+eventFrame:RegisterEvent("TRADE_SKILL_CRAFT_BEGIN")
+eventFrame:RegisterEvent("TRADE_SKILL_ITEM_CRAFTED_RESULT")
 eventFrame:SetScript("OnEvent", function(_, event, arg1)
 	if event == "ADDON_LOADED" then
 		if arg1 == addonName then
 			ns.EnsureInventoryDB()
 			ns.SyncInventoryTracking()
+			ScheduleJournalatorSync("addon_loaded")
+		elseif arg1 == "Journalator" then
+			ScheduleJournalatorSync("journalator_loaded")
 		end
 	elseif event == "PLAYER_LOGIN" then
 		ns.EnsureInventoryDB()
 		ns.SyncInventoryTracking()
+		ScheduleJournalatorSync("player_login")
+	elseif event == "PLAYER_ENTERING_WORLD" then
+		ScheduleJournalatorSync("entering_world")
+	elseif event == "MAIL_INBOX_UPDATE" or event == "MAIL_CLOSED" or event == "AUCTION_HOUSE_CLOSED" then
+		ScheduleJournalatorSync(event)
 	elseif event == "AUCTION_HOUSE_SHOW" or event == "COMMODITY_SEARCH_RESULTS_UPDATED"
 		or event == "COMMODITY_SEARCH_RESULTS_ADDED" or event == "ITEM_SEARCH_RESULTS_UPDATED"
 		or event == "ITEM_SEARCH_RESULTS_ADDED" then
 		-- Auctionator 可能在本事件之后才创建购买页；后续结果事件会再次检查。
 		EnsureAuctionatorWatchButtons()
 	elseif event == "TRADE_SKILL_SHOW" then
+		ns.inventoryCraft = nil
 		EnsureProfessionWatchButton()
+	elseif event == "TRADE_SKILL_CRAFT_BEGIN" then
+		BeginCraft(arg1)
+	elseif event == "TRADE_SKILL_ITEM_CRAFTED_RESULT" then
+		OnCraftResult(arg1)
+	elseif event == "TRADE_SKILL_CLOSE" then
+		ns.inventoryCraft = nil
 	elseif event == "BANKFRAME_OPENED" then
 		ns.inventoryBankLoaded = true
 		if ns.mode == "inventory" and ns.window and ns.window:IsShown() and ns.ScheduleRender then ns.ScheduleRender(0.2) end
