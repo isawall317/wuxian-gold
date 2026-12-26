@@ -34,7 +34,7 @@ class ChatLinkStaticTests(unittest.TestCase):
     def test_skill_documents_safe_cursor_fill_without_shift_promise(self):
         with io.open(SKILL_PATH, "r", encoding="utf-8") as handle:
             skill = handle.read()
-        self.assertIn("0.13.1", skill)
+        self.assertIn("0.14.0", skill)
         self.assertIn("填入光标物品", skill)
         self.assertIn("GetCursorInfo", skill)
         self.assertIn("ChatEdit_InsertLink", skill)

@@ -1,7 +1,7 @@
--- 无限千金（WuxianCraft）0.13.1：移除库存聊天链接安全链 hook，保留制造/库存产业链指标、同窗口三模式与三拍卖行隔离
+-- 无限千金（WuxianCraft）0.14.0：拍卖行浏览结果实时刷新 + 当前物品/配方材料一键关注 + 新增关注原料价格追踪
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
---   1) 你在该拍卖行搜索物品时，插件监听 C_AuctionHouse 搜索结果并记录（最新，每次搜索都更新）
+--   1) 你在该拍卖行搜索或浏览物品时，插件只读 C_AuctionHouse 结果并记录（最新，每次都更新）
 --   2) 无限副本手册 的整服扫描快照（DF_NS.ProfAuctionScanner，打开拍卖行自动触发扫描）；快照必须带
 --      本插件打的 observedAt→拍卖行 标签，标签不匹配当前拍卖行的快照一律丢弃并记录原因
 --   3) 该拍卖行对应咕咕市场快照（markets[ah]；缺市场/缺字段就显示缺价，绝不借用另两家）
@@ -174,6 +174,8 @@ local SOFT = { 0.78, 0.95, 0.55 }
 local cache = ns.cache or {}
 ns.cache = cache
 ns.tracked = ns.tracked or {}
+-- 库存新增关注物品只保留运行时追踪 ID；不改 inventory 存档结构，也不借商人目录缓存承载。
+cache.inventoryTracked = cache.inventoryTracked or {}
 -- 价格表与配方评估只保留一份，直到搜索/扫描/复制行情数据变化才重算。
 cache.priceMap = nil
 cache.priceMapAH = nil
@@ -346,6 +348,10 @@ local function EnsureData()
 			end
 		end
 		cache.trackedList = list
+		-- 配方数据或商人目录重建后，重新并入玩家已关注的库存原料；旧存档不需要迁移。
+		for id in pairs(cache.inventoryTracked) do
+			if not ns.tracked[id] then ns.tracked[id] = true; list[#list + 1] = id end
+		end
 		cache.vendorRevision = ns.vendorRevision
 		if RefreshVendorCatalog then RefreshVendorCatalog() end
 	end
@@ -602,10 +608,36 @@ RefreshVendorCatalog = function()
 end
 ns.RefreshVendorCatalog = RefreshVendorCatalog
 
+-- 只追踪正整数物品 ID；运行时集合同时驱动搜索捕获和价格表枚举，不写入库存存档。
+local function ValidItemID(id)
+	local ok, value = pcall(tonumber, id)
+	if not ok or type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+		return nil
+	end
+	if value <= 0 or value ~= math.floor(value) then return nil end
+	return value
+end
+
+local function TrackInventoryItem(id)
+	id = ValidItemID(id)
+	if not id then return false end
+	cache.inventoryTracked[id] = true
+	EnsureData()
+	cache.trackedList = cache.trackedList or {}
+	if not ns.tracked[id] then
+		ns.tracked[id] = true
+		cache.trackedList[#cache.trackedList + 1] = id
+	end
+	InvalidatePrices()
+	return true
+end
+ns.TrackInventoryItem = TrackInventoryItem
+
 -- p2 是该搜索时刻实际观测到的次低挂单，不用外部 7 日参考价冒充。
 -- ah 缺省为界面当前选择；搜索捕获显式传物理识别到的拍卖行，避免“查看别家”时写错桶。
 local function RecordLive(id, p, q, p2, ah)
-	if not (p and p > 0) then return false end
+	id = ValidItemID(id)
+	if not id or not (p and p > 0) then return false end
 	EnsureData() -- 测试/早期调用也要先建立关注物品集合，不能只依赖登录事件
 	if ns.tracked and not ns.tracked[id] then return false end
 	ah = NormalizeAH(ah) or GetSelectedAH()
@@ -628,6 +660,45 @@ ns.RecordLive = RecordLive
 local function PhysicalAH()
 	local info = ns.RefreshAuctionHouseIdentity(false)
 	return NormalizeAH(info and info.ah), info
+end
+
+local function FiniteNumber(value)
+	local ok, number = pcall(tonumber, value)
+	if not ok or type(number) ~= "number" or number ~= number or number == math.huge or number == -math.huge then
+		return nil
+	end
+	return number
+end
+
+-- 浏览品类只刷新本物理拍卖行的 live；不复用扫描回调，避免把普通浏览写成趋势历史。
+function ns.ScheduleBrowseData(delay)
+	if ns._browseDataTimer then ns._browseDataTimer:Cancel() end
+	ns._browseDataTimer = C_Timer.After(delay or SCAN_DATA_DELAY, function()
+		ns._browseDataTimer = nil
+		InvalidatePrices()
+		if ns.window and ns.window:IsShown() then ns.ScheduleRender(0.4) end
+	end)
+end
+
+function ns.CaptureBrowseResults(results)
+	if type(results) ~= "table" then return 0 end
+	local ah = PhysicalAH()
+	if not ah then return 0 end
+	EnsureData()
+	local captured = 0
+	for _, result in ipairs(results) do
+		if type(result) == "table" and type(result.itemKey) == "table" then
+			local id = ValidItemID(result.itemKey.itemID)
+			local price = FiniteNumber(result.minPrice)
+			local quantity = FiniteNumber(result.totalQuantity)
+			if id and ns.tracked[id] and price and price > 0 and quantity and quantity >= 0
+				and quantity == math.floor(quantity) then
+				if RecordLive(id, price, quantity, nil, ah) then captured = captured + 1 end
+			end
+		end
+	end
+	if captured > 0 then ns.ScheduleBrowseData() end
+	return captured
 end
 
 local function CaptureCommodity(itemID)
@@ -751,6 +822,9 @@ local function BuildPriceMap(ah)
 	local priceItems = {}
 	for id, it in pairs(d.items) do priceItems[id] = it end
 	for id, it in pairs(cache.extraItems or {}) do priceItems[id] = it end
+	for id in pairs(cache.inventoryTracked or {}) do
+		if not priceItems[id] then priceItems[id] = true end
+	end
 	for id in pairs(priceItems) do
 		local liveT, liveP, liveQ, liveP2, liveSrc, absent
 		if own then
@@ -2707,15 +2781,24 @@ local function ShownAHFrame()
 	return nil
 end
 
--- 原生浏览结果事件计数：确认原生搜索真的发出去了
+-- 原生浏览结果：UPDATED 只读当前结果表，ADDED 直接消费事件载荷；两者都只读并按物理拍卖行记录 live。
 if not ns._ahEvtFrame then
 	local fr = CreateFrame("Frame")
 	fr:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
 	fr:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
 	fr:RegisterEvent("AUCTION_HOUSE_BROWSE_FAILURE")
-	fr:SetScript("OnEvent", function(_, ev)
+	fr:SetScript("OnEvent", function(_, ev, arg1)
 		ns._ahEvt = (ns._ahEvt or 0) + 1
 		ns._ahEvtName = ev
+		if ev == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
+			local A = rawget(_G, "C_AuctionHouse")
+			if A and type(A.GetBrowseResults) == "function" then
+				local ok, results = pcall(A.GetBrowseResults)
+				if ok then ns.CaptureBrowseResults(results) end
+			end
+		elseif ev == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+			ns.CaptureBrowseResults(arg1)
+		end
 	end)
 	ns._ahEvtFrame = fr
 end
@@ -2797,6 +2880,7 @@ local function CurrentCraftRecipeID()
 	end
 	return nil
 end
+ns.CurrentCraftRecipeID = CurrentCraftRecipeID
 
 -- 在已打开的制作面板里选中配方（面板开着时 GetRecipeInfo 才是完整的）
 local function SelectCraftRecipe(sp)
@@ -2945,7 +3029,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.13.1"
+local WINDOW_VER = "0.14.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -4549,6 +4633,10 @@ function ns.OnUnload()
 	if ns._scanDataTimer then
 		ns._scanDataTimer:Cancel()
 		ns._scanDataTimer = nil
+	end
+	if ns._browseDataTimer then
+		ns._browseDataTimer:Cancel()
+		ns._browseDataTimer = nil
 	end
 	if ns.window then ns.window:Hide() end
 	return { view = ns.view, db = ns.db }

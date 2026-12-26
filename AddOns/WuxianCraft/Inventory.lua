@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.13.1：原料库存 P0 + 产业链指标；移除聊天链接安全链 hook，改为显式只读填入光标物品
+-- 无限千金（WuxianCraft）0.14.0：原料库存 + 拍卖行/专业面板显式关注按钮 + 新增关注原料价格追踪
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator 是可选只读来源：只有玩家点击「导入 Journalator」才会读取其已加载发票。
@@ -98,6 +98,38 @@ function Inventory.ParseItemID(value)
 	local id = text:lower():match("item:(%d+)")
 	id = FiniteNumber(id)
 	return id and IsInteger(id) and id > 0 and id or nil
+end
+
+-- 只收集“必需且只有一种选择”的材料；可选、多选或字段不完整的槽位明确跳过，不猜测。
+function Inventory.CollectRequiredReagents(schematic)
+	local result = { items = {}, skippedOptional = 0, skippedMultiple = 0, skippedInvalid = 0 }
+	local slots = type(schematic) == "table" and type(schematic.reagentSlotSchematics) == "table"
+		and schematic.reagentSlotSchematics or {}
+	local enum = rawget(_G, "Enum")
+	local basic = enum and enum.CraftingReagentType and enum.CraftingReagentType.Basic or nil
+	for _, slot in ipairs(slots) do
+		if type(slot) ~= "table" then
+			result.skippedInvalid = result.skippedInvalid + 1
+		elseif slot.required == false or slot.optional == true
+			or (basic ~= nil and slot.reagentType ~= nil and slot.reagentType ~= basic) then
+			result.skippedOptional = result.skippedOptional + 1
+		else
+			local choices = type(slot.reagents) == "table" and slot.reagents or {}
+			if #choices ~= 1 then
+				result.skippedMultiple = result.skippedMultiple + 1
+			else
+				local reagent = choices[1]
+				local id = type(reagent) == "table" and Inventory.ParseItemID(reagent.itemID) or nil
+				local quantity = FiniteNumber(slot.quantityRequired)
+				if id and quantity and IsInteger(quantity) and quantity > 0 then
+					result.items[#result.items + 1] = { itemID = id, quantity = quantity }
+				else
+					result.skippedInvalid = result.skippedInvalid + 1
+				end
+			end
+		end
+	end
+	return result
 end
 
 local function NormalizeAH(value)
@@ -258,15 +290,33 @@ local function SortedWatch(char)
 	return list
 end
 
+local function TrackInventoryItem(id)
+	if type(ns.TrackInventoryItem) ~= "function" then return false end
+	return ns.TrackInventoryItem(id)
+end
+
+-- 旧存档保持原 watch 三元组；只在运行时把它们并入搜索捕获与价格表追踪集合。
+function ns.SyncInventoryTracking()
+	local inv = ns.EnsureInventoryDB()
+	for _, char in pairs(inv.chars) do
+		for _, entry in ipairs(char.watch or {}) do TrackInventoryItem(entry.itemID) end
+	end
+	return true
+end
+
 function ns.AddInventoryWatch(text)
 	local id = Inventory.ParseItemID(text)
 	if not id then return nil, "invalid_item" end
 	local char = ns.GetInventoryChar()
 	for _, entry in ipairs(char.watch) do
-		if entry.itemID == id then return nil, "already_watched" end
+		if entry.itemID == id then
+			TrackInventoryItem(id)
+			return nil, "already_watched"
+		end
 	end
 	local entry = { itemID = id, pinned = false, addedAt = Now() }
 	char.watch[#char.watch + 1] = entry
+	TrackInventoryItem(id)
 	return entry
 end
 
@@ -908,7 +958,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.13.1"
+local UI_VER = "0.14.0"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 130 },
@@ -1313,6 +1363,104 @@ function ns.RenderInventory(w)
 	if w.pageText then w.pageText:SetText(("第 %d / %d 页 · 关注 %d 种"):format(view.page, view.pages, #rows)) end
 end
 
+-- ============================ 拍卖行/专业面板显式关注 ============================
+-- 按钮只放在已经由玩家打开的第三方框体上；不覆盖其脚本、右键菜单或原有控件。
+local function MakeOwnButton(parent, field, text, onClick)
+	if type(parent) ~= "table" then return nil end
+	if parent[field] then return parent[field] end
+	local ok, button = pcall(CreateFrame, "Button", nil, parent, "UIPanelButtonTemplate")
+	if not ok or type(button) ~= "table" then return nil end
+	button:SetSize(190, 22)
+	button:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -8, 30)
+	button:SetText(text)
+	button:SetScript("OnClick", onClick)
+	button:Show()
+	parent[field] = button
+	return button
+end
+
+local function AddLinkageWatch(id)
+	id = Inventory.ParseItemID(id)
+	if not id then
+		ns.Print("未加入库存关注：当前物品ID不可用")
+		return false, "invalid_item"
+	end
+	local entry, reason = ns.AddInventoryWatch(id)
+	if entry then
+		ns.Print("已加入库存关注：" .. tostring(id))
+		return true, id
+	end
+	if reason == "already_watched" then
+		ns.Print("已经关注：" .. tostring(id))
+		return true, id
+	end
+	ns.Print("未加入库存关注：" .. tostring(reason))
+	return false, reason
+end
+
+local function AuctionatorWatchID(frame, commodity)
+	if type(frame) ~= "table" then return nil end
+	if commodity then
+		local key = frame.itemKey
+		return Inventory.ParseItemID(type(key) == "table" and key.itemID or nil)
+			or Inventory.ParseItemID(frame.expectedItemID)
+	end
+	local key = frame.expectedItemKey
+	return Inventory.ParseItemID(type(key) == "table" and key.itemID or nil)
+end
+
+local function EnsureAuctionatorWatchButtons()
+	local commodity = rawget(_G, "AuctionatorBuyCommodityFrame")
+	local item = rawget(_G, "AuctionatorBuyItemFrame")
+	MakeOwnButton(commodity, "WuxianCraftInventoryWatchButton", "加入库存关注", function()
+		return AddLinkageWatch(AuctionatorWatchID(commodity, true))
+	end)
+	MakeOwnButton(item, "WuxianCraftInventoryWatchButton", "加入库存关注", function()
+		return AddLinkageWatch(AuctionatorWatchID(item, false))
+	end)
+	return commodity ~= nil or item ~= nil
+end
+ns.EnsureAuctionatorWatchButtons = EnsureAuctionatorWatchButtons
+
+function ns.AddCurrentRecipeReagents()
+	local recipeID = type(ns.CurrentCraftRecipeID) == "function" and ns.CurrentCraftRecipeID() or nil
+	if not recipeID or recipeID <= 0 then
+		ns.Print("未加入配方材料：当前没有选中配方")
+		return { ok = false, reason = "no_recipe" }
+	end
+	local api = rawget(_G, "C_TradeSkillUI")
+	if type(api) ~= "table" or type(api.GetRecipeSchematic) ~= "function" then
+		ns.Print("未加入配方材料：客户端不支持读取配方材料")
+		return { ok = false, reason = "api_unavailable" }
+	end
+	local ok, schematic = pcall(api.GetRecipeSchematic, recipeID, false)
+	if not ok or type(schematic) ~= "table" then
+		ns.Print("未加入配方材料：读取配方材料失败")
+		return { ok = false, reason = "read_failed" }
+	end
+	local collected = Inventory.CollectRequiredReagents(schematic)
+	local added, already = 0, 0
+	for _, reagent in ipairs(collected.items) do
+		local entry = ns.AddInventoryWatch(reagent.itemID)
+		if entry then added = added + 1 else already = already + 1 end
+	end
+	ns.Print(("当前配方材料：新增 %d · 已经关注 %d · 跳过可选/多选 %d · 跳过无效 %d")
+		:format(added, already, collected.skippedOptional + collected.skippedMultiple,
+			collected.skippedInvalid))
+	return { ok = true, recipeID = recipeID, added = added, already = already,
+		skippedOptional = collected.skippedOptional, skippedMultiple = collected.skippedMultiple,
+		skippedInvalid = collected.skippedInvalid }
+end
+
+local function EnsureProfessionWatchButton()
+	local professions = rawget(_G, "ProfessionsFrame")
+	local page = professions and professions.CraftingPage
+	return MakeOwnButton(page, "WuxianCraftInventoryReagentsButton", "关注当前配方必需材料", function()
+		return ns.AddCurrentRecipeReagents()
+	end) ~= nil
+end
+ns.EnsureProfessionWatchButton = EnsureProfessionWatchButton
+
 local eventFrame = ns.inventoryEventFrame or CreateFrame("Frame")
 ns.inventoryEventFrame = eventFrame
 eventFrame:UnregisterAllEvents()
@@ -1321,11 +1469,28 @@ eventFrame:RegisterEvent("PLAYER_LOGIN")
 eventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
 eventFrame:RegisterEvent("BANKFRAME_OPENED")
 eventFrame:RegisterEvent("BANKFRAME_CLOSED")
+eventFrame:RegisterEvent("AUCTION_HOUSE_SHOW")
+eventFrame:RegisterEvent("COMMODITY_SEARCH_RESULTS_UPDATED")
+eventFrame:RegisterEvent("COMMODITY_SEARCH_RESULTS_ADDED")
+eventFrame:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
+eventFrame:RegisterEvent("ITEM_SEARCH_RESULTS_ADDED")
+eventFrame:RegisterEvent("TRADE_SKILL_SHOW")
 eventFrame:SetScript("OnEvent", function(_, event, arg1)
 	if event == "ADDON_LOADED" then
-		if arg1 == addonName then ns.EnsureInventoryDB() end
+		if arg1 == addonName then
+			ns.EnsureInventoryDB()
+			ns.SyncInventoryTracking()
+		end
 	elseif event == "PLAYER_LOGIN" then
 		ns.EnsureInventoryDB()
+		ns.SyncInventoryTracking()
+	elseif event == "AUCTION_HOUSE_SHOW" or event == "COMMODITY_SEARCH_RESULTS_UPDATED"
+		or event == "COMMODITY_SEARCH_RESULTS_ADDED" or event == "ITEM_SEARCH_RESULTS_UPDATED"
+		or event == "ITEM_SEARCH_RESULTS_ADDED" then
+		-- Auctionator 可能在本事件之后才创建购买页；后续结果事件会再次检查。
+		EnsureAuctionatorWatchButtons()
+	elseif event == "TRADE_SKILL_SHOW" then
+		EnsureProfessionWatchButton()
 	elseif event == "BANKFRAME_OPENED" then
 		ns.inventoryBankLoaded = true
 		if ns.mode == "inventory" and ns.window and ns.window:IsShown() and ns.ScheduleRender then ns.ScheduleRender(0.2) end

@@ -2,6 +2,15 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 库存联动与浏览结果实时刷新（0.14.0，Issue #29，基于 0.13.1）
+
+- **浏览品类只读刷新**：`AUCTION_HOUSE_BROWSE_RESULTS_UPDATED` 在事件内只读 `C_AuctionHouse.GetBrowseResults()`，`AUCTION_HOUSE_BROWSE_RESULTS_ADDED` 直接消费事件载荷；仅接受正整数 `itemKey.itemID`、`minPrice>0`、非负整数 `totalQuantity` 且已追踪的物品，以 `PhysicalAH()` 归属调用 `RecordLive(id,minPrice,totalQuantity,nil,physicalAH)`。浏览结果没有可信次低价，`p2` 固定为 nil；不写手动查看桶、不写扫描标签、不借 Auctionator 本地价格。
+- **去抖与重绘**：浏览结果使用独立 `SCAN_DATA_DELAY=0.75` 秒尾随去抖，回调只执行 `InvalidatePrices()`，窗口可见才调度 0.4 秒渲染；隐藏时只写 live，打开/切模式会由现有 `Render` 读取新值。该回调不调用 `RecordHistory`，所以普通浏览不写趋势 `hist`；整服扫描仍只经 `S.OnChanged` 与既有扫描历史路径写入。
+- **Auctionator 自有按钮**：玩家已打开 Auctionator 时，在 `AuctionatorBuyCommodityFrame` / `AuctionatorBuyItemFrame` 各放一个 WuxianCraft 自己的「加入库存关注」按钮。点击时只读商品 `itemKey/expectedItemID` 或物品 `expectedItemKey`，经 `AddInventoryWatch` 去重写入；字段缺失、ID 非法或当前版本不支持时明确提示/不创建，不覆盖第三方脚本、不抢右键、不自动搜索、购买、出售或打开面板。
+- **专业面板自有按钮**：玩家打开制作面板后，在 `ProfessionsFrame.CraftingPage` 放「关注当前配方必需材料」。点击同步链复用 `CurrentCraftRecipeID()`，再只读 `C_TradeSkillUI.GetRecipeSchematic(recipeID,false).reagentSlotSchematics`；只加入必需且唯一选择的材料，可选/多选/字段不完整槽位跳过并在提示中计数。不调用 `OpenRecipe`、`OpenTradeSkill`、`SelectRecipe`，不制作、不购买、不主动开面板。
+- **新增关注价格追踪**：`TrackInventoryItem` 只维护运行时 ID 集合，并入 `ns.tracked` 与 `BuildPriceMap` 的物品枚举，因此新关注原料可被搜索/浏览捕获并参与库存估值；不新增 inventory 存档字段，旧 `{itemID,pinned,addedAt}` 记录原样兼容。`ADDON_LOADED` / `PLAYER_LOGIN` 会重放旧存档关注 ID。
+- **安全与离线回归**：不恢复 `ChatEdit_InsertLink`/`hooksecurefunc`，不新增轮询或受保护调用链，不修改 Auctionator/暴雪/平台插件文件。`tests/test_inventory_linkage.py` 覆盖 UPDATED/ADDED、无效与重复结果、价格/数量边界、物理 AH 隔离、隐藏不重绘、不写 hist、旧存档与新关注追踪、两个按钮去重/失败提示、唯一必需材料解析及受保护动作 stub 报错；全套 94 项。实机点击品类后去抖刷新、按钮布局、右键与 Shift 点击不变、完整重启后关注保留及无 FORBIDDEN 仍待玩家验证。
+
 ## Shift+点击物品安全链修复（0.13.1，Issue #27，基于 0.13.0）
 
 - **根因**：0.12.0 为在库存输入框聚焦时接收物品链接，使用 `hooksecurefunc("ChatEdit_InsertLink", ...)`。Shift+点击背包物品本来就在暴雪聊天/安全调用链中，插件 hook 回调进入该链后，本客户端记录 `ADDON_ACTION_FORBIDDEN WuxianCraft UNKNOWN()` 并提示禁用插件；`pcall` 不能改变安全链属性，也不能作为保留 hook 的理由。
@@ -208,7 +217,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua`；版本 0.13.1（`WINDOW_VER="0.13.1"`、`Inventory.lua` 的 `UI_VER="0.13.1"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存」三模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua`；版本 0.14.0（`WINDOW_VER="0.14.0"`、`Inventory.lua` 的 `UI_VER="0.14.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存」三模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
