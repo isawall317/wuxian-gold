@@ -115,6 +115,8 @@ function DashboardUI.DailyBars(parent, x, y, width, height)
 	chart.legendProfit = ChartTexture(chart, CHART.profit)
 	chart.legendNetText = ChartLabel(chart, "净回款", width - 170, 0, 70, CHART.text)
 	chart.legendProfitText = ChartLabel(chart, "已知利润", width - 90, 0, 86, CHART.text)
+	PlaceTexture(chart.legendNet, chart, width - 178, 4, 6, 8)
+	PlaceTexture(chart.legendProfit, chart, width - 98, 4, 6, 8)
 	chart.empty = ChartLabel(chart, "暂无已记成交 · 等待自动同步或首单入账", 0, -50, width, CHART.warning)
 	chart.axis = ChartTexture(chart, CHART.axis)
 	chart.goal = ChartTexture(chart, CHART.warning)
@@ -348,7 +350,7 @@ function DashboardUI.StackedBar(parent, x, y, width)
 	local colors = { CHART.cost, CHART.fee, CHART.profit }
 	for index = 1, 3 do
 		chart.segments[index] = { bar = ChartTexture(chart, colors[index]), swatch = ChartTexture(chart, colors[index]),
-			label = ChartLabel(chart, "—", (index - 1) * width / 3, -46, width / 3 - 4, CHART.text) }
+			label = ChartLabel(chart, "—", (index - 1) * width / 3 + 9, -46, width / 3 - 13, CHART.text) }
 	end
 	function chart:Render(model)
 		model = type(model) == "table" and model or {}
@@ -362,7 +364,7 @@ function DashboardUI.StackedBar(parent, x, y, width)
 				offset = offset + segmentWidth
 				PlaceTexture(slot.swatch, chart, (index - 1) * width / 3, 47, 5, 8)
 				slot.label:Show()
-				Fit(slot.label, ("%s %s · %.1f%%"):format(segment.label, Money(segment.value), segment.pct), width / 3 - 12)
+				Fit(slot.label, ("%s %s · %.1f%%"):format(segment.label, Money(segment.value), segment.pct), width / 3 - 13)
 			else slot.bar:Hide(); slot.swatch:Hide(); slot.label:Hide() end
 		end
 		Fit(chart.subtitle, show and ("总流水 %s · 已知利润 %s · %d 笔完整成交")
@@ -613,6 +615,7 @@ end
 
 local Dashboard = ns.Dashboard or {}
 ns.Dashboard = Dashboard
+Dashboard.TARGET_COPPER = TARGET_COPPER
 
 local function InventorySummary(report)
 	local out = { knownCost = 0, incomplete = false, stockTodos = 0, conservativeValue = 0,
@@ -665,7 +668,7 @@ function Dashboard.CraftSummary(evaluations)
 		if not row.bad and (not out.profitBest or (tonumber(row.profit) or -math.huge) > (tonumber(out.profitBest.profit) or -math.huge)) then
 			out.profitBest = row
 		end
-		if row.consDaily and (not out.dailyBest or row.consDaily > (out.dailyBest.consDaily or -math.huge)) then out.dailyBest = row end
+		if not row.bad and row.consDaily and (not out.dailyBest or row.consDaily > (out.dailyBest.consDaily or -math.huge)) then out.dailyBest = row end
 		out.maxDaily = math.max(out.maxDaily, tonumber(row.consDaily) or 0)
 	end
 	return out

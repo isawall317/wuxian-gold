@@ -58,11 +58,12 @@ class ChartPageTests(unittest.TestCase):
                 return ns.Business.SummarizeSales(salesFixture, period, testNow)
             end
             businessFixture = {
-                generatedAt=testNow, today=summary("today"), week=summary("week"), all=summary("all"),
-                sales=salesFixture, skus=ns.Business.SKUReport(salesFixture),
-                inventory={}, staleDays=30,
+                version=1, generatedAt=testNow, today=summary("today"), week=summary("week"), all=summary("all"),
+                sales=salesFixture, saleOut={}, skus=ns.Business.SKUReport(salesFixture),
+                inventory={}, staleDays=30, depositIncluded=false, readOnly=true,
             }
             ns.GetBusinessReadOnlyReport = function() return businessFixture end
+            ns.GetBusinessReport = function() return businessFixture end
         """)
         self.lua.globals().inventoryFixture = self.lua.table(items=self.lua.table(*(inventory_items or [])))
         self.lua.execute("ns.GetInventoryReadOnlyReport = function() return inventoryFixture end")
@@ -86,6 +87,41 @@ class ChartPageTests(unittest.TestCase):
         self.assertIsNotNone(frame.todoEmpty)
         self.assertIn("待复盘", self.text(frame.todos[4]))
         self.assertNotIn("必须手工", self.text(frame.conclusion.detail))
+
+    def test_business_expose_preserves_original_fields_but_hides_internal_generated_at(self):
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 1000, 400)])
+        exposed = self.lua.globals().exposes["business"]()
+        internal = self.lua.globals().businessFixture
+        same_keys = self.lua.eval(r"""
+            function(exposed, internal)
+                for key in pairs(internal) do
+                    if key ~= "generatedAt" and exposed[key] == nil then return false end
+                end
+                for key in pairs(exposed) do
+                    if key == "generatedAt" or internal[key] == nil then return false end
+                end
+                return true
+            end
+        """)(exposed, internal)
+        self.assertTrue(same_keys)
+        self.assertIsNone(exposed["generatedAt"])
+        self.assertEqual(internal["generatedAt"], self.lua.globals().testNow)
+        for key in ("version", "staleDays", "depositIncluded", "readOnly"):
+            self.assertEqual(exposed[key], internal[key], key)
+        for key in ("today", "week", "all", "skus", "sales", "saleOut", "inventory"):
+            self.assertTrue(self.lua.globals().rawequalRef(exposed[key], internal[key]), key)
+
+    def test_goal_target_is_shared_and_sales_render_uses_the_same_value(self):
+        self.assertEqual(self.ns.Dashboard["TARGET_COPPER"], 10000000)
+        with io.open(os.path.join(ADDON, "BusinessUI.lua"), encoding="utf-8") as handle:
+            business_ui = handle.read()
+        self.assertIn("ns.Dashboard.TARGET_COPPER", business_ui)
+        self.assertNotIn("10000000", business_ui)
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 12500000, 5000000)])
+        self.command("business")
+        self.assertIn("125.0%", self.text(self.ns.window.businessFrame.summary))
 
     def test_today_uses_met_conclusion_after_sales_and_preserves_unknown_cost(self):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")

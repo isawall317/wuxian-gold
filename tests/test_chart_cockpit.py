@@ -70,6 +70,9 @@ class DashboardModelTests(unittest.TestCase):
             model = ns.Business.CalendarReport(calendarFixture, noon, 7)
         """)
         model = self.lua.globals().model
+        self.assertEqual([self.text(model["days"][i]["label"]) for i in range(1, 8)],
+                         ["12-21", "12-22", "12-23", "12-24", "12-25", "12-26", "12-27"])
+        self.assertNotIn("—", [self.text(model["days"][i]["label"]) for i in range(1, 8)])
         self.assertEqual(model["week"]["count"], 4)
         self.assertEqual(model["week"]["net"], 2200)
         self.assertEqual(model["week"]["unknownQuantity"], 1)
@@ -185,6 +188,8 @@ class DashboardModelTests(unittest.TestCase):
         ] + [self.lua.table(lotID=9, ageDays=45, knownCost=None, remaining=2),
              self.lua.table(lotID=10, ageDays=None, knownCost=100, remaining=1)])
         dist = self.business.AgeDistribution(lots, 30)
+        # The 8–30 day distribution bucket includes age=30; staleCost independently
+        # retains the original ageDays>=30 risk threshold, so that lot is in both.
         self.assertEqual([dist["buckets"][i]["cost"] for i in range(1, 5)], [3, 12, 48, 64])
         self.assertEqual(dist["knownCost"], 127)
         self.assertEqual(dist["staleCost"], 8 + 16 + 32 + 64)
@@ -239,6 +244,27 @@ class DashboardWidgetTests(unittest.TestCase):
         self.assertEqual(self.lua.globals().ratio, 1)
         self.assertFalse(self.lua.globals().targetShown)
         self.assertIn("目标", self.lua.globals().chart["subtitle"].GetText(self.lua.globals().chart["subtitle"]))
+
+    def test_daily_chart_renders_calendar_dates_in_labels_and_hover_details(self):
+        self.lua.execute(r"""
+            chart = ns.DashboardUI.DailyBars(ns.window.todayFrame, 16, -160, 470, 124)
+            calendar = ns.Business.CalendarReport({}, testNow, 7)
+            chart:Render(calendar)
+        """)
+        chart = self.lua.globals().chart
+        expected = ["12-21", "12-22", "12-23", "12-24", "12-25", "12-26", "12-27"]
+        actual = [self.text(chart["bars"][i]["date"].GetText(chart["bars"][i]["date"]))
+                  for i in range(1, 8)]
+        self.assertEqual(actual, expected)
+        for index, label in enumerate(expected, 1):
+            self.assertIn(label, self.text(chart["bars"][index]["hit"]["detail"]))
+
+    def test_craft_summary_daily_best_uses_same_bad_row_filter_as_profit_best(self):
+        summary = self.ns.Dashboard.CraftSummary(self.lua.table(
+            self.lua.table(name="bad", bad=True, consDaily=900, profit=999),
+            self.lua.table(name="valid", bad=False, consDaily=100, profit=200)))
+        self.assertEqual(self.text(summary["dailyBest"]["name"]), "valid")
+        self.assertEqual(self.text(summary["profitBest"]["name"]), "valid")
 
     def test_daily_chart_highest_day_uses_net_not_profit(self):
         self.lua.execute(r"""

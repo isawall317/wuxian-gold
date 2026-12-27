@@ -351,7 +351,8 @@ function ns.RenderBusiness(w, reports)
 	if not w.businessFrame or w._businessVer ~= UI_VER then ns.MakeBusinessUI(w) end
 	local report = reports and reports.business or ns.GetBusinessReport()
 	local summaries = { report.today, report.week, report.all }
-	local progress = ns.Business.GoalProgress(summaries[1] and summaries[1].net or 0, 10000000)
+	local progress = ns.Business.GoalProgress(
+		summaries[1] and summaries[1].net or 0, ns.Dashboard and ns.Dashboard.TARGET_COPPER)
 	local calendar = ns.Business.CalendarReport(report.sales, report.generatedAt, 7)
 	if ns.DashboardUI then
 		if not w.businessFrame.daily then w.businessFrame.daily = ns.DashboardUI.MiniDaily(w.businessFrame, 806, -57, 190, 42) end

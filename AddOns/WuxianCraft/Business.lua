@@ -952,7 +952,8 @@ function Business.CalendarReport(sales, now, dayCount)
 	local out = { start = start, days = {}, week = EmptySummary(), previousWeek = EmptySummary(), dayCount = dayCount }
 	for index = 1, dayCount do
 		local at = start and (start + (index - dayCount) * 86400) or nil
-		local ok, label = at and pcall(date, "%m-%d", at) or false, nil
+		local ok, label = false, nil
+		if at then ok, label = pcall(date, "%m-%d", at) end
 		local day = EmptySummary()
 		day.start, day.label, day.today, day.profit, day.marginPct = at, ok and label or "—", at == start, nil, nil
 		out.days[index] = day
@@ -1152,5 +1153,10 @@ function ns.GetBusinessReadOnlyReport()
 end
 
 WB:Expose("business", function()
-	return ns.GetBusinessReadOnlyReport()
+	local report = ns.GetBusinessReadOnlyReport()
+	local exposed = {}
+	for key, value in pairs(report) do
+		if key ~= "generatedAt" then exposed[key] = value end
+	end
+	return exposed
 end, "经营销售只读报告：今日/7日/累计回款、已匹配FIFO成本、未知成本、SKU与库龄周转；不初始化经营存档")

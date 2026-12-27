@@ -399,6 +399,36 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                 self.assertEqual(collisions, [])
                 if mode in ("today", "review"):
                     frame = self.ns.window.todayFrame if mode == "today" else self.ns.window.reviewFrame
+                    for swatch, labels in ((frame.daily.legendNet,
+                                            (frame.daily.legendNetText, frame.daily.title, frame.daily.subtitle)),
+                                           (frame.daily.legendProfit,
+                                            (frame.daily.legendProfitText, frame.daily.title, frame.daily.subtitle))):
+                        self.assertTrue(self.effectively_visible(swatch), "daily legend swatch must be visible")
+                        swatch_rect = self.rect(swatch)
+                        self.assertGreaterEqual(swatch_rect[0], outer[0])
+                        self.assertLessEqual(swatch_rect[2], outer[2])
+                        for label in labels:
+                            label_rect = self.rect(label)
+                            self.assertFalse(self.overlap(swatch_rect, label_rect),
+                                             "daily legend swatch must not cover title or legend text")
+                        label_rect = self.rect(labels[0])
+                        self.assertGreaterEqual(label_rect[0] - swatch_rect[2], 2)
+                    if mode == "review":
+                        frame.composition.Render(frame.composition, self.lua.table(
+                            count=1, gross=1000, knownProfit=400,
+                            segments=self.lua.table(
+                                self.lua.table(label="成本", value=500, pct=50),
+                                self.lua.table(label="费用", value=100, pct=10),
+                                self.lua.table(label="已知利润", value=400, pct=40))))
+                        for slot in self.values(frame.composition.segments):
+                            self.assertTrue(self.effectively_visible(slot.swatch),
+                                            "composition swatch must be visible for every segment")
+                            swatch_rect, label_rect = self.rect(slot.swatch), self.rect(slot.label)
+                            self.assertFalse(self.overlap(swatch_rect, label_rect),
+                                             "composition swatch must not cover its label")
+                            self.assertGreaterEqual(swatch_rect[0], outer[0])
+                            self.assertLessEqual(swatch_rect[2], outer[2])
+                            self.assertGreaterEqual(label_rect[0] - swatch_rect[2], 2)
                     for metric in self.values(frame.kpis):
                         for field in (metric.value, metric.sub):
                             self.assertNotIn("…", field.GetText(field), "KPI key values must not be truncated: " + field.GetText(field))
