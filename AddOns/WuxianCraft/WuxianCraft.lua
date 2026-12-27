@@ -2074,7 +2074,7 @@ local ROW_PITCH = 23
 local VENDOR_COL = { name = 14, cost = 166, price = 296, profit = 426, padding = 556,
 	units = 686, consDaily = 816, batch = 934 }
 local VENDOR_W = { name = 142, cost = 120, price = 120, profit = 120, padding = 120,
-	units = 120, consDaily = 108, batch = 62 }
+	units = 120, consDaily = 108, batch = 68 }
 local VENDOR_FIELDS = { name = "name", cost = "cost", price = "price", profit = "profit",
 	padding = "qty", units = "trend", consDaily = "active", batch = "consDaily" }
 
@@ -3546,16 +3546,16 @@ local function MakeWindow()
 		w.vendorSettings[key] = box
 		w.vendorControls[#w.vendorControls + 1] = box
 	end
-	VendorText(14, -61, "本金(G)", 54)
+	VendorText(14, -61, "本金(G)", 56)
 	VendorInput("capital", 72, 64)
 	VendorText(146, -61, "折扣", 32)
 	VendorInput("discount", 182, 45)
-	VendorText(237, -61, "手续费固定5%", 94)
+	VendorText(237, -61, "手续费固定5%", 100)
 	VendorText(339, -61, "安全垫(铜)", 77)
 	VendorInput("minMargin", 420, 60)
-	for _, spec in ipairs({ { "onlyDoable", "只看可做", 14, 86 },
-		{ "onlyActive", "只看活跃", 102, 88 },
-		{ "onlyMeasuredUnlimited", "只看实测且不限量", 190, 150 },
+	for _, spec in ipairs({ { "onlyDoable", "只看可做", 14, 90 },
+		{ "onlyActive", "只看活跃", 102, 90 },
+		{ "onlyMeasuredUnlimited", "只看实测且不限量", 190, 152 },
 		{ "onlyManageable", "只看操作量可控", 340, 142 } }) do
 		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
@@ -3578,7 +3578,7 @@ local function MakeWindow()
 		{ "cost", "折后/原价", 166, 120, 0 }, { "price", "最低/贴边", 296, 120, 0 },
 		{ "profit", "单件净利", 426, 64, 0 }, { "roi", "ROI", 494, 52, 0 },
 		{ "padding", "保本/安全垫%", 556, 120, 0 }, { "units", "保守日销/在售", 686, 120, 0 },
-		{ "consDaily", "保守日利", 816, 108, 0 }, { "batch", "批量风险", 934, 62, 0 } }) do
+		{ "consDaily", "保守日利", 816, 108, 0 }, { "batch", "批量风险", 934, 68, 0 } }) do
 		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
 		local h = CreateFrame("Button", nil, w)
 		h:SetSize(width, 18)

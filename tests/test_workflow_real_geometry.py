@@ -18,8 +18,22 @@ ADDON = os.path.join(ROOT, "AddOns", "WuxianCraft")
 REAL_FONT_GEOMETRY_STUBS = ("uiFontStrings = {}\n" + GEOMETRY_STUBS).replace(
     "function o:GetStringWidth() return #self._text * 6 end",
     r"""function o:GetStringWidth()
-        local measured = { ["只看我会做"] = 78.77, ["只看盈利"] = 61.54,
-            ["只看活跃"] = 63.18, ["制造配方"] = 61.54 }
+        local measured = {
+            ["只看我会做"] = 78.77, ["只看盈利"] = 61.54, ["只看活跃"] = 63.18,
+            ["制造配方"] = 61.54, ["AH来源"] = 52.5128,
+            ["数量"] = 32.01, ["单价"] = 32.01, ["总价"] = 32.01,
+            ["手续费固定5%"] = 96.8205, ["批量风险"] = 63.1795,
+            ["只看可做"] = 63.1795, ["只看实测且不限量"] = 124.72,
+            ["只看操作量可控"] = 109.13, ["保守估值/浮盈"] = 99.2821,
+            ["本金(G)"] = 52.51, ["安全垫(铜)"] = 73.03,
+            ["物品ID/链接"] = 82.87, ["实盘(背/银/材/账)"] = 121.44,
+            ["物品(估/实·限)"] = 109.95, ["保本/安全垫%"] = 95.18,
+            ["保守日销/在售"] = 97.64, ["保守日利"] = 61.54,
+            ["单件净利"] = 61.54, ["折后/原价"] = 68.92,
+            ["最低/贴边"] = 67.28, ["折扣"] = 30.36,
+            ["选中行操作 · 数量=实盘目标 · 成本可空(未知)"] = 332.31,
+            ["填入光标物品"] = 93.54,
+        }
         if measured[self._text] then return measured[self._text] end
         local width, index = 0, 1
         while index <= #self._text do
@@ -280,6 +294,23 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                             collisions.append((first_name, second_name))
                 self.assertEqual(collisions, [])
                 self.assert_complete_static_text(mode)
+                if mode == "inventory":
+                    self.assertEqual(window.inventoryInputs["ah"]._points[1].x, 392)
+                    self.assertEqual(window.inventoryInputs["ah"]._w, 64)
+                    self.assertEqual(window.inventoryCursorButton._w, 100)
+                    widths = {text.GetText(text): text._w for text in self.values(self.lua.globals().uiFontStrings)
+                              if self.same(text._parent, window.inventoryFrame)}
+                    self.assertEqual(widths["AH来源"], 54)
+                    self.assertEqual(widths["数量"], 34)
+                    self.assertEqual(widths["单价"], 34)
+                    self.assertEqual(widths["总价"], 34)
+                    self.assertEqual(widths["保守估值/浮盈"], 102)
+                elif mode == "vendor":
+                    self.assertEqual(window.vendorHeaders["batch"]._w, 68)
+                    widths = {text.GetText(text): text._w for text in self.values(self.lua.globals().uiFontStrings)
+                              if self.same(text._parent, self.ns.window)}
+                    self.assertEqual(widths["手续费固定5%"], 100)
+                    self.assertEqual(widths["本金(G)"], 56)
 
     def test_open_sales_drawer_has_no_real_font_overlap_or_overflow(self):
         self.command("销售")

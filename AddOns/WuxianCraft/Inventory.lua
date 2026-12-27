@@ -1027,7 +1027,7 @@ local INV_COL = {
 	{ key = "average", title = "加权均价", x = 358, w = 80, align = "RIGHT" },
 	{ key = "holding", title = "持仓成本", x = 444, w = 100, align = "RIGHT" },
 	{ key = "current", title = "当前价·源", x = 550, w = 90, align = "RIGHT" },
-	{ key = "value", title = "保守估值/浮盈", x = 646, w = 100, align = "RIGHT" },
+	{ key = "value", title = "保守估值/浮盈", x = 646, w = 102, align = "RIGHT" },
 	{ key = "target", title = "目标买价", x = 752, w = 100, align = "RIGHT" },
 	{ key = "craft", title = "可做", x = 858, w = 44, align = "RIGHT" },
 	{ key = "status", title = "状态", x = 908, w = 88 },
@@ -1242,7 +1242,7 @@ function ns.MakeInventoryUI(w)
 	statusRule:SetColorTexture(1, 1, 1, 0.08)
 	Label("物品ID/链接", 14, -62, 86)
 	Input("watch", 100, -59, 120)
-	w.inventoryCursorButton = Button("填入光标物品", 226, -59, 96, function()
+	w.inventoryCursorButton = Button("填入光标物品", 226, -59, 100, function()
 		FillWatchFromCursor(w.inventoryInputs.watch)
 	end, "手动拿起背包物品后点此，只读取物品ID，不会使用/移动物品，也不会清空光标或写入库存")
 	Button("添加", 328, -59, 50, function()
@@ -1285,14 +1285,14 @@ function ns.MakeInventoryUI(w)
 	w.inventoryStatus:SetJustifyH("LEFT")
 	w.inventoryStatus:SetTextColor(0.82, 0.82, 0.82)
 	SetStatus("采购自动同步与制作自动归档已启用；手工台账可用")
-	Label("数量", 14, -90, 32)
+	Label("数量", 14, -90, 34)
 	Input("quantity", 50, -87, 48)
-	Label("单价", 102, -90, 32)
+	Label("单价", 102, -90, 34)
 	Input("unit", 138, -87, 70)
-	Label("总价", 212, -90, 32)
+	Label("总价", 212, -90, 34)
 	Input("total", 248, -87, 84)
-	Label("AH来源", 336, -90, 52)
-	Input("ah", 390, -87, 64)
+	Label("AH来源", 336, -90, 54)
+	Input("ah", 392, -87, 64)
 	Button("记采购", 462, -87, 72, function()
 		local input = w.inventoryInputs
 		local lot, reason = ns.RecordManualPurchase(ns.inventoryView.selected, input.quantity:GetText(),
