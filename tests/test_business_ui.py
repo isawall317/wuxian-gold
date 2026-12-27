@@ -224,6 +224,44 @@ class BusinessUITests(unittest.TestCase):
                         collisions.append((first_name, second_name))
             self.assertEqual(collisions, [])
 
+    def stale_business_frame(self):
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
+        window = self.ns.window
+        old_frame = window.businessFrame
+        old_frame.inputLabels = None
+        window._businessVer = "0.17.0"
+        old_frame.Show(old_frame)
+        return window, old_frame
+
+    def assert_rebuilt_business_frame(self, window, old_frame):
+        frame = window.businessFrame
+        self.assertFalse(self.lua.eval("rawequalRef(...)", frame, old_frame))
+        self.assertEqual(window._businessVer, "0.17.2")
+        self.assertFalse(old_frame.IsShown(old_frame))
+        self.assertIsNotNone(frame.inputLabels)
+        expected = {
+            "item": "物品ID", "quantity": "数量", "total": "总价", "unit": "单价",
+            "ah": "AH", "fee": "实际费", "note": "备注",
+        }
+        for key, text in expected.items():
+            with self.subTest(label=key):
+                actual = frame.inputLabels[key].GetText(frame.inputLabels[key])
+                self.assertEqual(actual, text)
+                self.assertNotIn("…", actual)
+
+    def test_apply_business_mode_rebuilds_a_stale_hot_loaded_frame(self):
+        window, old_frame = self.stale_business_frame()
+        self.ns.ApplyBusinessMode(window, True)
+        self.assert_rebuilt_business_frame(window, old_frame)
+        self.assertTrue(window.businessFrame.IsShown(window.businessFrame))
+
+    def test_render_business_rebuilds_a_stale_hot_loaded_frame(self):
+        window, old_frame = self.stale_business_frame()
+        self.ns.RenderBusiness(window)
+        self.assert_rebuilt_business_frame(window, old_frame)
+        review = window.businessFrame.review[3].GetText(window.businessFrame.review[3])
+        self.assertIn("实现利润=净回款-已匹配FIFO成本", review)
+
     def test_review_profit_formula_uses_an_ascii_minus(self):
         self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
         review = self.ns.window.businessFrame.review[3].GetText(self.ns.window.businessFrame.review[3])
@@ -288,8 +326,8 @@ class BusinessStaticTests(unittest.TestCase):
                 source += handle.read()
         with io.open(os.path.join(ADDON, "WuxianCraft.toc"), encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.17.1"', source)
-        self.assertIn("## Version: 0.17.1", toc)
+        self.assertIn('UI_VER = "0.17.2"', source)
+        self.assertIn("## Version: 0.17.2", toc)
         self.assertNotIn("−", source)
         self.assertLess(toc.index("Inventory.lua"), toc.index("Business.lua"))
         for forbidden in ("C_Timer", "NewTicker", 'SetScript("OnUpdate"', "hooksecurefunc", "ChatEdit_InsertLink",
