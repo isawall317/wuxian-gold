@@ -286,6 +286,38 @@ function ns.RecordManualSale(input)
 end
 
 -- ============================ Journalator 卖家显式导入 ============================
+-- seller 纯金币邮件没有 itemLink；只有本地元数据中唯一匹配的名称才可解析为 itemID。
+local function ResolveSellerItemID(invoice)
+	local itemID
+	if type(invoice.itemLink) == "string" then
+		itemID = Inventory.ParseItemID(invoice.itemLink)
+		if itemID then return itemID, "item_link" end
+	end
+	if invoice.itemID ~= nil then
+		itemID = Inventory.ParseItemID(invoice.itemID)
+		if itemID then return itemID, "item_id" end
+	end
+	local itemName = type(invoice.itemName) == "string" and Trim(invoice.itemName) or nil
+	if not itemName or itemName == "" then return nil, "unresolved_item_name" end
+	local data = rawget(_G, "WuxianCraftData")
+	local items = type(data) == "table" and type(data.items) == "table" and data.items or {}
+	local matches = {}
+	for id, item in pairs(items) do
+		local parsed = Inventory.ParseItemID(id)
+		local name = type(item) == "table" and type(item.name) == "string" and Trim(item.name) or nil
+		if parsed and name and name ~= "" and NormalizeName(name) == NormalizeName(itemName) then
+			matches[parsed] = true
+		end
+	end
+	local unique
+	for id in pairs(matches) do
+		if unique then return nil, "ambiguous_item_name" end
+		unique = id
+	end
+	if unique then return unique, "unique_name" end
+	return nil, "unresolved_item_name"
+end
+
 function Business.MapSellerInvoices(invoices, existing, context)
 	context = type(context) == "table" and context or {}
 	existing = type(existing) == "table" and existing or {}
@@ -299,14 +331,14 @@ function Business.MapSellerInvoices(invoices, existing, context)
 			local source = type(invoice.source) == "table" and invoice.source or {}
 			local character = type(source.character) == "string" and Trim(source.character) or nil
 			local realm = type(source.realm) == "string" and Trim(source.realm) or nil
-			local itemID = type(invoice.itemLink) == "string" and Inventory.ParseItemID(invoice.itemLink) or nil
+			local itemID, itemIDSource = ResolveSellerItemID(invoice)
 			local quantity = Inventory.ParseQuantity(invoice.count)
 			local gross = Copper(invoice.value, true)
 			local fee = invoice.consignment ~= nil and Copper(invoice.consignment, false) or nil
 			local at = Finite(invoice.time)
 			local actualAH = FactionAH(source.faction)
 			local why
-			if not itemID then why = "missing_item_link"
+			if not itemID then why = itemIDSource or "unresolved_item_name"
 			elseif not quantity then why = "invalid_count"
 			elseif not gross then why = "invalid_value"
 			elseif invoice.consignment == nil then why = "missing_consignment"
@@ -319,7 +351,8 @@ function Business.MapSellerInvoices(invoices, existing, context)
 			elseif not actualAH then why = "ah_unverifiable"
 			end
 			if why then
-				out.skipped[#out.skipped + 1] = { index = index, reason = why, itemID = itemID }
+				out.skipped[#out.skipped + 1] = { index = index, reason = why, itemID = itemID,
+					itemName = type(invoice.itemName) == "string" and invoice.itemName or nil }
 			else
 				local deposit = invoice.deposit ~= nil and Copper(invoice.deposit, false) or nil
 				local key = table.concat({ "journalator", character, realm, tostring(at), tostring(itemID),
@@ -328,7 +361,8 @@ function Business.MapSellerInvoices(invoices, existing, context)
 				local candidate = { operationID = key, dedupeKey = key, itemID = itemID, quantity = quantity,
 					gross = gross, fee = fee, feeSource = "journalator_consignment", ah = actualAH,
 					source = "journalator", time = at, timeSource = "mail_processed", deposit = deposit,
-					note = "Journalator 卖家邮件；押金未计入", evidence = { type = "journalator_seller_invoice" } }
+					note = "Journalator 卖家邮件；押金未计入",
+					evidence = { type = "journalator_seller_invoice", itemIDSource = itemIDSource } }
 				if existing[key] or seen[key] then out.duplicates = out.duplicates + 1
 				else seen[key] = true; out.candidates[#out.candidates + 1] = candidate end
 			end

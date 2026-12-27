@@ -227,6 +227,68 @@ class BusinessSalesTests(unittest.TestCase):
         self.assertEqual(self.ns.GetBusinessChar()["sales"][1]["ah"], "horde")
         self.assertEqual(self.ns.GetSelectedAH(), "neutral")
 
+    def test_seller_without_link_uses_unique_metadata_name_and_preserves_faction_fee(self):
+        self.lua.execute(r"""
+            WuxianCraftData.items[71001] = { name = "合成唯一成交物" }
+            Journalator = { State = { Logs = { Invoices = {
+                { invoiceType = "seller", itemName = "合成唯一成交物", count = 3,
+                    value = 1500, consignment = 75, deposit = 10, time = 12355,
+                    source = { character = "Tester", realm = "TestRealm", faction = "Horde" } },
+            } } } }
+        """)
+        self.ns.SelectAuctionHouse("neutral", "test")
+        result = self.ns.ImportJournalatorSales()
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["added"], result["skipped"]), (1, 0))
+        sale = self.ns.GetBusinessChar()["sales"][1]
+        self.assertEqual(sale["itemID"], 71001)
+        self.assertEqual((sale["quantity"], sale["gross"], sale["fee"], sale["net"]), (3, 1500, 75, 1425))
+        self.assertEqual(sale["ah"], "horde")
+        self.assertEqual(sale["feeSource"], "journalator_consignment")
+        self.assertEqual(sale["evidence"]["itemIDSource"], "unique_name")
+
+    def test_unresolved_and_ambiguous_names_are_counted_without_writes(self):
+        self.lua.execute(r"""
+            WuxianCraftData.items[71002] = { name = "合成同名物" }
+            WuxianCraftData.items[71003] = { name = "合成同名物" }
+            local source = { character = "Tester", realm = "TestRealm", faction = "Alliance" }
+            Journalator = { State = { Logs = { Invoices = {
+                { invoiceType = "seller", itemName = "合成未收录物", count = 1, value = 500,
+                    consignment = 25, deposit = 10, time = 12356, source = source },
+                { invoiceType = "seller", itemName = "合成同名物", count = 1, value = 500,
+                    consignment = 25, deposit = 10, time = 12357, source = source },
+            } } } }
+        """)
+        result = self.ns.ImportJournalatorSales()
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["added"], result["skipped"]), (0, 2))
+        reasons = [result["skippedReasons"][i]["reason"] for i in range(1, 3)]
+        self.assertEqual(reasons, ["unresolved_item_name", "ambiguous_item_name"])
+        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 0)
+        self.assertEqual(len(self.ns.GetInventoryChar()["entries"]), 0)
+        self.assertEqual(result["skippedReasons"][1]["itemName"], "合成未收录物")
+        self.assertEqual(result["skippedReasons"][2]["itemName"], "合成同名物")
+
+    def test_seller_item_link_and_explicit_item_id_precede_name_resolution(self):
+        self.lua.execute(r"""
+            WuxianCraftData.items[71004] = { name = "链接优先错误名称" }
+            WuxianCraftData.items[71005] = { name = "显式ID优先错误名称" }
+        """)
+        context = self.lua.table(character="Tester", realm="TestRealm")
+        source = self.lua.table(character="Tester", realm="TestRealm", faction="Alliance")
+        linked = self.lua.table(invoiceType="seller", itemLink="|Hitem:13468:0|h[链接]|h",
+            itemID=71004, itemName="不存在的物品名", count=1, value=500, consignment=25,
+            deposit=10, time=12358, source=source)
+        explicit = self.lua.table(invoiceType="seller", itemID=71005, itemName="不存在的物品名",
+            count=1, value=500, consignment=25, deposit=10, time=12359, source=source)
+        mapped = self.business.MapSellerInvoices(self.lua.table(linked, explicit), self.lua.table(), context)
+        self.assertEqual(len(mapped["candidates"]), 2)
+        self.assertEqual(mapped["candidates"][1]["itemID"], 13468)
+        self.assertEqual(mapped["candidates"][2]["itemID"], 71005)
+        self.assertEqual(mapped["candidates"][1]["evidence"]["itemIDSource"], "item_link")
+        self.assertEqual(mapped["candidates"][2]["evidence"]["itemIDSource"], "item_id")
+        self.assertEqual(mapped["candidates"][2]["ah"], "alliance")
+
     def test_journalator_explicit_import_dedupes_and_preserves_inventory(self):
         self.ns.RecordManualPurchase(13468, 5, 100, None, "horde")
         self.lua.globals().Journalator = self.lua.table(State=self.lua.table(

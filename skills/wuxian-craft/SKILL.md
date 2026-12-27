@@ -5,7 +5,7 @@
 ## 销售回款账本与真实利润闭环（0.17.0，Issue #35，基于 0.16.0）
 
 - **第四模式与手工成交**：同一 1010×546 窗口新增「经营账本」，`/zzlr 销售`、`/zzlr 经营` 或 `business|sales` 显式打开，不自动弹窗。物品/数量/总价或单价/部落·联盟·中立/可选实际手续费/备注/操作 ID 齐全后，点击「记成交」才写 `business.version=1`。默认手续费按数据费率四舍五入到铜，实际值优先；操作 ID 防双击重复记账。成功记账后不改任何成交字段时保留原 ID 供双击去重；修改物品/数量/总价/单价/AH/实际费/备注任一项后，仅在仍使用自动 ID 时续成未使用的新 ID，玩家手填 ID 不被覆盖。
-- **Journalator 卖家显式导入**：阶段 0 的源码和字段只读核实见 [docs/business-ledger.md](../../docs/business-ledger.md)。按钮只读 seller 发票的 `itemLink/count/value/consignment/time/source`，按当前角色与 Journalator realm 域过滤；`source.faction` 能映射部落/联盟时成交 AH 取该阵营，与当前查看的 AH 无关；无法映射（缺失/未知/中立）才跳过。缺字段、buyer、过期、撤单均不导入。无新事件、无轮询、不修改 Journalator，仍需玩家用一笔已知成交人工验收。
+- **Journalator 卖家显式导入**：阶段 0 的源码和字段只读核实见 [docs/business-ledger.md](../../docs/business-ledger.md)。按钮只读 seller 发票的 `itemLink/count/value/consignment/time/source`；纯金币 seller 邮件没有 `itemLink` 时，按 itemLink → 有效 `itemID` → `WuxianCraftData.items` 唯一名称的顺序解析，未收录或同名多 ID 跳过并计数。按当前角色与 Journalator realm 域过滤；`source.faction` 能映射部落/联盟时成交 AH 取该阵营，与当前查看的 AH 无关；无法映射（缺失/未知/中立）才跳过。缺字段、buyer、过期、撤单均不导入。无新事件、无轮询、不修改 Journalator，仍需玩家用一笔已知成交人工验收。
 - **原子 FIFO 与未知成本**：复用 `Inventory.AllocateFIFO`，成交扣减相应批次并写 `sale_out`、不可变 `sales` 流水。库存不足只匹配已有批次，其余记未知；未知批次/缺口不按 0、不造负库存。全部写入先预检，真实表写入失败也回滚批次、计数器和流水。
 - **真实利润与复盘**：今日/近 7 日/累计、SKU、库龄、已知成本占用、日均销量与简单周转。完整实现利润=净回款−FIFO COGS；有未知成本时展示「已知利润」并标成本不完整，不把部分值冒充完整净利。库龄≥30天标长期未售，周转至少跨 3 个自然日才估算，否则 `—`；押金/上架费未计。
 - **只读 expose**：`WB:Expose("business")` 返回只读经营报告，不创建经营存档。旧 `inventory`、采购/制作自动归档、制造/商人计算、三拍卖行、库存点击搜索与图形悬停卡全部保留。

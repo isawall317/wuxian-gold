@@ -11,7 +11,9 @@
 | 字段 | 可确证语义 | 本插件用途 |
 |---|---|---|
 | `invoiceType` | `"seller"` 为卖家成交邮件；`"buyer"` 为采购邮件 | 卖家导入只接受 `seller` |
-| `itemLink` | 发票对应物品链接 | 仅从此处解析 itemID；不以名称猜测 |
+| `itemLink` | 发票对应物品链接；seller 纯金币邮件通常没有此字段 | 能解析时优先使用 |
+| `itemID` | 可选显式物品 ID | 链接不可用时，仅接受有效正整数 |
+| `itemName` | seller 纯金币邮件的物品名称 | 无链接/有效 ID 时，仅在 `WuxianCraftData.items[id].name` 中唯一匹配才使用；同名多 ID 或未收录跳过 |
 | `count` | 整批数量 | 销售数量 |
 | `value` | 该封邮件的整批金额 | 成交总额 |
 | `consignment` | 邮件记录的佣金/手续费字段 | 卖家实际手续费；缺失或非法即跳过，不当作 0 |
@@ -19,7 +21,7 @@
 | `time` | Journalator 收到/处理邮件时调用 `time()` 的时点 | 记为 `mail_processed`，不是拍卖行成交时刻 |
 | `source` | `{character, realm, faction}` | 角色、Journalator realm 域及阵营证据 |
 
-游戏只读字段检查实际同时观察到 `buyer` 和 `seller`，上述字段名均存在。`consignment` 的「邮件字段位置」由 Journalator 源码确证；它是否与本客户端每类商品的实际应收手续费完全一致，仍需玩家用一笔已知成交做验收。
+游戏只读字段检查实际同时观察到 `buyer` 和 `seller`；seller 的纯金币邮件字段为 `invoiceType/itemName/count/value/consignment/deposit/time/source`（部分还有 `playerName`），其 `itemLink` 和 `itemID` 可缺省。`ProcessMailWithMoney` 对无物品附件的 seller 邮件调用 `SaveInvoice` 时不传 `itemLink`。本版不把名称当作模糊猜测：只接受本地数据物品名的唯一精确匹配；未收录名称以 `unresolved_item_name` 跳过，同名多 ID 以 `ambiguous_item_name` 跳过，均计数且不写库。一次只读计数中，93 条 seller 的 58 个不同名称有 53 个可在当前 `WuxianCraftData.items` 唯一解析、0 个歧义、5 个未收录；这些是数量统计，不含任何真实名称样本。`consignment` 的「邮件字段位置」由 Journalator 源码确证；它是否与本客户端每类商品的实际应收手续费完全一致，仍需玩家用一笔已知成交做验收。
 
 去重键为：
 
@@ -76,7 +78,7 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 
 1. 完整重启游戏以加载新增 Lua 与 `.toc`，切换制造/商人/库存/经营，确认旧入口、三拍卖行、翻页和真实点击链不变。
 2. 先手工记一笔已知成交，检查手续费、净回款、FIFO 扣减、重复操作 ID 和重启后的持久化；再用库存不足/未知成本批次确认界面明确显示未知。
-3. 对一笔已知卖家邮件点击「导入卖家成交」，核对 `value`、`consignment`、角色/域/阵营过滤及重复导入；中立与不可确证记录应跳过。
+3. 对一笔已知卖家邮件点击「导入卖家成交」，核对 `value`、`consignment`、角色/域过滤及重复导入；无 `itemLink` 的纯金币邮件应仅按唯一名称解析，未收录/歧义明确跳过；成交 AH 应取 `source.faction`，与当前查看 AH 无关；未知/中立 faction 记录应跳过。
 4. 目视检查 1010×546 页面、长物品名/操作 ID 截断、未知 `—`、库龄和周转展示。离线几何测试不等于玩家屏幕截图验收。
 5. 退款/冲正、跨服务器/跨阵营历史、重复合法同键邮件、归档记录加载路径尚不能用合成测试替代真实验收。
 
