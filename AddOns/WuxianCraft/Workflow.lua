@@ -1,7 +1,7 @@
--- 无限千金（WuxianCraft）0.18.0：六阶段流程编排、今日经营、生产骨架与只读复盘
+-- 无限千金（WuxianCraft）0.18.1：六阶段流程编排、今日经营、生产骨架与只读复盘
 -- 只读取现有经营/库存报告；不生成生产计划，不写存档，不触发交易或制作。
 local addonName, ns = ...
-local UI_VER = "0.18.0"
+local UI_VER = "0.18.1"
 local TARGET_COPPER = 10000000
 local STAGE = {
 	today = { "todayFrame", "今日经营 · 从现有账目看下一步" },
@@ -200,13 +200,25 @@ function ns.ApplyWorkflowMode(w, mode)
 	end
 end
 
-local function GetReports()
-	-- 只读快照：与 WB:Expose 相同的 peek 路径，空存档时绝不初始化 business/inventory。
-	local business = ns.GetBusinessReadOnlyReport and ns.GetBusinessReadOnlyReport()
-		or (ns.GetBusinessReport and ns.GetBusinessReport()) or {}
-	local inventory = ns.GetInventoryReadOnlyReport and ns.GetInventoryReadOnlyReport()
-		or (ns.GetInventoryReport and ns.GetInventoryReport()) or { items = {} }
-	return type(business) == "table" and business or {}, type(inventory) == "table" and inventory or { items = {} }
+local function GetReports(reports)
+	local business = reports and reports.business
+	if not business then
+		-- 经营页沿用原页面 getter；流程页和其他阶段保持与 WB:Expose 相同的只读 peek 路径。
+		business = ns.mode == "business" and ns.GetBusinessReport and ns.GetBusinessReport()
+			or ns.GetBusinessReadOnlyReport and ns.GetBusinessReadOnlyReport()
+			or (ns.GetBusinessReport and ns.GetBusinessReport()) or {}
+		business = type(business) == "table" and business or {}
+		if reports then reports.business = business end
+	end
+	local inventory = reports and reports.inventory
+	if not inventory then
+		inventory = ns.mode == "inventory" and ns.GetInventoryReport and ns.GetInventoryReport()
+			or ns.GetInventoryReadOnlyReport and ns.GetInventoryReadOnlyReport()
+			or (ns.GetInventoryReport and ns.GetInventoryReport()) or { items = {} }
+		inventory = type(inventory) == "table" and inventory or { items = {} }
+		if reports then reports.inventory = inventory end
+	end
+	return business, inventory
 end
 
 local function InventorySummary(report)
@@ -238,10 +250,10 @@ local function QualityCount(business, inventory)
 	return count
 end
 
-function ns.RenderWorkflowStatus(w)
+function ns.RenderWorkflowStatus(w, reports)
 	if not w then return end
 	if w._workflowVer ~= UI_VER then ns.MakeWorkflowUI(w) end
-	local business, inventory = GetReports()
+	local business, inventory = GetReports(reports)
 	local today = business.today or {}
 	local stock = InventorySummary(inventory)
 	local profit = today.costComplete and ("完整利润 " .. Money(today.profit))
@@ -335,14 +347,14 @@ local function RenderReview(f, business, inventory)
 	Fit(f.quality, "数据质量 · " .. (#quality > 0 and table.concat(quality, "；") or "未发现当前报告可识别的数据质量问题"), 970)
 end
 
-function ns.RenderWorkflow(w)
+function ns.RenderWorkflow(w, reports)
 	if not w or w._workflowVer ~= UI_VER then ns.MakeWorkflowUI(w) end
 	local key = ns.mode
 	local config = STAGE[key]
 	if not config then return end
 	local frame = w[config[1]]
 	Fit(w.sub, config[2], 982)
-	local business, inventory = GetReports()
+	local business, inventory = GetReports(reports)
 	if key == "today" then RenderToday(frame, business, inventory)
 	elseif key == "produce" then RenderProduce(frame, business, inventory)
 	elseif key == "review" then RenderReview(frame, business, inventory) end

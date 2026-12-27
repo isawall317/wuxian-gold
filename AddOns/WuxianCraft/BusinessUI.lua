@@ -1,8 +1,8 @@
--- 无限千金（WuxianCraft）0.18.0：销售主表与按需右侧「记成交」抽屉
+-- 无限千金（WuxianCraft）0.18.1：销售主表与按需右侧「记成交」抽屉
 -- 仅响应玩家显式按钮/行点击；不搜索、不制作、不买卖、不挂单、不发送邮件。
 local addonName, ns = ...
 local Inventory = ns.Inventory
-local UI_VER = "0.18.0"
+local UI_VER = "0.18.1"
 local BUSINESS_ROWS = 12
 local TABLE_WIDTH = 994
 local COMPACT_WIDTH = 690
@@ -342,9 +342,9 @@ function ns.ApplyBusinessMode(w, shown)
 	if not shown and w.businessFrame then ns.CloseSaleDrawer() end
 end
 
-function ns.RenderBusiness(w)
+function ns.RenderBusiness(w, reports)
 	if not w.businessFrame or w._businessVer ~= UI_VER then ns.MakeBusinessUI(w) end
-	local report = ns.GetBusinessReport()
+	local report = reports and reports.business or ns.GetBusinessReport()
 	local summaries = { report.today, report.week, report.all }
 	local compact = ("今日 · %s ｜ 7日 · %s ｜ 累计 · %s"):format(SummaryText(summaries[1]),
 		SummaryText(summaries[2]), SummaryText(summaries[3]))

@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.18.0：原料库存、采购/制作 FIFO 与经营销售联动
+-- 无限千金（WuxianCraft）0.18.1：原料库存、采购/制作 FIFO 与经营销售联动
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator 是可选只读来源：登录/邮箱等事件自动同步，原「导入 Journalator」手动按钮保留。
@@ -552,7 +552,7 @@ local function ConservativeSale(pm, itemID, out, fee)
 	return consPrice * (out or 1) * (1 - fee), rec, consPrice
 end
 
-function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical)
+function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical, prepared)
 	itemID = Inventory.ParseItemID(itemID)
 	fee = FiniteNumber(fee) or 0.05
 	targetRate = FiniteNumber(targetRate) or TARGET_RATE
@@ -567,54 +567,74 @@ function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical)
 	out.currentPriceSource = type(rec) == "table" and rec.src or nil
 	out.currentPriceTime = type(rec) == "table" and FiniteNumber(rec.t) or (type(pm) == "table" and pm.observed or nil)
 	if net then out.resaleTarget = net * (1 - targetRate) end
-	for _, row in ipairs(type(rows) == "table" and rows or {}) do
-		local use, related = 0, false
-		for _, reagent in ipairs(row.reags or {}) do
-			if Inventory.ParseItemID(reagent[1]) == itemID then
-				related = true
-				use = use + (FiniteNumber(reagent[2]) or 0)
+	local function AddRecipe(row, use, otherCost, valid, revenue, outCount, mainPrice, mainRec)
+		if not use or use <= 0 or not valid or not mainPrice or revenue <= 0 then
+			out.skipped = out.skipped + 1
+		else
+			local cons = ns.CalculateConservative({ cost = otherCost > 0 and otherCost or 1,
+				revenue = revenue, price = mainPrice, qty = type(mainRec) == "table" and FiniteNumber(mainRec.q) or 0,
+				out = outCount, fee = fee, known = true,
+				nextPrice = type(mainRec) == "table" and FiniteNumber(mainRec.p2) or nil })
+			local rowConsPrice = type(cons) == "table" and FiniteNumber(cons.price) or nil
+			if not rowConsPrice then
+				out.skipped = out.skipped + 1
+			else
+				local conservativeNet = rowConsPrice * outCount * (1 - fee)
+				local targetProfit = conservativeNet * targetRate
+				local breakEven = (conservativeNet - otherCost) / use
+				local target = (conservativeNet - otherCost - targetProfit) / use
+				local count = physical ~= nil and math.floor(physical / use) or nil
+				out.recipes[#out.recipes + 1] = { item = row.item, name = row.name or row.recipe,
+					recipe = row.recipe, use = use, out = outCount, otherCost = otherCost,
+					conservativeNet = conservativeNet, breakEven = breakEven, target = target,
+					craftCount = count }
+				if not out.maxCraftCount or (count or -1) > out.maxCraftCount then out.maxCraftCount = count end
 			end
 		end
-		if related then
-			local otherCost, valid = 0, true
-			for _, reagent in ipairs(row.reags or {}) do
-				if Inventory.ParseItemID(reagent[1]) ~= itemID then
-					local price = PositivePrice(pm, reagent[1])
-					if price then otherCost = otherCost + price * (FiniteNumber(reagent[2]) or 0)
+	end
+	if prepared and itemID then
+		for _, relation in ipairs(prepared[itemID] or {}) do
+			local recipe = relation.recipe
+			local otherCost, valid = 0, recipe.productsValid
+			-- 保留原材料顺序与原始价格键；只复用解析结果，不汇总后相减而改变浮点结果。
+			for _, reagent in ipairs(recipe.reagents) do
+				if reagent.itemID ~= itemID then
+					if reagent.price then otherCost = otherCost + reagent.price * reagent.quantity
 					else valid = false end
 				end
 			end
-			local revenue = 0
-			for _, product in ipairs(row.prods or {}) do
-				local price = PositivePrice(pm, product[1])
-				if price then revenue = revenue + price * (FiniteNumber(product[2]) or 0)
-				else valid = false end
-			end
-			local outCount = math.max(1, FiniteNumber(row.out) or 1)
-			local mainPrice = PositivePrice(pm, row.item)
-			if not use or use <= 0 or not valid or not mainPrice or revenue <= 0 then
-				out.skipped = out.skipped + 1
-			else
-				local mainRec = pm[row.item]
-				local cons = ns.CalculateConservative({ cost = otherCost > 0 and otherCost or 1,
-					revenue = revenue, price = mainPrice, qty = type(mainRec) == "table" and FiniteNumber(mainRec.q) or 0,
-					out = outCount, fee = fee, known = true,
-					nextPrice = type(mainRec) == "table" and FiniteNumber(mainRec.p2) or nil })
-				local rowConsPrice = type(cons) == "table" and FiniteNumber(cons.price) or nil
-				if not rowConsPrice then
-					out.skipped = out.skipped + 1
-				else
-					local conservativeNet = rowConsPrice * outCount * (1 - fee)
-					local targetProfit = conservativeNet * targetRate
-					local breakEven = (conservativeNet - otherCost) / use
-					local target = (conservativeNet - otherCost - targetProfit) / use
-					local count = physical ~= nil and math.floor(physical / use) or nil
-					out.recipes[#out.recipes + 1] = { item = row.item, name = row.name or row.recipe,
-						recipe = row.recipe, use = use, out = outCount, otherCost = otherCost,
-						conservativeNet = conservativeNet, breakEven = breakEven, target = target,
-						craftCount = count }
-					if not out.maxCraftCount or (count or -1) > out.maxCraftCount then out.maxCraftCount = count end
+			AddRecipe(recipe.row, relation.use, otherCost, valid, recipe.revenue,
+				recipe.outCount, recipe.mainPrice, recipe.mainRec)
+		end
+	else
+		-- 公共纯计算入口保持原行为；无效目标 ID（解析为 nil）也走这条原扫描路径。
+		for _, row in ipairs(type(rows) == "table" and rows or {}) do
+			local use, related = 0, false
+			for _, reagent in ipairs(row.reags or {}) do
+				if Inventory.ParseItemID(reagent[1]) == itemID then
+					related = true
+					use = use + (FiniteNumber(reagent[2]) or 0)
 				end
+			end
+			if related then
+				local otherCost, valid = 0, true
+				for _, reagent in ipairs(row.reags or {}) do
+					if Inventory.ParseItemID(reagent[1]) ~= itemID then
+						local price = PositivePrice(pm, reagent[1])
+						if price then otherCost = otherCost + price * (FiniteNumber(reagent[2]) or 0)
+						else valid = false end
+					end
+				end
+				local revenue = 0
+				for _, product in ipairs(row.prods or {}) do
+					local price = PositivePrice(pm, product[1])
+					if price then revenue = revenue + price * (FiniteNumber(product[2]) or 0)
+					else valid = false end
+				end
+				local outCount = math.max(1, FiniteNumber(row.out) or 1)
+				local mainPrice = PositivePrice(pm, row.item)
+				local mainRec = type(pm) == "table" and pm[row.item] or nil
+				AddRecipe(row, use, otherCost, valid, revenue, outCount, mainPrice, mainRec)
 			end
 		end
 	end
@@ -630,6 +650,36 @@ function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical)
 	if craft ~= nil and (resale == nil or craft >= resale) then out.target, out.targetSource = craft, "craft"
 	elseif resale ~= nil then out.target, out.targetSource = resale, "resale" end
 	return out
+end
+
+-- 每次库存报告只扫描一遍配方：目标物品 -> 相关配方，材料 ID 在每个配方中仅解析一次。
+local function BuildTargetIndex(pm, rows)
+	local byItem = {}
+	for _, row in ipairs(type(rows) == "table" and rows or {}) do
+		local reagents, useByItem = {}, {}
+		for _, reagent in ipairs(row.reags or {}) do
+			local itemID = Inventory.ParseItemID(reagent[1])
+			local price = PositivePrice(pm, reagent[1])
+			local quantity = FiniteNumber(reagent[2]) or 0
+			reagents[#reagents + 1] = { itemID = itemID, price = price, quantity = quantity }
+			if itemID then useByItem[itemID] = (useByItem[itemID] or 0) + quantity end
+		end
+		local revenue, productsValid = 0, true
+		for _, product in ipairs(row.prods or {}) do
+			local price = PositivePrice(pm, product[1])
+			if price then revenue = revenue + price * (FiniteNumber(product[2]) or 0)
+			else productsValid = false end
+		end
+		local mainPrice, mainRec = PositivePrice(pm, row.item)
+		local recipe = { row = row, reagents = reagents, revenue = revenue, productsValid = productsValid,
+			outCount = math.max(1, FiniteNumber(row.out) or 1), mainPrice = mainPrice, mainRec = mainRec }
+		for itemID, use in pairs(useByItem) do
+			local relations = byItem[itemID]
+			if not relations then relations = {}; byItem[itemID] = relations end
+			relations[#relations + 1] = { recipe = recipe, use = use }
+		end
+	end
+	return byItem
 end
 
 function Inventory.ComputeValuation(input)
@@ -946,14 +996,17 @@ local function BuildInventoryReport(pm, itemFilter, char)
 	local out = { version = INVENTORY_VERSION, ah = pm and pm.ah or ns.GetSelectedAH(),
 		character = CopyTable(char.identity), targetRate = TARGET_RATE, items = {} }
 	local chain = ns.GetChain and ns.GetChain(pm, out.ah) or nil
+	local rows = type(data.rows) == "table" and data.rows or {}
 	itemFilter = Inventory.ParseItemID(itemFilter)
+	-- 单物品查询维持原按需计算；完整报告则一次建索引，避免 N 个关注物品重复全表扫描。
+	local targetIndex = not itemFilter and BuildTargetIndex(pm, rows) or nil
 	for _, entry in ipairs(SortedWatch(char)) do
 		local id = entry.itemID
 		if not itemFilter or itemFilter == id then
 			local meta = ItemMetadata(id)
 			local physical = Inventory.ReadPhysical(id)
 			local summary = Inventory.SummarizeLots(char.lots, id)
-			local targets = Inventory.ComputeTargets(id, pm, data.rows or {}, fee, TARGET_RATE, physical.quantity)
+			local targets = Inventory.ComputeTargets(id, pm, rows, fee, TARGET_RATE, physical.quantity, targetIndex)
 			local valuation = Inventory.ComputeValuation({ physical = physical.quantity, ledger = summary,
 				currentPrice = targets.currentPrice, conservativeNet = targets.conservativeNet })
 			local lots = {}
@@ -1019,7 +1072,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.18.0"
+local UI_VER = "0.18.1"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 132, align = "RIGHT" },
@@ -1373,9 +1426,9 @@ function ns.ApplyInventoryMode(w, shown)
 	if not shown and ns.HideRowCard then ns.HideRowCard() end
 end
 
-function ns.RenderInventory(w)
+function ns.RenderInventory(w, reports)
 	if not w.inventoryFrame or w._inventoryVer ~= UI_VER then ns.MakeInventoryUI(w) end
-	local report = ns.GetInventoryReport()
+	local report = reports and reports.inventory or ns.GetInventoryReport()
 	local view = ns.inventoryView
 	local rows = report.items
 	view.pages = math.max(1, math.ceil(#rows / INV_ROWS))
