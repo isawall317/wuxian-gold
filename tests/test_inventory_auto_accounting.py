@@ -341,9 +341,9 @@ class InventoryAutoAccountingStaticTests(unittest.TestCase):
             main = handle.read()
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertTrue('UI_VER = "0.17.1"' in source, "inventory UI must be 0.17.1")
-        self.assertTrue('WINDOW_VER = "0.17.1"' in main, "main window must be 0.17.1")
-        self.assertTrue("## Version: 0.17.1" in toc, "toc must be 0.17.1")
+        self.assertTrue('UI_VER = "0.17.2"' in source, "inventory UI must be 0.17.2")
+        self.assertTrue('WINDOW_VER = "0.17.2"' in main, "main window must be 0.17.2")
+        self.assertTrue("## Version: 0.17.2" in toc, "toc must be 0.17.2")
         for forbidden in ("C_Timer.NewTicker", 'SetScript("OnUpdate"', "hooksecurefunc",
                           "ChatEdit_InsertLink", "C_TradeSkillUI.CraftRecipe", "C_TradeSkillUI.RecraftRecipe"):
             self.assertNotIn(forbidden, source)

@@ -408,6 +408,31 @@ class InventoryUXTests(unittest.TestCase):
         self.assertEqual((point.point, point.relativePoint), ("TOPRIGHT", "TOPLEFT"))
         self.assertEqual(point.x, -10)
 
+    def stale_inventory_frame(self):
+        self.open_inventory()
+        window = self.ns.window
+        old_frame = window.inventoryFrame
+        window._inventoryVer = "0.17.0"
+        old_frame.Show(old_frame)
+        return window, old_frame
+
+    def assert_rebuilt_inventory_frame(self, window, old_frame):
+        self.assertFalse(self.lua.eval("rawequalRef(...)", window.inventoryFrame, old_frame))
+        self.assertEqual(window._inventoryVer, "0.17.2")
+        self.assertFalse(old_frame.IsShown(old_frame))
+        self.assertEqual(len(window.inventoryFrame.rows), 15)
+
+    def test_apply_inventory_mode_rebuilds_a_stale_hot_loaded_frame(self):
+        window, old_frame = self.stale_inventory_frame()
+        self.ns.ApplyInventoryMode(window, True)
+        self.assert_rebuilt_inventory_frame(window, old_frame)
+        self.assertTrue(window.inventoryFrame.IsShown(window.inventoryFrame))
+
+    def test_render_inventory_rebuilds_a_stale_hot_loaded_frame(self):
+        window, old_frame = self.stale_inventory_frame()
+        self.ns.RenderInventory(window)
+        self.assert_rebuilt_inventory_frame(window, old_frame)
+
     def test_inventory_control_bands_and_fifteen_rows_do_not_overlap_or_overflow(self):
         self.open_inventory()
         frame = self.ns.window.inventoryFrame
@@ -463,10 +488,10 @@ class InventoryUXStaticTests(unittest.TestCase):
             main = handle.read()
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.17.1"', inventory)
-        self.assertIn('WINDOW_VER = "0.17.1"', main)
-        self.assertIn("## Version: 0.17.1", toc)
-        self.assertIn("0.17.1", toc.split("\n", 4)[2])
+        self.assertIn('UI_VER = "0.17.2"', inventory)
+        self.assertIn('WINDOW_VER = "0.17.2"', main)
+        self.assertIn("## Version: 0.17.2", toc)
+        self.assertIn("0.17.2", toc.split("\n", 4)[2])
         self.assertIn("function ns.ClickInventoryRow", inventory)
         click_source = inventory.split("function ns.ClickInventoryRow", 1)[1].split("\nfunction ", 1)[0]
         for forbidden in ("C_Timer", "OpenRecipe", "OpenTradeSkill", "CraftRecipe", "RecraftRecipe",

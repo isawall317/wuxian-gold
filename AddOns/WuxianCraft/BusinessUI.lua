@@ -1,8 +1,8 @@
--- 无限千金（WuxianCraft）0.17.1：第四模式「经营账本」界面
+-- 无限千金（WuxianCraft）0.17.2：第四模式「经营账本」界面
 -- 仅响应玩家显式按钮/行点击；不搜索、不制作、不买卖、不挂单、不发送邮件。
 local addonName, ns = ...
 local Inventory = ns.Inventory
-local UI_VER = "0.17.1"
+local UI_VER = "0.17.2"
 local BUSINESS_ROWS = 8
 local BUSINESS_COL = {
 	{ key = "time", title = "时间", x = 14, w = 66 },
@@ -281,14 +281,14 @@ end
 
 function ns.ApplyBusinessMode(w, shown)
 	if not w then return end
-	if not w.businessFrame then ns.MakeBusinessUI(w) end
+	if not w.businessFrame or w._businessVer ~= UI_VER then ns.MakeBusinessUI(w) end
 	if w.businessFrame then
 		if shown then w.businessFrame:Show() else w.businessFrame:Hide() end
 	end
 end
 
 function ns.RenderBusiness(w)
-	if not w.businessFrame then ns.MakeBusinessUI(w) end
+	if not w.businessFrame or w._businessVer ~= UI_VER then ns.MakeBusinessUI(w) end
 	local report = ns.GetBusinessReport()
 	local summaries = { report.today, report.week, report.all }
 	for index, summary in ipairs(summaries) do
