@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.18.0：六阶段经营流程驾驶舱 + 原制造/商人/库存/销售功能
+-- 无限千金（WuxianCraft）0.18.1：六阶段经营流程驾驶舱 + 原制造/商人/库存/销售功能
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索或浏览物品时，插件只读 C_AuctionHouse 结果并记录（最新，每次都更新）
@@ -3323,7 +3323,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.18.0"
+local WINDOW_VER = "0.18.1"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -3869,11 +3869,13 @@ end
 function ns.Render(force)
 	local w = ns.window
 	if not w or (not force and not w:IsShown()) then return end
+	-- 报告只在本次刷新内共享；离开 Render 后即失效，不跨事件缓存业务或库存快照。
+	local reports = {}
 	if ns.HideRowCard then ns.HideRowCard() end
 	if ns.RenderAHSelector then ns.RenderAHSelector() end
-	if ns.RenderWorkflowStatus then ns.RenderWorkflowStatus(w) end
+	if ns.RenderWorkflowStatus then ns.RenderWorkflowStatus(w, reports) end
 	if ns.mode == "today" or ns.mode == "produce" or ns.mode == "review" then
-		if ns.RenderWorkflow then ns.RenderWorkflow(w) end
+		if ns.RenderWorkflow then ns.RenderWorkflow(w, reports) end
 		return
 	end
 	local d = EnsureData()
@@ -3882,11 +3884,11 @@ function ns.Render(force)
 		return
 	end
 	if ns.mode == "inventory" then
-		if ns.RenderInventory then ns.RenderInventory(w) end
+		if ns.RenderInventory then ns.RenderInventory(w, reports) end
 		return
 	end
 	if ns.mode == "business" then
-		if ns.RenderBusiness then ns.RenderBusiness(w) end
+		if ns.RenderBusiness then ns.RenderBusiness(w, reports) end
 		return
 	end
 	if ns.mode == "vendor" then

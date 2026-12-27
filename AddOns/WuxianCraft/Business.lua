@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.18.0：销售回款账本、FIFO 成本匹配与经营复盘
+-- 无限千金（WuxianCraft）0.18.1：销售回款账本、FIFO 成本匹配与经营复盘
 -- 只有玩家显式点击按钮才记成交/导入；不买卖、不挂单、不修改 Journalator。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
