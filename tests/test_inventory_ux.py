@@ -452,7 +452,7 @@ class InventoryUXTests(unittest.TestCase):
         self.assertEqual({button.GetText(button) for button in self.lua_values(self.ns.window.ahButtons)},
                          {"部落", "联盟", "中立"})
         self.assertEqual({button.GetText(button) for button in self.lua_values(self.ns.window.modeButtons)},
-                         {"制造配方", "商人套利", "原料库存"})
+                         {"制造配方", "商人套利", "原料库存", "经营账本"})
 
 
 class InventoryUXStaticTests(unittest.TestCase):
@@ -463,10 +463,10 @@ class InventoryUXStaticTests(unittest.TestCase):
             main = handle.read()
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.16.0"', inventory)
-        self.assertIn('WINDOW_VER = "0.16.0"', main)
-        self.assertIn("## Version: 0.16.0", toc)
-        self.assertIn("0.16.0", toc.split("\n", 4)[2])
+        self.assertIn('UI_VER = "0.17.0"', inventory)
+        self.assertIn('WINDOW_VER = "0.17.0"', main)
+        self.assertIn("## Version: 0.17.0", toc)
+        self.assertIn("0.17.0", toc.split("\n", 4)[2])
         self.assertIn("function ns.ClickInventoryRow", inventory)
         click_source = inventory.split("function ns.ClickInventoryRow", 1)[1].split("\nfunction ", 1)[0]
         for forbidden in ("C_Timer", "OpenRecipe", "OpenTradeSkill", "CraftRecipe", "RecraftRecipe",

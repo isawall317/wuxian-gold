@@ -1,0 +1,511 @@
+-- 无限千金（WuxianCraft）0.17.0：销售回款账本、FIFO 成本匹配与经营复盘
+-- 只有玩家显式点击按钮才记成交/导入；不买卖、不挂单、不修改 Journalator。
+local addonName, ns = ...
+local WB = ns.WB or { Expose = function() end }
+local Inventory = ns.Inventory
+local Business = { SummarizeLots = Inventory.SummarizeLots }
+ns.Business = Business
+
+local BUSINESS_VERSION = 1
+local STALE_DAYS = 30
+local MAX_MONEY = 1e15
+
+local function Trim(value)
+	return tostring(value or ""):match("^%s*(.-)%s*$")
+end
+
+local function Finite(value)
+	local ok, number = pcall(tonumber, value)
+	if not ok or type(number) ~= "number" or number ~= number
+		or number == math.huge or number == -math.huge then return nil end
+	return number
+end
+
+local function Integer(value)
+	return value ~= nil and value == math.floor(value)
+end
+
+local function Now()
+	local ok, value = pcall(time)
+	return ok and Finite(value) or nil
+end
+
+local function Copy(source)
+	local out = {}
+	if type(source) == "table" then for key, value in pairs(source) do out[key] = value end end
+	return out
+end
+
+local function NormalizeName(value)
+	return (Trim(value):lower():gsub("[-%s]+", " "))
+end
+
+local function OperationID(value)
+	if type(value) ~= "string" and type(value) ~= "number" then return nil end
+	local text = Trim(value)
+	return #text >= 1 and #text <= 128 and text or nil
+end
+
+local function Copper(value, positive)
+	if type(value) == "boolean" or value == nil then return nil end
+	value = Inventory.ParseCopper(value)
+	if not value or value > MAX_MONEY or (positive and value <= 0) then return nil end
+	return value
+end
+
+local function AH(value)
+	value = Trim(value):lower()
+	local aliases = { horde = "horde", alliance = "alliance", neutral = "neutral",
+		["部落"] = "horde", ["联盟"] = "alliance", ["中立"] = "neutral" }
+	return aliases[value]
+end
+
+local function FactionAH(value)
+	value = Trim(value):lower()
+	return value == "horde" and "horde" or value == "alliance" and "alliance" or nil
+end
+
+local function EnsureBusinessDB()
+	local db = ns.GetDB()
+	if type(db.business) ~= "table" then
+		if db.business ~= nil then
+			db.legacy = type(db.legacy) == "table" and db.legacy or {}
+			if db.legacy.business_root == nil then
+				db.legacy.business_root = db.business
+				db.legacy.business_note = "异常经营域仅备份，未并入销售账本"
+			end
+		end
+		db.business = {}
+	end
+	local business = db.business
+	business.version = BUSINESS_VERSION
+	if type(business.chars) ~= "table" then business.chars = {} end
+	return business
+end
+ns.EnsureBusinessDB = EnsureBusinessDB
+
+local function NewChar(identity)
+	return { identity = Copy(identity), sales = {}, saleOut = {}, imported = {}, nextSale = 0 }
+end
+
+function ns.GetBusinessChar()
+	local identity = ns.GetInventoryChar().identity
+	local business = EnsureBusinessDB()
+	local char = business.chars[identity.key]
+	if type(char) ~= "table" then
+		char = NewChar(identity)
+		business.chars[identity.key] = char
+	end
+	char.identity = Copy(identity)
+	for _, key in ipairs({ "sales", "saleOut", "imported" }) do
+		if type(char[key]) ~= "table" then
+			if char[key] ~= nil then
+				local db = ns.GetDB()
+				db.legacy = type(db.legacy) == "table" and db.legacy or {}
+				db.legacy.business_recovered = type(db.legacy.business_recovered) == "table" and db.legacy.business_recovered or {}
+				db.legacy.business_recovered[identity.key] = db.legacy.business_recovered[identity.key] or {}
+				db.legacy.business_recovered[identity.key][key] = char[key]
+			end
+			char[key] = {}
+		end
+	end
+	char.nextSale = Finite(char.nextSale) or 0
+	return char
+end
+
+local function PeekBusinessChar()
+	local identity = ns.GetInventoryChar().identity
+	local db = ns.GetDB()
+	local business = type(db.business) == "table" and db.business or nil
+	local chars = business and type(business.chars) == "table" and business.chars or nil
+	local char = chars and chars[identity.key] or nil
+	if type(char) ~= "table" then return NewChar(identity), ns.GetInventoryChar() end
+	return char, ns.GetInventoryChar()
+end
+
+local function ValidPlan(allocation, quantity)
+	if type(allocation) ~= "table" or allocation.quantity + allocation.shortage ~= quantity then return false end
+	local total = 0
+	for _, part in ipairs(allocation.allocations or {}) do
+		local lot = part.lot
+		local remaining = type(lot) == "table" and Finite(lot.remaining) or nil
+		local take = Finite(part.quantity)
+		local id = type(lot) == "table" and Finite(lot.id) or nil
+		if not remaining or not take or not id or not Integer(remaining) or not Integer(take)
+			or not Integer(id) or take <= 0 or take > remaining or part.lotID ~= lot.id then return false end
+		if part.cost ~= nil and (not Finite(part.cost) or not Integer(part.cost) or part.cost < 0) then return false end
+		total = total + take
+	end
+	return total + allocation.shortage == quantity and Integer(allocation.knownCost)
+		and allocation.knownCost >= 0 and allocation.knownCost <= MAX_MONEY
+end
+
+local function ValidateSale(input)
+	if type(input) ~= "table" then return nil, "invalid_input" end
+	local itemID = Inventory.ParseItemID(input.itemID)
+	if input.source == "journalator" and input.feeSource == "journalator_consignment" then
+		local quantity = Inventory.ParseQuantity(input.quantity)
+		local ah = AH(input.ah)
+		if not OperationID(input.dedupeKey) or input.dedupeKey ~= input.operationID
+			or not tostring(input.dedupeKey):match("^journalator:.+:.+:%d+:%d+:%d+:%d+:%d+:") then
+			return nil, "invalid_import_key"
+		end
+		local gross = Copper(input.gross, true)
+		local fee = Copper(input.fee, false)
+		local at = Finite(input.time)
+		local note = type(input.note) == "string" and Trim(input.note) or ""
+		if not itemID or not quantity or not ah or #note > 240 or not gross or not fee or fee > gross
+			or not at or not Integer(at) or at <= 0 then
+			return nil, "invalid_import"
+		end
+		return { operationID = input.operationID, dedupeKey = input.dedupeKey, itemID = itemID,
+			quantity = quantity, gross = gross, fee = fee,
+			net = gross - fee, ah = ah, source = "journalator", note = note,
+			time = at, timeSource = "mail_processed", deposit = Copper(input.deposit, false),
+			feeSource = "journalator_consignment", evidence = Copy(input.evidence) }
+	end
+	local quantity = Inventory.ParseQuantity(input.quantity)
+	local operationID = OperationID(input.operationID)
+	local ah = AH(input.ah)
+	local total = input.total ~= nil and Copper(input.total, true) or nil
+	local unit = input.unitPrice ~= nil and Copper(input.unitPrice, true) or nil
+	if not itemID then return nil, "invalid_item" end
+	if not quantity then return nil, "invalid_quantity" end
+	if not operationID then return nil, "invalid_operation_id" end
+	if not ah then return nil, "invalid_ah" end
+	if (total == nil) == (unit == nil) then return nil, "ambiguous_price" end
+	if unit then
+		total = unit * quantity
+		if not Finite(total) or not Integer(total) or total > MAX_MONEY then return nil, "invalid_total" end
+	end
+	local fee, feeSource, feeRate
+	if input.fee ~= nil then
+		fee = Copper(input.fee, false)
+		if not fee or fee > total then return nil, "invalid_fee" end
+		feeSource = "actual"
+	else
+		local data = rawget(_G, "WuxianCraftData")
+		feeRate = data and Finite(data.feeRate) or 0.05
+		if not feeRate or feeRate < 0 or feeRate >= 1 then return nil, "invalid_fee_rate" end
+		fee = math.floor(total * feeRate + 0.5)
+		feeSource = "estimated_rate"
+	end
+	local note = input.note == nil and "" or Trim(input.note)
+	if #note > 240 then return nil, "invalid_note" end
+	local at = input.time == nil and Now() or Finite(input.time)
+	if not at or not Integer(at) or at <= 0 then return nil, "invalid_time" end
+	return { operationID = operationID, itemID = itemID, quantity = quantity, gross = total,
+		unitPrice = unit, fee = fee, feeSource = feeSource, feeRate = feeRate,
+		net = total - fee, ah = ah, source = input.source or "manual", note = note, time = at,
+		dedupeKey = input.dedupeKey or operationID, deposit = Copper(input.deposit, false),
+		timeSource = input.timeSource, evidence = Copy(input.evidence) }
+end
+
+-- 预检、暂存、统一提交；任何写入异常都还原销售和库存两侧，不留下半条流水。
+function Business.CommitSale(char, inventoryChar, input, failAfter)
+	local sale, reason = ValidateSale(input)
+	if not sale then return { ok = false, reason = reason } end
+	local dedupeKey = sale.dedupeKey
+	if char.imported[dedupeKey] then return { ok = false, reason = "duplicate_operation" } end
+	local allocation = Inventory.AllocateFIFO(inventoryChar.lots, sale.itemID, sale.quantity)
+	if not ValidPlan(allocation, sale.quantity) then return { ok = false, reason = "invalid_inventory" } end
+	local allocations, unknownQuantity = {}, allocation.shortage
+	for _, part in ipairs(allocation.allocations) do
+		if part.cost == nil then unknownQuantity = unknownQuantity + part.quantity end
+		allocations[#allocations + 1] = { lotID = part.lotID, quantity = part.quantity, cost = part.cost }
+	end
+	sale.allocations = allocations
+	sale.knownCOGS = allocation.knownCost
+	sale.unknownQuantity = unknownQuantity
+	sale.costComplete = unknownQuantity == 0
+	sale.totalCOGS = sale.costComplete and sale.knownCOGS or nil
+	sale.knownProfit = sale.net - sale.knownCOGS
+	sale.profit = sale.costComplete and sale.knownProfit or nil
+	sale.marginPct = sale.profit and sale.net > 0 and (sale.profit / sale.net * 100) or nil
+	sale.depositIncluded = false
+	local snapshots, oldEntry = {}, inventoryChar.nextEntry
+	for _, part in ipairs(allocation.allocations) do
+		snapshots[#snapshots + 1] = { lot = part.lot, remaining = part.lot.remaining,
+			remainingCost = part.lot.remainingCost }
+	end
+	local salesCount, outCount, entriesCount = #char.sales, #char.saleOut, #inventoryChar.entries
+	local oldSaleCounter = char.nextSale
+	local ok, commitError = pcall(function()
+		for _, part in ipairs(allocation.allocations) do
+			local lot = part.lot
+			local remaining = lot.remaining - part.quantity
+			local remainingCost = lot.remainingCost
+			if part.cost ~= nil then remainingCost = remainingCost - part.cost end
+			if remaining < 0 or (part.cost ~= nil and remainingCost < 0) then error("negative_lot") end
+			lot.remaining = remaining
+			lot.remainingCost = remainingCost
+		end
+		if failAfter == "lots" then error("injected_write_failure") end
+		char.nextSale = oldSaleCounter + 1
+		sale.id = char.nextSale
+		sale.recordedAt = Now()
+		char.sales[salesCount + 1] = sale
+		if failAfter == "sale" then error("injected_write_failure") end
+		local out = { saleID = sale.id, operationID = sale.operationID, itemID = sale.itemID,
+			quantity = allocation.quantity, unknownQuantity = unknownQuantity, knownCOGS = sale.knownCOGS,
+			totalCOGS = sale.totalCOGS, time = sale.time, ah = sale.ah, allocations = allocations }
+		char.saleOut[outCount + 1] = out
+		if failAfter == "saleOut" then error("injected_write_failure") end
+		inventoryChar.nextEntry = oldEntry + 1
+		local entry = Copy(out)
+		entry.id = inventoryChar.nextEntry
+		entry.type = "sale_out"
+		entry.source = sale.source
+		entry.dedupeKey = dedupeKey
+		entry.evidence = { fifo = true, saleID = sale.id, operationID = sale.operationID }
+		inventoryChar.entries[entriesCount + 1] = entry
+		if failAfter == "entry" then error("injected_write_failure") end
+		char.imported[dedupeKey] = sale.id
+	end)
+	if not ok then
+		for _, snapshot in ipairs(snapshots) do
+			snapshot.lot.remaining = snapshot.remaining
+			snapshot.lot.remainingCost = snapshot.remainingCost
+		end
+		char.sales[salesCount + 1] = nil
+		local originalSaleOut = char.saleOut[outCount + 1]
+		if originalSaleOut ~= nil then char.saleOut[outCount + 1] = nil end
+		inventoryChar.entries[entriesCount + 1] = nil
+		char.nextSale, inventoryChar.nextEntry = oldSaleCounter, oldEntry
+		char.imported[dedupeKey] = nil
+		return { ok = false, reason = "write_failed", error = tostring(commitError) }
+	end
+	return { ok = true, sale = sale, saleOut = char.saleOut[outCount + 1] }
+end
+
+function ns.RecordManualSale(input)
+	input = Copy(input)
+	input.source = "manual"
+	input.time = nil -- 手工成交以本次显式点击的客户端时间为准。
+	return Business.CommitSale(ns.GetBusinessChar(), ns.GetInventoryChar(), input)
+end
+
+-- ============================ Journalator 卖家显式导入 ============================
+function Business.MapSellerInvoices(invoices, existing, context)
+	context = type(context) == "table" and context or {}
+	existing = type(existing) == "table" and existing or {}
+	local out = { candidates = {}, duplicates = 0, skipped = {}, ignored = 0, total = 0 }
+	local seen = {}
+	for index, invoice in ipairs(type(invoices) == "table" and invoices or {}) do
+		out.total = out.total + 1
+		if type(invoice) ~= "table" or invoice.invoiceType ~= "seller" then
+			out.ignored = out.ignored + 1
+		else
+			local source = type(invoice.source) == "table" and invoice.source or {}
+			local character = type(source.character) == "string" and Trim(source.character) or nil
+			local realm = type(source.realm) == "string" and Trim(source.realm) or nil
+			local itemID = type(invoice.itemLink) == "string" and Inventory.ParseItemID(invoice.itemLink) or nil
+			local quantity = Inventory.ParseQuantity(invoice.count)
+			local gross = Copper(invoice.value, true)
+			local fee = invoice.consignment ~= nil and Copper(invoice.consignment, false) or nil
+			local at = Finite(invoice.time)
+			local expectedAH = AH(context.ah)
+			local actualAH = FactionAH(source.faction)
+			local why
+			if not itemID then why = "missing_item_link"
+			elseif not quantity then why = "invalid_count"
+			elseif not gross then why = "invalid_value"
+			elseif invoice.consignment == nil then why = "missing_consignment"
+			elseif not fee or fee > gross then why = "invalid_consignment"
+			elseif not at or not Integer(at) or at <= 0 then why = "invalid_time"
+			elseif not character or character == "" then why = "missing_character"
+			elseif not realm or realm == "" then why = "missing_realm"
+			elseif not context.character or NormalizeName(character) ~= NormalizeName(context.character) then why = "other_character"
+			elseif not context.realm or NormalizeName(realm) ~= NormalizeName(context.realm) then why = "other_realm"
+			elseif not expectedAH or expectedAH == "neutral" or actualAH ~= expectedAH then why = "ah_unverifiable"
+			end
+			if why then
+				out.skipped[#out.skipped + 1] = { index = index, reason = why, itemID = itemID }
+			else
+				local deposit = invoice.deposit ~= nil and Copper(invoice.deposit, false) or nil
+				local key = table.concat({ "journalator", character, realm, tostring(at), tostring(itemID),
+					tostring(quantity), tostring(gross), tostring(fee),
+					invoice.deposit ~= nil and tostring(deposit) or "unknown" }, ":")
+				local candidate = { operationID = key, dedupeKey = key, itemID = itemID, quantity = quantity,
+					gross = gross, fee = fee, feeSource = "journalator_consignment", ah = expectedAH,
+					source = "journalator", time = at, timeSource = "mail_processed", deposit = deposit,
+					note = "Journalator 卖家邮件；押金未计入", evidence = { type = "journalator_seller_invoice" } }
+				if existing[key] or seen[key] then out.duplicates = out.duplicates + 1
+				else seen[key] = true; out.candidates[#out.candidates + 1] = candidate end
+			end
+		end
+	end
+	return out
+end
+
+local function ReadSellerInvoices()
+	local journalator = rawget(_G, "Journalator")
+	if type(journalator) ~= "table" then return nil, "not_loaded" end
+	local logs = journalator.State and journalator.State.Logs and journalator.State.Logs.Invoices
+	if type(logs) == "table" and #logs > 0 then return logs, "state" end
+	local archiving = journalator.Archiving
+	if type(archiving) == "table" and type(archiving.GetRange) == "function" then
+		local ok, invoices = pcall(archiving.GetRange, 0, "Invoices")
+		if ok and type(invoices) == "table" then return invoices, "archive" end
+		return nil, "read_failed"
+	end
+	if type(logs) == "table" then return logs, "state_empty" end
+	return nil, "invoices_unavailable"
+end
+
+function ns.ImportJournalatorSales()
+	local invoices, source = ReadSellerInvoices()
+	if not invoices then return { ok = false, reason = source, added = 0, duplicates = 0, skipped = 0 } end
+	if #invoices == 0 then return { ok = false, reason = "no_records", added = 0, duplicates = 0, skipped = 0 } end
+	local char = ns.GetBusinessChar()
+	local identity = char.identity
+	local journalator = rawget(_G, "Journalator")
+	local current = journalator.State and journalator.State.Source or nil
+	local context = { character = identity.character, realm = identity.realm, ah = ns.GetSelectedAH() }
+	if type(current) == "table" and type(current.realm) == "string" and Trim(current.realm) ~= "" then
+		context.realm = Trim(current.realm)
+	end
+	local mapped = Business.MapSellerInvoices(invoices, char.imported, context)
+	local added, failed = 0, 0
+	for _, candidate in ipairs(mapped.candidates) do
+		local result = Business.CommitSale(char, ns.GetInventoryChar(), candidate)
+		if result.ok then added = added + 1
+		else
+			failed = failed + 1
+			mapped.skipped[#mapped.skipped + 1] = { reason = result.reason, itemID = candidate.itemID }
+		end
+	end
+	return { ok = true, source = source, scanned = mapped.total, added = added,
+		duplicates = mapped.duplicates, ignored = mapped.ignored, skipped = #mapped.skipped,
+		failed = failed, skippedReasons = mapped.skipped }
+end
+
+-- ============================ 只读实现利润与库存反馈 ============================
+local function DayStart(at)
+	local ok, parts = pcall(date, "*t", at)
+	if not ok or type(parts) ~= "table" then return nil end
+	local okStart, start = pcall(time, { year = parts.year, month = parts.month, day = parts.day,
+		hour = 0, min = 0, sec = 0 })
+	return okStart and Finite(start) or nil
+end
+
+local function EmptySummary()
+	return { count = 0, quantity = 0, gross = 0, fee = 0, net = 0, knownCOGS = 0,
+		unknownQuantity = 0, knownProfit = 0, profit = 0, marginPct = 0, costComplete = true }
+end
+
+local function Accumulate(summary, sale)
+	local quantity = Finite(sale.quantity) or 0
+	local known = Finite(sale.knownCOGS)
+	local unknown = Finite(sale.unknownQuantity)
+	local gross, fee, net = Finite(sale.gross), Finite(sale.fee), Finite(sale.net)
+	if not known or not unknown or not gross or not fee or not net then return end
+	summary.count = summary.count + 1
+	summary.quantity = summary.quantity + quantity
+	summary.gross, summary.fee, summary.net = summary.gross + gross, summary.fee + fee, summary.net + net
+	summary.knownCOGS, summary.unknownQuantity = summary.knownCOGS + known, summary.unknownQuantity + unknown
+	summary.knownProfit = summary.net - summary.knownCOGS
+	if summary.unknownQuantity > 0 then
+		summary.costComplete, summary.profit, summary.marginPct = false, nil, nil
+	else
+		summary.profit = summary.knownProfit
+		summary.marginPct = summary.net > 0 and (summary.profit / summary.net * 100) or nil
+	end
+end
+
+function Business.SummarizeSales(sales, period, now)
+	now = now or Now()
+	local summary = EmptySummary()
+	if period ~= "all" and not now then summary.profit, summary.marginPct = nil, nil; return summary end
+	local start = period == "today" and DayStart(now) or period == "week" and (now - 7 * 86400) or nil
+	for _, sale in ipairs(type(sales) == "table" and sales or {}) do
+		local at = Finite(sale.time)
+		if at and (not start or at >= start) and (period == "all" or at <= now + 86400) then Accumulate(summary, sale) end
+	end
+	if summary.count == 0 then summary.profit, summary.marginPct = nil, nil end
+	return summary
+end
+
+function Business.SKUReport(sales)
+	local byItem, out = {}, {}
+	for _, sale in ipairs(type(sales) == "table" and sales or {}) do
+		local id = Inventory.ParseItemID(sale.itemID)
+		if id then
+			if not byItem[id] then
+				byItem[id] = EmptySummary()
+				byItem[id].itemID = id
+				byItem[id].name = ns.GetInventoryItem(id).name
+				out[#out + 1] = byItem[id]
+			end
+			Accumulate(byItem[id], sale)
+		end
+	end
+	for _, row in ipairs(out) do
+		row.avgGross = row.quantity > 0 and row.gross / row.quantity or nil
+		row.costCoveragePct = row.quantity > 0 and ((row.quantity - row.unknownQuantity) / row.quantity * 100) or nil
+	end
+	table.sort(out, function(a, b)
+		if a.net == b.net then return a.itemID < b.itemID end
+		return a.net > b.net
+	end)
+	return out
+end
+
+function Business.InventoryFeedback(lots, sales, now)
+	now = now or Now()
+	local sold = {}
+	for _, sale in ipairs(type(sales) == "table" and sales or {}) do
+		local id, at, quantity = Inventory.ParseItemID(sale.itemID), Finite(sale.time), Finite(sale.quantity)
+		if id and at and quantity and quantity > 0 then
+			local item = sold[id] or { quantity = 0, first = at, last = at }
+			item.quantity, item.first, item.last = item.quantity + quantity, math.min(item.first, at), math.max(item.last, at)
+			sold[id] = item
+		end
+	end
+	local out = {}
+	for _, lot in pairs(type(lots) == "table" and lots or {}) do
+		local id = type(lot) == "table" and Inventory.ParseItemID(lot.itemID) or nil
+		local remaining = type(lot) == "table" and Finite(lot.remaining) or nil
+		local at = type(lot) == "table" and Finite(lot.time) or nil
+		if id and remaining and remaining > 0 then
+			local age
+			if at and now then
+				local ok, seconds = pcall(difftime, now, at)
+				age = ok and Finite(seconds) and math.max(0, math.floor(seconds / 86400)) or nil
+			end
+			local history = sold[id]
+			local firstDay, lastDay = history and DayStart(history.first) or nil, history and DayStart(history.last) or nil
+			local days = firstDay and lastDay and math.floor((lastDay - firstDay) / 86400) + 1 or nil
+			local daily = days and days >= 3 and history.quantity / days or nil
+			out[#out + 1] = { lotID = lot.id, itemID = id, name = ns.GetInventoryItem(id).name,
+				remaining = remaining, knownCost = Finite(lot.remainingCost), ageDays = age,
+				stale = age ~= nil and age >= STALE_DAYS or false, dailySold = daily,
+				turnoverDays = daily and daily > 0 and remaining / daily or nil, estimated = daily ~= nil }
+		end
+	end
+	table.sort(out, function(a, b)
+		if (a.ageDays or -1) == (b.ageDays or -1) then return (a.lotID or 0) < (b.lotID or 0) end
+		return (a.ageDays or -1) > (b.ageDays or -1)
+	end)
+	return out
+end
+
+local function BuildReport(char, inventoryChar)
+	local now = Now()
+	return { version = BUSINESS_VERSION, today = Business.SummarizeSales(char.sales, "today", now),
+		week = Business.SummarizeSales(char.sales, "week", now), all = Business.SummarizeSales(char.sales, "all", now),
+		skus = Business.SKUReport(char.sales), sales = char.sales, saleOut = char.saleOut,
+		inventory = Business.InventoryFeedback(inventoryChar.lots, char.sales, now),
+		staleDays = STALE_DAYS, depositIncluded = false }
+end
+
+function ns.GetBusinessReport()
+	return BuildReport(ns.GetBusinessChar(), ns.GetInventoryChar())
+end
+
+WB:Expose("business", function()
+	local char, inventoryChar = PeekBusinessChar()
+	local report = BuildReport(char, inventoryChar)
+	report.readOnly = true
+	return report
+end, "经营销售只读报告：今日/7日/累计回款、已匹配FIFO成本、未知成本、SKU与库龄周转；不初始化经营存档")

@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.16.0：原料库存行点击精确搜索 + 图形化悬停卡 + 页面重排
+-- 无限千金（WuxianCraft）0.17.0：制造/商人/原料库存 + 经营销售账本
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索或浏览物品时，插件只读 C_AuctionHouse 结果并记录（最新，每次都更新）
@@ -2021,7 +2021,7 @@ local function Filtered(ev)
 	return rows, all
 end
 
-ns.mode = (ns.mode == "vendor" or ns.mode == "inventory") and ns.mode or "craft"
+ns.mode = (ns.mode == "vendor" or ns.mode == "inventory" or ns.mode == "business") and ns.mode or "craft"
 ns.vendorView = ns.vendorView or {
 	sort = "consDaily", desc = true, page = 1,
 	onlyDoable = false, onlyActive = false, onlyMeasuredUnlimited = false, onlyManageable = false,
@@ -3262,7 +3262,7 @@ function ns.ClickVendorRow(_, e)
 end
 
 function ns.SetMode(mode)
-	ns.mode = (mode == "vendor" or mode == "inventory") and mode or "craft"
+	ns.mode = (mode == "vendor" or mode == "inventory" or mode == "business") and mode or "craft"
 	local w = ns.window
 	if not w then return end
 	local craft = ns.mode == "craft"
@@ -3302,14 +3302,15 @@ function ns.SetMode(mode)
 				fs:Hide()
 			end
 		end
-		if ns.mode == "inventory" then row:Hide() end
+		if ns.mode == "inventory" or ns.mode == "business" then row:Hide() end
 	end
 	if ns.ApplyInventoryMode then ns.ApplyInventoryMode(w, ns.mode == "inventory") end
+	if ns.ApplyBusinessMode then ns.ApplyBusinessMode(w, ns.mode == "business") end
 	if ns.RenderAHSelector then ns.RenderAHSelector() end
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.16.0"
+local WINDOW_VER = "0.17.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -3373,12 +3374,12 @@ local function MakeWindow()
 	sub:SetText("")
 	w.sub = sub
 	w.modeButtons = {}
-	for _, spec in ipairs({ { "craft", "制造配方", -280, 84 }, { "vendor", "商人套利", -192, 88 },
-		{ "inventory", "原料库存", -100, 88 } }) do
-		local mode, text, right = spec[1], spec[2], spec[3]
+	for _, spec in ipairs({ { "craft", "制造配方", 14, 84 }, { "vendor", "商人套利", 104, 84 },
+		{ "inventory", "原料库存", 194, 84 }, { "business", "经营账本", 284, 84 } }) do
+		local mode, text, left = spec[1], spec[2], spec[3]
 		local b = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
 		b:SetSize(spec[4], 20)
-		b:SetPoint("TOPRIGHT", w, "TOPRIGHT", right, -28)
+		b:SetPoint("TOPLEFT", w, "TOPLEFT", left, -28)
 		b:SetText(text)
 		b:SetScript("OnClick", function() ns.SetMode(mode) end)
 		w.modeButtons[mode] = b
@@ -3663,7 +3664,8 @@ local function MakeWindow()
 		prev:SetText("上一页")
 		prev:SetScript("OnClick", function()
 			local view = (ns.mode == "vendor" and ns.vendorView)
-				or (ns.mode == "inventory" and ns.inventoryView) or ns.view
+				or (ns.mode == "inventory" and ns.inventoryView)
+				or (ns.mode == "business" and ns.businessView) or ns.view
 			if view.page > 1 then
 				view.page = view.page - 1
 				ns.Render()
@@ -3678,7 +3680,8 @@ local function MakeWindow()
 		nextb:SetText("下一页")
 		nextb:SetScript("OnClick", function()
 			local view = (ns.mode == "vendor" and ns.vendorView)
-				or (ns.mode == "inventory" and ns.inventoryView) or ns.view
+				or (ns.mode == "inventory" and ns.inventoryView)
+				or (ns.mode == "business" and ns.businessView) or ns.view
 			if view.page < (view.pages or 1) then
 				view.page = view.page + 1
 				ns.Render()
@@ -3856,6 +3859,10 @@ function ns.Render(force)
 	end
 	if ns.mode == "inventory" then
 		if ns.RenderInventory then ns.RenderInventory(w) end
+		return
+	end
+	if ns.mode == "business" then
+		if ns.RenderBusiness then ns.RenderBusiness(w) end
 		return
 	end
 	if ns.mode == "vendor" then
@@ -4476,6 +4483,9 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 	local cmd = string.lower(msg or "")
 	if cmd == "商人" or cmd == "vendor" then
 		ns.SetMode("vendor")
+		ToggleWindow(true)
+	elseif cmd == "销售" or cmd == "经营" or cmd == "business" or cmd == "sales" then
+		ns.SetMode("business")
 		ToggleWindow(true)
 	elseif cmd == "库存" or cmd == "inventory" then
 		ns.SetMode("inventory")

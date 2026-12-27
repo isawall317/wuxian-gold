@@ -2,6 +2,15 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 销售回款账本与真实利润闭环（0.17.0，Issue #35，基于 0.16.0）
+
+- **第四模式与手工成交**：同一 1010×546 窗口新增「经营账本」，`/zzlr 销售`、`/zzlr 经营` 或 `business|sales` 显式打开，不自动弹窗。物品/数量/总价或单价/部落·联盟·中立/可选实际手续费/备注/操作 ID 齐全后，点击「记成交」才写 `business.version=1`。默认手续费按数据费率四舍五入到铜，实际值优先；操作 ID 防双击重复记账。
+- **Journalator 卖家显式导入**：阶段 0 的源码和字段只读核实见 [docs/business-ledger.md](../../docs/business-ledger.md)。按钮只读 seller 发票的 `itemLink/count/value/consignment/time/source`，按当前角色、Journalator realm 域与所选部落/联盟阵营过滤；缺字段、中立不可确证归属、buyer、过期、撤单均不导入。无新事件、无轮询、不修改 Journalator，仍需玩家用一笔已知成交人工验收。
+- **原子 FIFO 与未知成本**：复用 `Inventory.AllocateFIFO`，成交扣减相应批次并写 `sale_out`、不可变 `sales` 流水。库存不足只匹配已有批次，其余记未知；未知批次/缺口不按 0、不造负库存。全部写入先预检，真实表写入失败也回滚批次、计数器和流水。
+- **真实利润与复盘**：今日/近 7 日/累计、SKU、库龄、已知成本占用、日均销量与简单周转。完整实现利润=净回款−FIFO COGS；有未知成本时展示「已知利润」并标成本不完整，不把部分值冒充完整净利。库龄≥30天标长期未售，周转至少跨 3 个自然日才估算，否则 `—`；押金/上架费未计。
+- **只读 expose**：`WB:Expose("business")` 返回只读经营报告，不创建经营存档。旧 `inventory`、采购/制作自动归档、制造/商人计算、三拍卖行、库存点击搜索与图形悬停卡全部保留。
+- **验证边界**：`tests/test_business_sales.py` 与 `tests/test_business_ui.py` 使用合成数据覆盖费用、去重、FIFO、原子失败、导入过滤/去重、聚合、库龄/周转、UI 几何和静态安全。没有 sync/load/reload 到游戏，没有点击真实导入/记账按钮；新增 `.toc` 文件需玩家完整重启，真实成交映射、持久化和屏幕目视仍待验收。
+
 ## 原料库存体验优化（0.16.0，Issue #33，基于 0.15.0）
 
 - **行点击精确搜索**：原料行 `OnClick → ns.ClickInventoryRow → ns.SearchInAH`，只按该行原料名复用制造/商人现有 Auctionator `MultiSearchExact("WuxianCraft", {name})` 与原生购买页回退。选择当前行、失败/未开拍卖行同步提示；不走 `ClickRow`，不打开配方/制作面板，不买卖、不聊天，不新增 `C_Timer` 重试或轮询。
@@ -235,14 +244,14 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua`；版本 0.16.0（`WINDOW_VER="0.16.0"`、`Inventory.lua` 的 `UI_VER="0.16.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存」三模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua`；版本 0.17.0（`WINDOW_VER="0.17.0"`、`Inventory.lua`/`BusinessUI.lua` 的 `UI_VER="0.17.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存 / 经营账本」四模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
   - 拍卖行标题栏按钮「无限千金」（`WuxianCraftAHButton`，在无限副本手册「行情扫描」按钮左边）；
   - 窗口右上角 X；或 `/zzlr`、`/wuxiancraft`。
-- 命令：`/zzlr` 开关；`/zzlr 商人` / `/zzlr 制造` / `/zzlr 库存` 切模式并显示；`/zzlr 数据` 打印实时价覆盖、同步记录数和商人汇总；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
+- 命令：`/zzlr` 开关；`/zzlr 商人` / `/zzlr 制造` / `/zzlr 库存` / `/zzlr 销售` / `/zzlr 经营` 切模式并显示；`/zzlr 数据` 打印实时价覆盖、同步记录数和商人汇总；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
 - 交互：专业标签（炼金术/制皮/烹饪）、表头排序（物品/成本/售价/利润/利润率/在售/趋势/活跃/保守日利，同列再点反转）、只看盈利、只看活跃、只看可试、只看我会做、翻页/滚轮、悬停重点卡片（见上）、价格来源、咕咕活跃与最近 11 次同步趋势。
-- `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report {ah}`、`live {ah}`、`sync`、`trend {item=id, ah}`、`active {minRank, prof, mine, limit, sort, ah}`、`conservative {prof, mine, limit, ah}`、`vendor {item, limit, sort, desc, ah}`、`inventory {item=id}`、`chain {item=id, ah}`；库存与产业链 expose 均为只读，库存 expose 不初始化库存存档；其余行情 exposes 除 `toggle` 外都返回 `ah`/`market`，默认当前选中/识别拍卖行。
+- `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report {ah}`、`live {ah}`、`sync`、`trend {item=id, ah}`、`active {minRank, prof, mine, limit, sort, ah}`、`conservative {prof, mine, limit, ah}`、`vendor {item, limit, sort, desc, ah}`、`inventory {item=id}`、`chain {item=id, ah}`、`business`；库存与产业链 expose 均为只读，库存 expose 不初始化库存存档；其余行情 exposes 除 `toggle` 外都返回 `ah`/`market`，默认当前选中/识别拍卖行。
 - 热加载小坑：`ns` 命名空间对象跨热加载保留，`MakeWindow` 用 `_craftVer` 判断版本不符时重建窗口；`WuxianCraftDB` 用 `GetDB()` 确保始终指向全局表并完成分桶迁移。
 - **0.11.0 未验证项**（需玩家操作，不用 `run`/`try` 代替）：实际走进联盟/中立拍卖行后的自动识别与切换；在三家各搜索一次后实时价只落各自桶；扫描冷却/完成在真实客户端的标签时序；玩家屏幕上的三行 × 两模式布局目视（离屏检查见 PR）。
