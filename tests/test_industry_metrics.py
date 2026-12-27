@@ -346,16 +346,15 @@ class IndustryMetricsTests(unittest.TestCase):
         self.assertEqual(len(row["leafShares"]), 2)
         self.assertAlmostEqual(row["leafShares"][1]["costSharePct"], 100)
 
-        self.lua.execute(r"""
-            tooltipLines = {}
-            GameTooltip.AddLine = function(_, text, ...)
-                tooltipLines[#tooltipLines + 1] = tostring(text)
-            end
-        """)
         self.lua.globals().SlashCmdList["WUXIANCRAFT"]("库存")
         inventory_row = self.ns.window["inventoryFrame"]["rows"][1]
         inventory_row["GetScript"](inventory_row, "OnEnter")(inventory_row)
-        text = self.lua.eval("table.concat(tooltipLines, '\\n')")
+        card = self.ns.card
+        self.assertIsNotNone(card, "inventory hover should use the shared graphical card")
+        texts = [card.title.GetText(card.title)]
+        for index in range(1, int(card._ti or 0) + 1):
+            texts.append(card.texts[index].fs.GetText(card.texts[index].fs))
+        text = "\n".join(texts)
         self.assertIn("结构下游 2", text)
         self.assertIn("叶子", text)
         self.assertIn("当前在售 20", text)
@@ -396,11 +395,11 @@ class IndustryMetricsTests(unittest.TestCase):
         self.assertEqual(exposed["ah"], "horde")
         self.assertEqual(exposed["item"]["pure"], 100)
         self.assertIsNone(self.lua.globals().exposes["chain_write"])
-        self.assertEqual(self.ns.window["_craftVer"], "0.15.0")
-        self.assertEqual(self.ns.window["_inventoryVer"], "0.15.0")
+        self.assertEqual(self.ns.window["_craftVer"], "0.16.0")
+        self.assertEqual(self.ns.window["_inventoryVer"], "0.16.0")
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn("## Version: 0.15.0", toc)
+        self.assertIn("## Version: 0.16.0", toc)
         self.assertLess(toc.index("WuxianCraft.lua"), toc.index("Inventory.lua"))
 
     def test_real_snapshot_converges_and_matches_prototype_landmarks(self):

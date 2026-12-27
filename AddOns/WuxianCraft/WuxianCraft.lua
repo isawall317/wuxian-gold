@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.15.0：Journalator 采购自动入库 + 制作完成 FIFO 扣料与实际产出归档
+-- 无限千金（WuxianCraft）0.16.0：原料库存行点击精确搜索 + 图形化悬停卡 + 页面重排
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索或浏览物品时，插件只读 C_AuctionHouse 结果并记录（最新，每次都更新）
@@ -2322,12 +2322,20 @@ function ns.ShowRowTooltip(row, e, pm)
 		local tx, tw = 68, 300
 		b.track:Show(); b.track:ClearAllPoints(); b.track:SetPoint("TOPLEFT", c, "TOPLEFT", tx, yy - 4)
 		b.track:SetSize(tw, 8); b.track:SetColorTexture(1, 1, 1, 0.09)
-		local fw = math.max(0, math.min(1, frac or 0)) * tw
-		if fw > 0.5 then
+		b._indeterminate = frac == nil
+		if frac == nil then
+			-- 未观测不是 0%：用整条浅灰填充表示不可判定，数值栏仍由调用方显示“—/未知”。
 			b.fill:Show(); b.fill:ClearAllPoints(); b.fill:SetPoint("TOPLEFT", c, "TOPLEFT", tx, yy - 4)
-			b.fill:SetSize(fw, 8); b.fill:SetColorTexture(col[1], col[2], col[3], 0.95)
+			b.fill:SetSize(tw, 8); b.fill:SetColorTexture(C_DIM[1], C_DIM[2], C_DIM[3], 0.18)
+			b.track:SetColorTexture(1, 1, 1, 0.04)
 		else
-			b.fill:Hide()
+			local fw = math.max(0, math.min(1, frac)) * tw
+			if fw > 0.5 then
+				b.fill:Show(); b.fill:ClearAllPoints(); b.fill:SetPoint("TOPLEFT", c, "TOPLEFT", tx, yy - 4)
+				b.fill:SetSize(fw, 8); b.fill:SetColorTexture(col[1], col[2], col[3], 0.95)
+			else
+				b.fill:Hide()
+			end
 		end
 		b.val:Show(); b.val:ClearAllPoints(); b.val:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, yy)
 		SetFS(b.val, fonts.body)
@@ -2372,6 +2380,278 @@ function ns.ShowRowTooltip(row, e, pm)
 			end
 			prevV = v
 		end
+	end
+
+	if e.inventoryItem then
+		-- 原料库存复用制造卡的标题、指标块、分区、条形、斑马纹和对象池。
+		local num = FiniteNumber
+		local function money(v)
+			v = num(v)
+			return v ~= nil and MoneyStr(v) or "—"
+		end
+		local function shortMoney(v)
+			v = num(v)
+			return v ~= nil and ShortMoney(v) or "—"
+		end
+		local function qty(v)
+			v = num(v)
+			return v ~= nil and tostring(v) or "—"
+		end
+		local t = e.targets or {}
+		local valuation = e.valuation or {}
+		local statusColor = e.status == "可买/偏低" and GREEN
+			or e.status == "不建议追价" and RED or ORANGE
+		c.badges:SetText(ColorHex(statusColor) .. "[" .. (e.status or "待核对") .. "]|r")
+		c.badges:ClearAllPoints()
+		c.badges:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, -15)
+		local badgeWidth = c.badges:GetStringWidth() or 0
+		local titleWidth = math.max(60, CARD_INNER - badgeWidth - 12)
+		c.title:SetWidth(titleWidth)
+		c.title:SetText(Fits(c, fonts.title,
+			("%s#%s %s"):format(e.pinned and "★ " or "", tostring(e.itemID or "—"), e.name or "?"), titleWidth))
+		local qr, qg, qb = QualityColor(e.quality or 1)
+		c.title:SetTextColor(qr, qg, qb)
+
+		local difference = num(e.difference)
+		local differenceText = difference and ("%+.0f"):format(difference) or "—"
+		local differenceColor = not difference and GREY or difference == 0 and GREEN or ORANGE
+		local tileW, gap = 142, 10
+		local function metric(x, width, label, value, sub, col)
+			tile(x, y, width, 64, col)
+			T(x + 10, y - 8, width - 20, fonts.small, C_DIM, label)
+			T(x + 10, y - 22, width - 20, fonts.huge, col, value)
+			T(x + 10, y - 50, width - 20, fonts.small, col, sub)
+		end
+		metric(CARD_PAD, tileW, "实盘 / 台账", qty(e.physical) .. " / " .. qty(e.ledger),
+			"差异 " .. differenceText, differenceColor)
+		metric(CARD_PAD + tileW + gap, tileW, "目标买价", shortMoney(e.target),
+			"当前 " .. shortMoney(e.currentPrice), GOLD)
+		metric(CARD_PAD + 2 * (tileW + gap), CARD_INNER - 2 * (tileW + gap), "可做次数",
+			qty(e.craftCount), e.status or "待核对", statusColor)
+		y = y - 74
+
+		section("账实对照 / 成本完整性")
+		local matchRatio
+		local physical, ledger = num(e.physical), num(e.ledger)
+		if physical ~= nil and ledger ~= nil then
+			local largest = math.max(physical, ledger)
+			matchRatio = largest > 0 and math.min(physical, ledger) / largest or 1
+		end
+		bar(y, "账实一致", matchRatio, differenceColor, "差异 " .. differenceText, differenceColor)
+		y = y - 22
+		local unknownCostQty = num(e.unknownCostQuantity)
+		local knownRatio, costText
+		if ledger ~= nil and ledger > 0 and unknownCostQty ~= nil then
+			knownRatio = math.max(0, math.min(1, (ledger - unknownCostQty) / ledger))
+			costText = unknownCostQty > 0 and ("未知 " .. qty(unknownCostQty)) or "完整"
+		elseif ledger == 0 then
+			costText = "无批次"
+		else
+			costText = "—"
+		end
+		bar(y, "成本完整", knownRatio, unknownCostQty and unknownCostQty > 0 and ORANGE or GREEN,
+			costText, unknownCostQty and unknownCostQty > 0 and ORANGE or C_DIM)
+		y = y - 22
+		local componentText = ns.Inventory and ns.Inventory.ComponentText
+			and ns.Inventory.ComponentText(e.components, e.physicalComplete) or "—"
+		local physicalDetail = ("实盘分项 %s · 观测 %s")
+			:format(componentText, tostring(e.physicalObservedAt or "—"))
+		if e.physicalReason then
+			physicalDetail = ("实盘未确认:%s · 分项 %s · 观测 %s")
+				:format(tostring(e.physicalReason), componentText, tostring(e.physicalObservedAt or "—"))
+		end
+		T(CARD_PAD, y, CARD_INNER, fonts.small, e.physicalReason and ORANGE or C_DIM, physicalDetail)
+		y = y - 17
+
+		section("价格 / 估值 / 目标")
+		local function grid(leftLabel, leftValue, rightLabel, rightValue, rightColor)
+			T(CARD_PAD, y, 52, fonts.small, C_DIM, leftLabel)
+			T(70, y, 146, fonts.body, C_TEXT, leftValue)
+			T(238, y, 52, fonts.small, C_DIM, rightLabel)
+			T(292, y, 172, fonts.body, rightColor or C_TEXT, rightValue, "RIGHT")
+			y = y - 18
+		end
+		grid("加权均价", money(e.weightedAverage) .. (e.costComplete and "" or " *"),
+			"持仓成本", money(e.holdingCost), e.costComplete and C_TEXT or ORANGE)
+		grid("保守净价", money(e.conservativeNet), "保守估值", money(valuation.conservativeValue))
+		local profit = num(valuation.profit)
+		grid("成品保本", money(t.craftBreakEven), "浮盈", money(profit),
+			not profit and GREY or profit >= 0 and GREEN or RED)
+		T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
+			("当前 %s · %s · 重置成本 %s"):format(money(e.currentPrice),
+				e.priceSourceLabel or "缺价", money(valuation.replacementCost)))
+		y = y - 17
+		T(CARD_PAD, y, CARD_INNER, fonts.small, GOLD,
+			("目标=max(成品 %s, 转卖 %s) · 净利率 %s · 已知成本 %s")
+				:format(money(t.craftTarget), money(t.resaleTarget),
+					num(t.targetRate) and ("%g%%"):format(num(t.targetRate) * 100) or "—", money(e.knownCost)))
+		y = y - 18
+		local bestRecipe = t.recipes and t.recipes[1]
+		if bestRecipe then
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_TEXT,
+				("最优成品：%s · 本原料用量 %s · 其他材料 %s · 其余可行配方 %s")
+					:format(bestRecipe.name or bestRecipe.recipe or tostring(bestRecipe.item or "?"),
+						qty(bestRecipe.use), money(bestRecipe.otherCost), qty(math.max(0, #t.recipes - 1))))
+			y = y - 17
+		end
+		if (t.skipped or 0) > 0 then
+			T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE,
+				("另有 %d 条关联配方因缺价跳过；未知不按 0"):format(t.skipped))
+			y = y - 17
+		end
+
+		section("批次结构")
+		local active, activeTotal = {}, 0
+		for _, lot in ipairs(e.lots or {}) do
+			local remaining = num(lot.remaining)
+			if remaining and remaining > 0 then
+				active[#active + 1] = lot
+				activeTotal = activeTotal + remaining
+			end
+		end
+		local function segment(x, yy, width, height, col, alpha)
+			c._spi = c._spi + 1
+			local texture = c.sparks[c._spi]
+			if not texture then texture = c:CreateTexture(nil, "ARTWORK"); c.sparks[c._spi] = texture end
+			texture:Show(); texture:ClearAllPoints()
+			texture:SetPoint("TOPLEFT", c, "TOPLEFT", x, yy)
+			texture:SetSize(math.max(0, width), height)
+			texture:SetColorTexture(col[1], col[2], col[3], alpha or 0.9)
+		end
+		segment(CARD_PAD, y - 3, CARD_INNER, 8, C_FAINT, 0.16)
+		local groups = {}
+		for index, lot in ipairs(active) do
+			local remaining = num(lot.remaining)
+			local known = num(lot.remainingCost) ~= nil
+			if index <= 5 then
+				groups[index] = { remaining = remaining, known = known }
+			else
+				groups[5].remaining = groups[5].remaining + remaining
+				groups[5].known = groups[5].known and known
+			end
+		end
+		if activeTotal > 0 then
+			local x = CARD_PAD
+			local available = CARD_INNER - math.max(0, #groups - 1) * 2
+			for index, group in ipairs(groups) do
+				local width = group.remaining / activeTotal * available
+				segment(x, y - 3, width, 8, group.known and { 0.30, 0.58, 0.78 } or C_FAINT, 0.92)
+				x = x + width + (index < #groups and 2 or 0)
+			end
+		end
+		y = y - 16
+		T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
+			("%d 个有效批次 · 已知成本 %s · 未知成本数量 %s")
+				:format(#active, money(e.knownCost), qty(e.unknownCostQuantity)))
+		y = y - 17
+		T(CARD_PAD, y, 120, fonts.small, C_DIM, "来源 / 批次")
+		T(140, y, 50, fonts.small, C_DIM, "剩余", "RIGHT")
+		T(194, y, 130, fonts.small, C_DIM, "单价", "RIGHT")
+		T(328, y, 136, fonts.small, C_DIM, "持仓占比", "RIGHT")
+		y = y - 17
+		for index = 1, math.min(2, #active) do
+			local lot = active[index]
+			if index % 2 == 0 then
+				c._sti = c._sti + 1
+				local stripe = c.stripes[c._sti]
+				if not stripe then stripe = c:CreateTexture(nil, "BACKGROUND"); c.stripes[c._sti] = stripe end
+				stripe:Show(); stripe:ClearAllPoints()
+				stripe:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD - 4, y - 2)
+				stripe:SetSize(CARD_INNER + 8, 18)
+				stripe:SetColorTexture(1, 1, 1, 0.026)
+			end
+			T(CARD_PAD, y, 120, fonts.small, C_TEXT,
+				("%s #%s"):format(ns.Inventory and ns.Inventory.SourceLabel and ns.Inventory.SourceLabel(lot.source)
+					or tostring(lot.source or "未知"), tostring(lot.id or "—")))
+			T(140, y, 50, fonts.small, C_TEXT, qty(lot.remaining), "RIGHT")
+			T(194, y, 130, fonts.small, num(lot.unitCost) and C_TEXT or ORANGE, money(lot.unitCost), "RIGHT")
+			T(328, y, 136, fonts.small, C_DIM,
+				activeTotal > 0 and ("%.1f%%"):format(num(lot.remaining) / activeTotal * 100) or "—", "RIGHT")
+			y = y - 18
+		end
+		T(CARD_PAD, y, CARD_INNER, fonts.small, C_FAINT,
+			#active > 2 and ("另有 " .. (#active - 2) .. " 批未展开；灰色段/— = 成本未知")
+				or "灰色段/— = 成本未知；未知不按 0")
+		y = y - 18
+
+		section("产业链暴露 / 叶子占比")
+		T(CARD_PAD, y, CARD_INNER, fonts.body, C_TEXT,
+			("身份 %s · 结构下游 %s · 当前在售 %s · 本行直购 %s")
+				:format(e.chainKind or "—", qty(e.downstreamCount), qty(e.listedQty), money(e.currentPrice)))
+		y = y - 18
+		T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
+			("纯自制 %s · 混合取得 %s · %s"):format(money(e.pureCraftCost),
+				money(e.bestAcquisitionCost), e.acquisitionReason or "缺价"))
+		y = y - 17
+		if #(e.downstreamExamples or {}) > 0 then
+			local names = {}
+			for _, example in ipairs(e.downstreamExamples) do names[#names + 1] = example.name or tostring(example.item) end
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM, "下游示例：" .. table.concat(names, "、"))
+			y = y - 17
+		end
+		for index = 1, math.min(2, #(e.leafShares or {})) do
+			local share = e.leafShares[index]
+			local sharePct = num(share.costSharePct)
+			T(CARD_PAD, y, 270, fonts.small, C_TEXT,
+				("叶子成本占比 · %s · 用量 %s · 在售 %s")
+					:format(share.name or tostring(share.product or "?"), qty(share.quantity), qty(share.listedQty)))
+			T(292, y, 60, fonts.small, sharePct and C_TEXT or ORANGE,
+				sharePct and ("%.1f%%"):format(sharePct) or "—", "RIGHT")
+			segment(360, y - 5, 104, 6, C_FAINT, 0.16)
+			if sharePct then segment(360, y - 5, 104 * math.max(0, math.min(1, sharePct / 100)), 6, SOFT, 0.95) end
+			y = y - 20
+		end
+		if e.chainKind == "叶子" and #(e.leafShares or {}) == 0 then
+			T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE, "叶子成本占比 —（本行缺价或下游纯链未知）")
+			y = y - 18
+		end
+		if e.alternatives then
+			local premium = num(e.alternatives.premiumPct)
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
+				("替代路线：%s %s → %s %s · 次便宜溢价 %s")
+					:format(e.alternatives.cheapestProf or "?", e.alternatives.cheapestRecipe or "?",
+						e.alternatives.secondProf or "?", e.alternatives.secondRecipe or "?",
+						premium and ("%.1f%%"):format(premium) or "—"))
+			y = y - 18
+		end
+		if #(e.reasons or {}) > 0 then
+			T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE, "低可信/待核对：" .. table.concat(e.reasons, " · "))
+			y = y - 18
+		end
+
+		for i = c._ti + 1, #c.texts do c.texts[i].fs:Hide() end
+		for i = c._bi + 1, #c.bars do
+			local b = c.bars[i]; b.track:Hide(); b.fill:Hide(); b.lbl:Hide(); b.val:Hide()
+		end
+		for i = c._si + 1, #c.seps do c.seps[i]:Hide() end
+		for i = c._spi + 1, #c.sparks do c.sparks[i]:Hide() end
+		for i = c._tli + 1, #c.tiles do c.tiles[i].bg:Hide(); c.tiles[i].accent:Hide() end
+		for i = c._tki + 1, #c.ticks do c.ticks[i]:Hide() end
+		for i = c._sti + 1, #c.stripes do c.stripes[i]:Hide() end
+		c.foot:SetText((e.accountIncluded and "" or "账号银行未加载时不计入，未知不当 0。")
+			.. "实盘不含邮件/挂单；可做仅按本原料。Journalator 时间=邮件处理。")
+		c.foot:ClearAllPoints()
+		c.foot:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, y - 4)
+		local footHeight = c.foot:GetStringHeight() or 0
+		if footHeight <= 0 then footHeight = 24 end
+		y = y - 4 - footHeight
+		c:SetSize(CARD_W, -y + 4)
+		c:ClearAllPoints()
+		local point, relativePoint, offsetX = "TOPLEFT", "TOPRIGHT", 10
+		if type(row.GetLeft) == "function" and type(row.GetRight) == "function"
+			and UIParent and type(UIParent.GetWidth) == "function" then
+			local okLeft, left = pcall(row.GetLeft, row)
+			local okRight, right = pcall(row.GetRight, row)
+			local okWidth, screenWidth = pcall(UIParent.GetWidth, UIParent)
+			left, right, screenWidth = okLeft and FiniteNumber(left) or nil,
+				okRight and FiniteNumber(right) or nil, okWidth and FiniteNumber(screenWidth) or nil
+			if left and right and screenWidth and right + 10 + CARD_W > screenWidth and left - 10 - CARD_W >= 0 then
+				point, relativePoint, offsetX = "TOPRIGHT", "TOPLEFT", -10
+			end
+		end
+		c:SetPoint(point, row, relativePoint, offsetX, 14)
+		c:Show()
+		return
 	end
 
 	if not e.r then
@@ -3029,7 +3309,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.15.0"
+local WINDOW_VER = "0.16.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
