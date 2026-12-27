@@ -59,6 +59,8 @@ class BusinessUITests(unittest.TestCase):
             left, top = x + dx - width, y - dy
         elif p.point == "LEFT":
             left, top = x + dx, y - dy - height / 2
+        elif p.point == "RIGHT":
+            left, top = x + dx - width, y - dy - height / 2
         elif p.point == "BOTTOMLEFT":
             left, top = x + dx, y - dy - height
         elif p.point == "BOTTOMRIGHT":
@@ -74,6 +76,75 @@ class BusinessUITests(unittest.TestCase):
     @staticmethod
     def overlap(a, b):
         return max(a[0], b[0]) < min(a[2], b[2]) - .01 and max(a[1], b[1]) < min(a[3], b[3]) - .01
+
+    def test_shared_top_bar_does_not_overlap_in_any_mode(self):
+        for command in ("制造", "商人", "库存", "经营"):
+            with self.subTest(mode=command):
+                self.lua.globals().SlashCmdList["WUXIANCRAFT"](command)
+                window = self.ns.window
+                controls = [("title", window.title), ("sub", window.sub)]
+                controls += [("mode:" + key, window.modeButtons[key])
+                             for key in ("craft", "vendor", "inventory", "business")]
+                controls += [("ah:" + key, window.ahButtons[key]) for key in ("horde", "alliance", "neutral")]
+                if command == "制造":
+                    controls.append(("tabBar", window.tabBar))
+                    for key in ("filter", "filterLabel", "filterActive", "filterActiveLabel",
+                                "filterMine", "filterMineLabel", "filterTrial", "filterTrialLabel"):
+                        controls.append((key, window[key]))
+                outer = self.rect(window)
+                self.assertEqual((outer[2] - outer[0], outer[3] - outer[1]), (1010, 546))
+                rectangles = []
+                for name, obj in controls:
+                    rect = self.rect(obj)
+                    self.assertGreaterEqual(rect[0], outer[0] - .01, name)
+                    self.assertGreaterEqual(rect[1], outer[1] - .01, name)
+                    self.assertLessEqual(rect[2], outer[2] + .01, name)
+                    self.assertLessEqual(rect[3], outer[3] + .01, name)
+                    rectangles.append((name, rect))
+                collisions = []
+                for index, (first_name, first) in enumerate(rectangles):
+                    for second_name, second in rectangles[index + 1:]:
+                        if self.overlap(first, second):
+                            collisions.append((first_name, second_name))
+                self.assertEqual(collisions, [])
+
+    @staticmethod
+    def edit_input(inputs, key, value):
+        inputs[key].SetText(inputs[key], value)
+        changed = inputs[key].GetScript(inputs[key], "OnTextChanged")
+        if changed:
+            changed(inputs[key])
+
+    def test_changed_sale_fields_renew_only_the_automatic_operation_id(self):
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
+        inputs = self.ns.window.businessInputs
+        first_id = inputs["operation"].GetText(inputs["operation"])
+        self.assertRegex(first_id, r"^manual-")
+        for key, value in (("item", "13468"), ("quantity", "2"), ("total", "1000"), ("ah", "部落")):
+            self.edit_input(inputs, key, value)
+        self.assertEqual(inputs["operation"].GetText(inputs["operation"]), first_id,
+                         "changes before the first successful sale must not churn IDs")
+        button = self.ns.window.businessFrame.recordButton
+        button.GetScript(button, "OnClick")(button)
+        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 1)
+        button.GetScript(button, "OnClick")(button)
+        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 1, "unchanged double-click must dedupe")
+        self.assertIn("重复", self.ns.businessStatus)
+        self.assertEqual(inputs["operation"].GetText(inputs["operation"]), first_id)
+
+        self.edit_input(inputs, "quantity", "3")
+        renewed_id = inputs["operation"].GetText(inputs["operation"])
+        self.assertNotEqual(renewed_id, first_id)
+        button.GetScript(button, "OnClick")(button)
+        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 2)
+        self.assertEqual(self.ns.GetBusinessChar()["sales"][2]["operationID"], renewed_id)
+        button.GetScript(button, "OnClick")(button)
+        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 2)
+        self.assertIn("重复", self.ns.businessStatus)
+
+        inputs["operation"].SetText(inputs["operation"], "player-chosen-next")
+        self.edit_input(inputs, "total", "3000")
+        self.assertEqual(inputs["operation"].GetText(inputs["operation"]), "player-chosen-next")
 
     def test_fourth_mode_and_manual_button_validate_write_and_fill_rows(self):
         self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")

@@ -3374,12 +3374,13 @@ local function MakeWindow()
 	sub:SetText("")
 	w.sub = sub
 	w.modeButtons = {}
-	for _, spec in ipairs({ { "craft", "制造配方", 14, 84 }, { "vendor", "商人套利", 104, 84 },
-		{ "inventory", "原料库存", 194, 84 }, { "business", "经营账本", 284, 84 } }) do
+	-- 模式入口与标题、AH 选择器同在 y=4..24；sub 独占 y=30 起，避免重叠。
+	for _, spec in ipairs({ { "craft", "制造配方", 450, 84 }, { "vendor", "商人套利", 540, 84 },
+		{ "inventory", "原料库存", 630, 84 }, { "business", "经营账本", 720, 84 } }) do
 		local mode, text, left = spec[1], spec[2], spec[3]
 		local b = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
 		b:SetSize(spec[4], 20)
-		b:SetPoint("TOPLEFT", w, "TOPLEFT", left, -28)
+		b:SetPoint("TOPLEFT", w, "TOPLEFT", left, -4)
 		b:SetText(text)
 		b:SetScript("OnClick", function() ns.SetMode(mode) end)
 		w.modeButtons[mode] = b
@@ -3388,7 +3389,7 @@ local function MakeWindow()
 	-- 专业标签页
 	w.tabBar = w.tabBar or CreateFrame("Frame", nil, w)
 	w.tabBar:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -52)
-	w.tabBar:SetSize(760, 50)
+	w.tabBar:SetSize(528, 50) -- 7×76 中最后一个标签止于 528，不占右侧筛选区。
 	w.tabs = w.tabs or {}
 	local function MakeTabs()
 		local profs = cache.profs or {}

@@ -200,6 +200,33 @@ class BusinessSalesTests(unittest.TestCase):
             self.lua.table(), context)["candidates"][1]
         self.assertTrue(unknown_deposit["dedupeKey"].endswith(":unknown"), unknown_deposit["dedupeKey"])
 
+    def test_faction_evidence_not_selected_house_controls_seller_ah(self):
+        valid = self.lua.table(invoiceType="seller", itemLink="|Hitem:13468:0|h[黑莲花]|h", count=2,
+                               value=1000, consignment=50, deposit=10, time=12345,
+                               source=self.lua.table(character="Tester", realm="TestRealm", faction="Horde"))
+        records = self.lua.table(valid,
+            self.lua.table(invoiceType="seller", itemLink=valid["itemLink"], count=1, value=500,
+                           consignment=25, time=12346,
+                           source=self.lua.table(character="Tester", realm="TestRealm", faction="Neutral")),
+            self.lua.table(invoiceType="seller", itemLink=valid["itemLink"], count=1, value=500,
+                           consignment=25, time=12347,
+                           source=self.lua.table(character="Tester", realm="TestRealm")))
+        for selected in ("neutral", "alliance"):
+            mapped = self.business.MapSellerInvoices(records, self.lua.table(), self.lua.table(
+                character="Tester", realm="TestRealm", ah=selected))
+            self.assertEqual(len(mapped["candidates"]), 1)
+            self.assertEqual(mapped["candidates"][1]["ah"], "horde")
+            self.assertEqual(mapped["skipped"][1]["reason"], "ah_unverifiable")
+            self.assertEqual(mapped["skipped"][2]["reason"], "ah_unverifiable")
+
+        self.lua.globals().Journalator = self.lua.table(State=self.lua.table(
+            Logs=self.lua.table(Invoices=records)))
+        self.ns.SelectAuctionHouse("neutral", "test")
+        result = self.ns.ImportJournalatorSales()
+        self.assertEqual((result["added"], result["skipped"]), (1, 2))
+        self.assertEqual(self.ns.GetBusinessChar()["sales"][1]["ah"], "horde")
+        self.assertEqual(self.ns.GetSelectedAH(), "neutral")
+
     def test_journalator_explicit_import_dedupes_and_preserves_inventory(self):
         self.ns.RecordManualPurchase(13468, 5, 100, None, "horde")
         self.lua.globals().Journalator = self.lua.table(State=self.lua.table(

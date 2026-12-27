@@ -304,7 +304,6 @@ function Business.MapSellerInvoices(invoices, existing, context)
 			local gross = Copper(invoice.value, true)
 			local fee = invoice.consignment ~= nil and Copper(invoice.consignment, false) or nil
 			local at = Finite(invoice.time)
-			local expectedAH = AH(context.ah)
 			local actualAH = FactionAH(source.faction)
 			local why
 			if not itemID then why = "missing_item_link"
@@ -317,7 +316,7 @@ function Business.MapSellerInvoices(invoices, existing, context)
 			elseif not realm or realm == "" then why = "missing_realm"
 			elseif not context.character or NormalizeName(character) ~= NormalizeName(context.character) then why = "other_character"
 			elseif not context.realm or NormalizeName(realm) ~= NormalizeName(context.realm) then why = "other_realm"
-			elseif not expectedAH or expectedAH == "neutral" or actualAH ~= expectedAH then why = "ah_unverifiable"
+			elseif not actualAH then why = "ah_unverifiable"
 			end
 			if why then
 				out.skipped[#out.skipped + 1] = { index = index, reason = why, itemID = itemID }
@@ -327,7 +326,7 @@ function Business.MapSellerInvoices(invoices, existing, context)
 					tostring(quantity), tostring(gross), tostring(fee),
 					invoice.deposit ~= nil and tostring(deposit) or "unknown" }, ":")
 				local candidate = { operationID = key, dedupeKey = key, itemID = itemID, quantity = quantity,
-					gross = gross, fee = fee, feeSource = "journalator_consignment", ah = expectedAH,
+					gross = gross, fee = fee, feeSource = "journalator_consignment", ah = actualAH,
 					source = "journalator", time = at, timeSource = "mail_processed", deposit = deposit,
 					note = "Journalator 卖家邮件；押金未计入", evidence = { type = "journalator_seller_invoice" } }
 				if existing[key] or seen[key] then out.duplicates = out.duplicates + 1
@@ -361,7 +360,7 @@ function ns.ImportJournalatorSales()
 	local identity = char.identity
 	local journalator = rawget(_G, "Journalator")
 	local current = journalator.State and journalator.State.Source or nil
-	local context = { character = identity.character, realm = identity.realm, ah = ns.GetSelectedAH() }
+	local context = { character = identity.character, realm = identity.realm }
 	if type(current) == "table" and type(current.realm) == "string" and Trim(current.realm) ~= "" then
 		context.realm = Trim(current.realm)
 	end

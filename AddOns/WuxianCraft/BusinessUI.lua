@@ -107,6 +107,20 @@ function ns.MakeBusinessUI(w)
 	f:Hide()
 	w.businessFrame, w._businessVer = f, UI_VER
 	w.businessInputs, f.rows, f.review = {}, {}, {}
+	local automaticOperationID, operationNeedsRenewal
+	local operationSecond, operationSerial
+	local function NewAutomaticOperation()
+		local ok, stamp = pcall(time)
+		local second = ok and math.floor(tonumber(stamp) or 0) or 0
+		if operationSecond ~= second then operationSecond, operationSerial = second, 0 end
+		local imported = ns.GetBusinessChar().imported
+		repeat
+			operationSerial = operationSerial + 1
+			automaticOperationID = ("manual-%d-%d"):format(second, operationSerial)
+		until not imported[automaticOperationID]
+		operationNeedsRenewal = false
+		w.businessInputs.operation:SetText(automaticOperationID)
+	end
 	local function Label(text, x, y, width)
 		local fs = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		fs:SetPoint("TOPLEFT", f, "TOPLEFT", x, y)
@@ -181,6 +195,7 @@ function ns.MakeBusinessUI(w)
 			ah = input.ah:GetText(), fee = input.fee:GetText() ~= "" and input.fee:GetText() or nil,
 			note = input.note:GetText(), operationID = input.operation:GetText() })
 		if result.ok then
+			operationNeedsRenewal = true -- 字段不变时保留原 ID，双击仍由核心去重。
 			SetStatus(("已记成交：#%d × %d · 净回款 %s · 手续费%s；操作ID %s")
 				:format(result.sale.itemID, result.sale.quantity, Money(result.sale.net),
 					result.sale.feeSource == "actual" and "为实际值" or "按费率计算", result.sale.operationID),
@@ -199,7 +214,7 @@ function ns.MakeBusinessUI(w)
 		else SetStatus(("Journalator 卖家：扫描 %d · 新增 %d · 重复 %d · 忽略 %d · 跳过 %d")
 			:format(result.scanned, result.added, result.duplicates, result.ignored, result.skipped), { 0.3, 0.95, 0.45 }) end
 		ns.Render()
-	end, "只读 Journalator 已加载的 seller 发票；按当前角色、realm 域和所选部落/联盟拍卖行过滤")
+	end, "只读 Journalator 已加载的 seller 发票；按当前角色/realm 域过滤，成交归属取 source.faction，与当前查看 AH 无关")
 	Button("带入库存选中", 412, -137, 110, function()
 		local id = Inventory.ParseItemID(ns.inventoryView and ns.inventoryView.selected)
 		if not id then SetStatus("库存页没有可带入的选中物品", { 1, 0.75, 0.3 })
@@ -252,7 +267,14 @@ function ns.MakeBusinessUI(w)
 		f.review[index] = Label("—", 14, -382 - (index - 1) * 17, 982)
 		f.review[index]:SetTextColor(index == 1 and 0.95 or 0.78, index == 1 and 0.9 or 0.78, index == 1 and 0.7 or 0.78)
 	end
-	w.businessInputs.operation:SetText("manual-" .. tostring((pcall(time)) and time() or 0))
+	for _, key in ipairs({ "item", "quantity", "total", "unit", "ah", "fee", "note" }) do
+		w.businessInputs[key]:SetScript("OnTextChanged", function()
+			if operationNeedsRenewal and w.businessInputs.operation:GetText() == automaticOperationID then
+				NewAutomaticOperation()
+			end
+		end)
+	end
+	NewAutomaticOperation()
 	w.businessInputs.ah:SetText(AH_LABEL[ns.GetSelectedAH()] or "中立")
 end
 

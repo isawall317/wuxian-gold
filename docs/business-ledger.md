@@ -35,8 +35,8 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 - `State.Logs.Failures`：`failedType="expired"|"cancelled"`。这是**过期/撤单**，绝不能当成交。
 - 本版不根据 `Posting` 或 `Failures` 推导销售，不把库存减少当成交。
 - 当前卖家导入未识别退款/退佣冲正记录，不虚构冲销；后续取得可确证证据再处理。已有不可变流水不会被自动改写。
-- `source.faction` 可给部落/联盟提供证据，但不能确证中立拍卖行归属；中立卖家邮件本版跳过，仍可用中立手工记成交。
-- `source.character` 必须与当前角色匹配，`source.realm` 必须与 `Journalator.State.Source.realm`（缺失时用库存身份 realm）匹配。缺证据、跨角色、跨域、跨阵营均跳过并计数。
+- `source.faction` 可给部落/联盟提供证据：能映射为 `horde` 或 `alliance` 时，成交 AH 就记该阵营，**不依赖当前界面查看的 AH**；查看中立或另一阵营时也绝不会改记。无法映射（缺失、未知、中立）才以 `ah_unverifiable` 跳过；中立手工记账仍保留。
+- `source.character` 必须与当前角色匹配，`source.realm` 必须与 `Journalator.State.Source.realm`（缺失时用库存身份 realm）匹配。缺证据、跨角色、跨域均跳过并计数；当前查看 AH 不参与导入归属判断。
 - 导入仅由「导入卖家成交」按钮触发；读取 `State.Logs.Invoices` 或现有 `Archiving.GetRange(0,"Invoices")`。不注册新事件、不轮询、不修改 Journalator。
 
 ## 经营数据与不可变流水
@@ -45,7 +45,7 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 
 `sales` 每笔保留：ID、操作 ID/去重键、邮件时间或手工点击时间、itemID、数量、成交总额、手续费、净回款、拍卖行、来源、备注、逐 lot COGS 分配、已知 COGS、未知成本数量、完整利润（若可得）及押金未计标记。`saleOut` 与库存 `entries.type="sale_out"` 保存可追溯扣减。系统不提供改写/删除已记成交的按钮。
 
-手工记成交要求显式 `operationID`，同一角色内去重；重复点击返回 `duplicate_operation`，不改任何存档。总价/单价必须二选一；金额与数量为有限铜整数，实际手续费允许为 0，但不能为负或大于总额；备注最长 240 字节。
+手工记成交要求显式 `operationID`，同一角色内去重；重复点击返回 `duplicate_operation`，不改任何存档。界面默认填自动 ID；成功记账后不改任何成交字段时保留它，立即连点仍去重；随后修改物品/数量/总价/单价/AH/实际费/备注任一项时，仅当当前仍是自动 ID 才续为未使用的新 ID，玩家手填 ID 不会被覆盖。总价/单价必须二选一；金额与数量为有限铜整数，实际手续费允许为 0，但不能为负或大于总额；备注最长 240 字节。
 
 ## 会计定义
 
