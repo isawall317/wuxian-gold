@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.19.0：自动同步 Journalator/TSM 销售、FIFO 成本匹配与经营复盘
+-- 无限千金（WuxianCraft）0.19.1：自动同步 Journalator/TSM 销售、FIFO 成本匹配与经营复盘
 -- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
@@ -357,6 +357,32 @@ end
 
 -- ============================ Journalator 卖家显式导入 ============================
 -- seller 纯金币邮件没有 itemLink；只有本地元数据中唯一匹配的名称才可解析为 itemID。
+local sellerNameItems, sellerNameIndex
+local function SellerNameIndex()
+	local data = rawget(_G, "WuxianCraftData")
+	local items = type(data) == "table" and type(data.items) == "table" and data.items or nil
+	if not items then
+		sellerNameItems, sellerNameIndex = nil, nil
+		return {}
+	end
+	if not sellerNameIndex or not rawequal(sellerNameItems, items) then
+		local index = {}
+		for id, item in pairs(items) do
+			local parsed = Inventory.ParseItemID(id)
+			local name = type(item) == "table" and type(item.name) == "string" and Trim(item.name) or nil
+			if parsed and name and name ~= "" then
+				local normalized = NormalizeName(name)
+				local match = index[normalized]
+				if not match then index[normalized] = { itemID = parsed }
+				elseif match.itemID ~= parsed then match.ambiguous = true end
+			end
+		end
+		-- 仅缓存运行时只读索引；物品表引用改变时重建，不写数据文件或 SavedVariables。
+		sellerNameItems, sellerNameIndex = items, index
+	end
+	return sellerNameIndex
+end
+
 local function ResolveSellerItemID(invoice)
 	local itemID
 	if type(invoice.itemLink) == "string" then
@@ -369,23 +395,10 @@ local function ResolveSellerItemID(invoice)
 	end
 	local itemName = type(invoice.itemName) == "string" and Trim(invoice.itemName) or nil
 	if not itemName or itemName == "" then return nil, "unresolved_item_name" end
-	local data = rawget(_G, "WuxianCraftData")
-	local items = type(data) == "table" and type(data.items) == "table" and data.items or {}
-	local matches = {}
-	for id, item in pairs(items) do
-		local parsed = Inventory.ParseItemID(id)
-		local name = type(item) == "table" and type(item.name) == "string" and Trim(item.name) or nil
-		if parsed and name and name ~= "" and NormalizeName(name) == NormalizeName(itemName) then
-			matches[parsed] = true
-		end
-	end
-	local unique
-	for id in pairs(matches) do
-		if unique then return nil, "ambiguous_item_name" end
-		unique = id
-	end
-	if unique then return unique, "unique_name" end
-	return nil, "unresolved_item_name"
+	local match = SellerNameIndex()[NormalizeName(itemName)]
+	if not match then return nil, "unresolved_item_name" end
+	if match.ambiguous then return nil, "ambiguous_item_name" end
+	return match.itemID, "unique_name"
 end
 
 local function SortedCandidates(candidates)

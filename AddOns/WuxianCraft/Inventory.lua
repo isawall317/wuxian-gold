@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.19.0：原料库存、采购/制作 FIFO 与经营销售联动
+-- 无限千金（WuxianCraft）0.19.1：原料库存、采购/制作 FIFO 与经营销售联动
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator/TSM 是可选只读来源：登录/邮箱等事件经同一个去抖计时器自动同步；手工入口保留。
@@ -1072,7 +1072,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.19.0"
+local UI_VER = "0.19.1"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 132, align = "RIGHT" },
@@ -1711,8 +1711,10 @@ local function ScheduleJournalatorSync(trigger)
 		ns._journalatorSyncTimer:Cancel()
 	end
 	ns._journalatorSyncTimer = nil
-	if type(timers) ~= "table" or type(timers.After) ~= "function" then return false, "timer_unavailable" end
-	ns._journalatorSyncTimer = timers.After(JOURNALATOR_SYNC_DELAY, function()
+	if type(timers) ~= "table" or (type(timers.NewTimer) ~= "function" and type(timers.After) ~= "function") then
+		return false, "timer_unavailable"
+	end
+	local callback = function()
 		ns._journalatorSyncTimer = nil
 		local result = ns.SyncJournalatorPurchases(trigger)
 		if result.added > 0 then
@@ -1723,7 +1725,13 @@ local function ScheduleJournalatorSync(trigger)
 			end
 		end
 		if type(ns.SyncAutomaticSales) == "function" then ns.SyncAutomaticSales(trigger) end
-	end)
+	end
+	-- 本客户端 After 返回 nil；NewTimer 的 cbObject 才能真正取消旧的尾随回调。
+	if type(timers.NewTimer) == "function" then
+		ns._journalatorSyncTimer = timers.NewTimer(JOURNALATOR_SYNC_DELAY, callback)
+	else
+		ns._journalatorSyncTimer = timers.After(JOURNALATOR_SYNC_DELAY, callback)
+	end
 	return true
 end
 

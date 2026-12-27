@@ -1,4 +1,4 @@
-# 经营账本：自动销售同步与会计口径（0.19.0；数据源核实于 2026-12-27）
+# 经营账本：自动销售同步与会计口径（0.19.1；数据源核实于 2026-12-27）
 
 ## 阶段 0：可确证字段与边界
 
@@ -40,6 +40,25 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 - `source.faction` 可给部落/联盟提供证据：能映射为 `horde` 或 `alliance` 时，成交 AH 就记该阵营，**不依赖当前界面查看的 AH**；查看中立或另一阵营时也绝不会改记。无法映射（缺失、未知、中立）才以 `ah_unverifiable` 跳过；中立手工记账仍保留。
 - `source.character` 必须与当前角色匹配，`source.realm` 必须与 `Journalator.State.Source.realm`（缺失时用库存身份 realm）匹配。缺证据、跨角色、跨域均跳过并计数；当前查看 AH 不参与导入归属判断。
 - 0.19.0 起，seller 导入由现有登录/邮箱/AH 事件链自动触发，也保留「导入卖家成交」按钮强制再同步；两条路径共用 `ReadSellerInvoices`、`Business.MapSellerInvoices`、`Business.CommitSale` 与 `business.imported`。读取 `State.Logs.Invoices` 或现有 `Archiving.GetRange(0,"Invoices")`，不修改 Journalator。
+
+## 0.19.1 自动同步性能与可取消去抖
+
+Issue #47 在运行中 0.19.0 实测：全重复同步约 985ms，其中 `MapSellerInvoices` 约 965.6ms、`MapTSMSales` 约 9.6ms、TSM 跨来源去重约 2.1ms。根因是 `ResolveSellerItemID` 对每张 seller 发票都全表扫描约 2000+ 个 `WuxianCraftData.items` 并重复做解析/归一化；0.17.0 的手工按钮路径在 0.19.0 自动事件后成为登录/邮箱/AH 每次同步的阻塞点。
+
+### seller 名称解析索引
+
+- 首次需要按名称解析时，只扫描一次 `WuxianCraftData.items`，建立“归一化名称 → 唯一 itemID / 歧义标记”索引；同一表引用再次解析直接复用。
+- 索引只存在模块运行时；按 `items` 表引用 `rawequal` 失效。不写 SavedVariables，不修改 `WuxianCraftData`，也不把索引存入第三方对象。
+- 严格保持 `invoice.itemLink` → 显式 `invoice.itemID` → 唯一精确归一化名称；`itemIDSource` 仍为 `item_link` / `item_id` / `unique_name`，未收录/歧义仍为 `unresolved_item_name` / `ambiguous_item_name`。同名同 itemID 不算歧义，同名不同 itemID 仍算歧义；不做模糊或跨物品猜测。
+- `MapSellerInvoices` 的角色/realm/阵营/字段校验顺序、去重键、输出字段与计数不变；其他角色发票仍按原顺序计数，不因索引提前写入任何流水。
+- 优化目标是移除“发票数 × 物品数”的重复扫描。离线回归用 3000 物品和 26 张 seller 发票断言一次映射只扫描物品表一次、同一引用复用、替换表引用后重建；不用脆弱墙钟计时代替。`MapTSMSales` 与跨来源去重不是本版重构目标。
+
+### 真实客户端可取消去抖
+
+- `ScheduleJournalatorSync` 优先调用 `C_Timer.NewTimer(0.5, callback)`，保存其 `cbObject` 到 `ns._journalatorSyncTimer`；新事件先 `Cancel()` 旧对象，再安排新的尾随回调。
+- 仅当 `NewTimer` 不存在时回退 `C_Timer.After`。本客户端 `After` 返回 nil，不能保存为取消句柄；回退只保持安全调用与原有去抖意图，不把 nil 假装成可取消对象。
+- 回调触发时先清空 `ns._journalatorSyncTimer`；被取消的旧回调不执行 buyer、seller 或 TSM 同步。事件集合、0.5 秒延迟、窗口可见时才渲染和 buyer → seller → TSM 顺序不变。
+- 没有新增轮询、`NewTicker`、`OnUpdate`、延时重试链、受保护调用或自动交易；`business.version=1`、`inventory.version=1`、`SavedVariables: WuxianCraftDB` 与 `WB:Expose` 不变。
 
 ## 0.19.0 自动销售同步
 
@@ -143,6 +162,7 @@ TSM 没有实际 gross、consignment、deposit 或 faction，因此推导值绝�
 3. 对一笔已知卖家邮件点击「导入卖家成交」，核对 `value`、`consignment`、角色/域过滤及重复导入；无 `itemLink` 的纯金币邮件应仅按唯一名称解析，未收录/歧义明确跳过；成交 AH 应取 `source.faction`，与当前查看 AH 无关；未知/中立 faction 记录应跳过。
 4. 目视检查 1010×546 页面、长物品名/操作 ID 截断、未知 `—`、库龄和周转展示。离线几何测试不等于玩家屏幕截图验收。0.17.1 的手工输入标签与 ASCII `-` 口径保留（口径行现位于只读复盘页）。0.18.0 另需确认：六阶段顶栏与全局状态栏不重叠/不溢出；销售表单默认隐藏，「记成交」抽屉八个标签完整、成功关闭/失败保留、打开抽屉时主表关键列不被遮挡；SKU/库龄/周转只在复盘页；今日页待生产/待记销售保持 `—`；空存档打开今日/生产/复盘不创建 `business`/`inventory` 存档。0.18.1 另需在完整数据下打开今日/生产/复盘/备料/销售并执行一次强制刷新，确认不再出现 `script ran too long`，且状态栏与页面数值一致、重复刷新后数据仍为最新；这项目前只有离线计数与等价性回归，未在真实客户端计时。
 5. 0.19.0 自动同步尚需在真实客户端只读验收：完整重启后，不点击导入按钮，依次观察登录、邮箱与关闭 AH 事件；确认先 Journalator 后 TSM、状态摘要与今日/复盘更新，隐藏窗口不自动打开。用一笔可核对的 TSM Auction 记录检查《无限》GameRules 推导的 realm 精确键、当前角色过滤、每件净价×数量、推导手续费与 `TSM*` 标记；用真实五分钟聚合成交检查双向去重不重复也不漏记。Neutral/未知阵营、Vendor/Trade、其他角色与坏行应跳过。会话中新 TSM 成交在 `/reload` 或下次登录前没有写入 `csvSales`，因此不应预期当次会话即时导入；重载/登录后应读取落盘记录并与已实时入账的 Journalator 去重。以上均未在本 worker 中做真实客户端验证，需 coordinator/玩家执行，不能由离线合成数据替代。
-6. 退款/冲正、跨服务器/跨阵营历史、重复合法同键邮件、归档记录加载路径尚不能用合成测试替代真实验收。
+6. 0.19.1 需由 coordinator/玩家在真实客户端复验性能与取消语义：以 Issue #47 的 93 张 seller 发票和约 2000+ 物品复测 `MapSellerInvoices` / `SyncAutomaticSales`，确认约 965.6ms / 985ms 的阻塞显著下降；在 `After` 返回 nil 的真实环境连续触发登录、邮箱与关闭 AH 事件，确认只有最后一个 `NewTimer` 回调同步且旧回调不写库；核对 seller 名称解析结果、计数和持久化不变。本 worker 未执行游戏 load/reload 或实机计时。
+7. 退款/冲正、跨服务器/跨阵营历史、重复合法同键邮件、归档记录加载路径尚不能用合成测试替代真实验收。
 
-未执行游戏 AddOns 文件修改、sync/load/reload，也未由工具打开面板、点击按钮或发起任何买卖、交易、制作、聊天或邮件动作。
+未修改已安装的游戏 AddOns 目录，未执行 sync/load/reload，也未由工具打开面板、点击按钮或发起任何买卖、交易、制作、聊天或邮件动作。
