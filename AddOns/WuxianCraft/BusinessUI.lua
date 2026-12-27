@@ -1,8 +1,8 @@
--- 无限千金（WuxianCraft）0.17.0：第四模式「经营账本」界面
+-- 无限千金（WuxianCraft）0.17.1：第四模式「经营账本」界面
 -- 仅响应玩家显式按钮/行点击；不搜索、不制作、不买卖、不挂单、不发送邮件。
 local addonName, ns = ...
 local Inventory = ns.Inventory
-local UI_VER = "0.17.0"
+local UI_VER = "0.17.1"
 local BUSINESS_ROWS = 8
 local BUSINESS_COL = {
 	{ key = "time", title = "时间", x = 14, w = 66 },
@@ -173,20 +173,21 @@ function ns.MakeBusinessUI(w)
 		band:SetSize(994, 27)
 		band:SetColorTexture(1, 1, 1, 0.025)
 	end
-	Label("物品ID", 14, -117, 38)
-	Input("item", 56, -111, 74)
-	Label("数量", 138, -117, 28)
-	Input("quantity", 170, -111, 44)
-	Label("总价", 222, -117, 28)
-	Input("total", 254, -111, 78)
-	Label("单价", 340, -117, 28)
-	Input("unit", 372, -111, 78)
-	Label("AH", 458, -117, 18)
-	Input("ah", 480, -111, 60)
-	Label("实际费", 548, -117, 42)
-	Input("fee", 594, -111, 66)
-	Label("备注", 668, -117, 28)
-	Input("note", 700, -111, 150)
+	-- 标签按实机 GameFontNormalSmall 字宽留余量；保留原 4/8px 控件间距与按钮位置。
+	f.inputLabels = {}
+	local inputSpecs = {
+		{ key = "item", text = "物品ID", labelX = 14, labelWidth = 60, inputX = 78, inputWidth = 70 },
+		{ key = "quantity", text = "数量", labelX = 152, labelWidth = 38, inputX = 194, inputWidth = 46 },
+		{ key = "total", text = "总价", labelX = 248, labelWidth = 38, inputX = 290, inputWidth = 72 },
+		{ key = "unit", text = "单价", labelX = 370, labelWidth = 38, inputX = 412, inputWidth = 64 },
+		{ key = "ah", text = "AH", labelX = 484, labelWidth = 24, inputX = 512, inputWidth = 52 },
+		{ key = "fee", text = "实际费", labelX = 572, labelWidth = 56, inputX = 632, inputWidth = 66 },
+		{ key = "note", text = "备注", labelX = 706, labelWidth = 38, inputX = 748, inputWidth = 102 },
+	}
+	for _, spec in ipairs(inputSpecs) do
+		f.inputLabels[spec.key] = Label(spec.text, spec.labelX, -117, spec.labelWidth)
+		Input(spec.key, spec.inputX, -111, spec.inputWidth)
+	end
 	f.recordButton = Button("记成交", 858, -111, 138, function()
 		local input = w.businessInputs
 		local result = ns.RecordManualSale({ itemID = input.item:GetText(), quantity = input.quantity:GetText(),
@@ -206,21 +207,21 @@ function ns.MakeBusinessUI(w)
 		end
 		ns.Render()
 	end, "总价/单价二选一；实际费留空按 WuxianCraftData.feeRate 估算；操作ID用于防双击重复记账")
-	Label("操作ID", 14, -143, 58)
+	f.operationLabel = Label("操作ID", 14, -143, 58)
 	Input("operation", 76, -137, 190)
-	Button("导入卖家成交", 274, -137, 130, function()
+	f.importButton = Button("导入卖家成交", 274, -137, 130, function()
 		local result = ns.ImportJournalatorSales()
 		if not result.ok then SetStatus("导入未完成：" .. tostring(result.reason), { 1, 0.75, 0.3 })
 		else SetStatus(("Journalator 卖家：扫描 %d · 新增 %d · 重复 %d · 忽略 %d · 跳过 %d")
 			:format(result.scanned, result.added, result.duplicates, result.ignored, result.skipped), { 0.3, 0.95, 0.45 }) end
 		ns.Render()
 	end, "只读 Journalator 已加载的 seller 发票；按当前角色/realm 域过滤，成交归属取 source.faction，与当前查看 AH 无关")
-	Button("带入库存选中", 412, -137, 110, function()
+	f.fillButton = Button("带入库存选中", 412, -137, 110, function()
 		local id = Inventory.ParseItemID(ns.inventoryView and ns.inventoryView.selected)
 		if not id then SetStatus("库存页没有可带入的选中物品", { 1, 0.75, 0.3 })
 		else w.businessInputs.item:SetText(tostring(id)); SetStatus("已带入库存选中物品 #" .. id, nil) end
 	end, "只读取库存页当前选中行，不搜索、不制作、不交易")
-	Label("默认手续费按数据费率计算；押金/上架费未计", 530, -143, 466)
+	f.feeNote = Label("默认手续费按数据费率计算；押金/上架费未计", 530, -143, 466)
 	w.businessStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	w.businessStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -167)
 	w.businessStatus:SetWidth(982)
@@ -323,7 +324,7 @@ function ns.RenderBusiness(w)
 	end
 	w.businessFrame.review[2]:SetText(Fit(w.businessFrame.review[2], "库龄/周转 · " .. table.concat(lots, " ｜ "), 982))
 	w.businessFrame.review[3]:SetText(Fit(w.businessFrame.review[3],
-		("口径：实现利润=净回款−已匹配FIFO成本；未知成本数量不按0；≥%d天标长期未售；周转样本不足显示—；估算不是成交承诺。")
+		("口径：实现利润=净回款-已匹配FIFO成本；未知成本数量不按0；≥%d天标长期未售；周转样本不足显示—；估算不是成交承诺。")
 			:format(report.staleDays), 982))
 	w.businessFrame.review[4]:SetText(Fit(w.businessFrame.review[4],
 		"手续费：手工默认按数据费率计算并标注，实际值优先；Journalator 使用 consignment。未计押金/上架费。", 982))

@@ -2,6 +2,12 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 经营账本 UI 可读性修复（0.17.1，Issue #37，基于 0.17.0）
+
+- **完整输入标签**：第一行 `物品ID/数量/总价/单价/AH/实际费/备注` 标签宽改为 `60/38/38/38/24/56/38`，覆盖客户端实测字宽并留余量，也完整通过离线 stub 的文本宽度检查。对应输入框宽为 `70/46/72/64/52/66/102`，标签与输入保持 4px、字段间保持 8px；标签 y=-117、输入 y=-111 不变。「记成交」仍在 x=858、宽 138，右缘 996；第二行操作 ID、导入、带入库存与默认手续费说明原位置不变。
+- **字体兼容负号**：复盘第 3 行展示为 `实现利润=净回款-已匹配FIFO成本`，使用 ASCII `-`，不再使用客户端字体缺字的 U+2212。`Business.lua` 的销售、导入、FIFO、聚合逻辑和 Data 文件均未改动。
+- **回归与实机边界**：真实 Lua 测试记录并检查第一行标签引用、完整文本、客户端实测宽度、输入可用宽度、两行控件无重叠/不越界及按钮右缘，同时检查 ASCII 负号与 0.17.1 版本。本轮不同步、不 load/reload 游戏；新布局和负号需在合并同步后由玩家目视复验。
+
 ## 销售回款账本与真实利润闭环（0.17.0，Issue #35，基于 0.16.0）
 
 - **第四模式与手工成交**：同一 1010×546 窗口新增「经营账本」，`/zzlr 销售`、`/zzlr 经营` 或 `business|sales` 显式打开，不自动弹窗。物品/数量/总价或单价/部落·联盟·中立/可选实际手续费/备注/操作 ID 齐全后，点击「记成交」才写 `business.version=1`。默认手续费按数据费率四舍五入到铜，实际值优先；操作 ID 防双击重复记账。成功记账后不改任何成交字段时保留原 ID 供双击去重；修改物品/数量/总价/单价/AH/实际费/备注任一项后，仅在仍使用自动 ID 时续成未使用的新 ID，玩家手填 ID 不被覆盖。
@@ -244,7 +250,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua`；版本 0.17.0（`WINDOW_VER="0.17.0"`、`Inventory.lua`/`BusinessUI.lua` 的 `UI_VER="0.17.0"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存 / 经营账本」四模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua`；版本 0.17.1（`WINDOW_VER="0.17.1"`、`Inventory.lua`/`BusinessUI.lua` 的 `UI_VER="0.17.1"`，旧窗口重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存 / 经营账本」四模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；

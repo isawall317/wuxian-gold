@@ -174,6 +174,62 @@ class BusinessUITests(unittest.TestCase):
         self.assertEqual({b.GetText(b) for b in self.values(self.ns.window.modeButtons)},
                          {"制造配方", "商人套利", "原料库存", "经营账本"})
 
+    def test_manual_sale_labels_are_complete_and_controls_do_not_overlap(self):
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
+        frame = self.ns.window.businessFrame
+        inputs = self.ns.window.businessInputs
+        # GameFontNormalSmall widths measured in the client for Issue #37.
+        expected = {
+            "item": ("物品ID", 60, 46.77, 38),
+            "quantity": ("数量", 38, 31.18, 44),
+            "total": ("总价", 38, 32.00, 58),
+            "unit": ("单价", 38, 32.00, 58),
+            "ah": ("AH", 24, 22.16, 48),
+            "fee": ("实际费", 56, 45.95, 58),
+            "note": ("备注", 38, 31.18, 90),
+        }
+        outer = self.rect(frame)
+        first_row = []
+        for key, (text, width, client_width, min_input_width) in expected.items():
+            with self.subTest(control=key):
+                label = frame.inputLabels[key]
+                box = inputs[key]
+                self.assertEqual(label.GetText(label), text)
+                self.assertNotIn("…", label.GetText(label))
+                self.assertEqual(label._w, width)
+                self.assertLessEqual(label.GetStringWidth(label), label._w)
+                self.assertLess(client_width, label._w, "leave room beyond measured client width")
+                self.assertGreaterEqual(box._w, min_input_width)
+                first_row.extend((("label:" + key, self.rect(label)),
+                                  ("input:" + key, self.rect(box))))
+        self.assertGreaterEqual(frame.recordButton._w, 70)
+        first_row.append(("record", self.rect(frame.recordButton)))
+        self.assertLessEqual(first_row[-1][1][2], 996)
+
+        second_row = [("label:operation", frame.operationLabel),
+                      ("input:operation", inputs["operation"]),
+                      ("import", frame.importButton), ("fill", frame.fillButton),
+                      ("feeNote", frame.feeNote)]
+        rectangles = first_row + [(name, self.rect(obj)) for name, obj in second_row]
+        for name, rect in rectangles:
+            self.assertGreaterEqual(rect[0], outer[0] - .01, name)
+            self.assertGreaterEqual(rect[1], outer[1] - .01, name)
+            self.assertLessEqual(rect[2], outer[2] + .01, name)
+            self.assertLessEqual(rect[3], outer[3] + .01, name)
+        for row in (first_row, rectangles[len(first_row):]):
+            collisions = []
+            for index, (first_name, first) in enumerate(row):
+                for second_name, second in row[index + 1:]:
+                    if self.overlap(first, second):
+                        collisions.append((first_name, second_name))
+            self.assertEqual(collisions, [])
+
+    def test_review_profit_formula_uses_an_ascii_minus(self):
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
+        review = self.ns.window.businessFrame.review[3].GetText(self.ns.window.businessFrame.review[3])
+        self.assertIn("实现利润=净回款-已匹配FIFO成本", review)
+        self.assertNotIn("−", review)
+
     def test_page_rows_and_review_are_bounded_and_never_zero_unknowns(self):
         self.lua.globals().SlashCmdList["WUXIANCRAFT"]("销售")
         for index in range(1, 10):
@@ -232,8 +288,9 @@ class BusinessStaticTests(unittest.TestCase):
                 source += handle.read()
         with io.open(os.path.join(ADDON, "WuxianCraft.toc"), encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.17.0"', source)
-        self.assertIn("## Version: 0.17.0", toc)
+        self.assertIn('UI_VER = "0.17.1"', source)
+        self.assertIn("## Version: 0.17.1", toc)
+        self.assertNotIn("−", source)
         self.assertLess(toc.index("Inventory.lua"), toc.index("Business.lua"))
         for forbidden in ("C_Timer", "NewTicker", 'SetScript("OnUpdate"', "hooksecurefunc", "ChatEdit_InsertLink",
                           "BuyAuctionItem", "PlaceAuctionBid", "PostAuction", "PostItem", "PostCommodity",

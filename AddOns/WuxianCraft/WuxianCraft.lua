@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.17.0：制造/商人/原料库存 + 经营销售账本
+-- 无限千金（WuxianCraft）0.17.1：制造/商人/原料库存 + 经营销售账本
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索或浏览物品时，插件只读 C_AuctionHouse 结果并记录（最新，每次都更新）
@@ -3310,7 +3310,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.17.0"
+local WINDOW_VER = "0.17.1"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
