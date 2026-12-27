@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.15.0：Journalator 采购自动入库 + 制作完成 FIFO 扣料与实际产出归档
+-- 无限千金（WuxianCraft）0.16.0：原料行点击精确搜索 + 图形化库存悬停卡 + 操作区分带重排
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator 是可选只读来源：登录/邮箱等事件自动同步，原「导入 Journalator」手动按钮保留。
@@ -906,6 +906,20 @@ local function PriceSourceLabel(source, at)
 	return label
 end
 
+local function ComponentText(components, complete)
+	if not complete then
+		local bag = components and components.bag
+		return bag ~= nil and ("背包" .. tostring(bag) .. "·其余—") or "—"
+	end
+	return ("%s/%s/%s/%s"):format(tostring(components.bag or "—"), tostring(components.bank or "—"),
+		tostring(components.reagentBank or "—"), tostring(components.accountBank or "—"))
+end
+Inventory.ComponentText = ComponentText
+
+function Inventory.SourceLabel(source)
+	return SOURCE_LABEL[source] or tostring(source or "未知")
+end
+
 local function CopyLot(lot)
 	return { id = lot.id, itemID = lot.itemID, quantity = lot.quantity, remaining = lot.remaining,
 		unitCost = lot.unitCost, totalCost = lot.totalCost, remainingCost = lot.remainingCost,
@@ -948,7 +962,7 @@ local function BuildInventoryReport(pm, itemFilter, char)
 				if (a.time or 0) == (b.time or 0) then return (a.id or 0) < (b.id or 0) end
 				return (a.time or 0) < (b.time or 0)
 			end)
-			local row = { itemID = id, name = meta.name, nameSource = meta.nameSource, quality = meta.quality,
+			local row = { inventoryItem = true, itemID = id, name = meta.name, nameSource = meta.nameSource, quality = meta.quality,
 				pinned = entry.pinned == true, physical = physical.quantity,
 				components = CopyTable(physical.components), physicalComplete = physical.complete,
 				physicalObservedAt = physical.observedAt, physicalReason = physical.reason,
@@ -998,17 +1012,17 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.15.0"
+local UI_VER = "0.16.0"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
-	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 130 },
-	{ key = "ledger", title = "台账", x = 296, w = 56 },
-	{ key = "average", title = "加权均价", x = 358, w = 80 },
-	{ key = "holding", title = "持仓成本", x = 444, w = 100 },
-	{ key = "current", title = "当前价·源", x = 550, w = 90 },
-	{ key = "value", title = "保守估值/浮盈", x = 646, w = 100 },
-	{ key = "target", title = "目标买价", x = 752, w = 100 },
-	{ key = "craft", title = "可做", x = 858, w = 44 },
+	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 130, align = "RIGHT" },
+	{ key = "ledger", title = "台账", x = 296, w = 56, align = "RIGHT" },
+	{ key = "average", title = "加权均价", x = 358, w = 80, align = "RIGHT" },
+	{ key = "holding", title = "持仓成本", x = 444, w = 100, align = "RIGHT" },
+	{ key = "current", title = "当前价·源", x = 550, w = 90, align = "RIGHT" },
+	{ key = "value", title = "保守估值/浮盈", x = 646, w = 100, align = "RIGHT" },
+	{ key = "target", title = "目标买价", x = 752, w = 100, align = "RIGHT" },
+	{ key = "craft", title = "可做", x = 858, w = 44, align = "RIGHT" },
 	{ key = "status", title = "状态", x = 908, w = 88 },
 }
 local INV_ROWS = 15
@@ -1046,7 +1060,7 @@ local function SetStatus(text, color)
 	ns.inventoryStatus = text
 	if not w or not w.inventoryStatus then return end
 	local c = color or { 0.82, 0.82, 0.82 }
-	w.inventoryStatus:SetText(Fit(w.inventoryStatus, text or "", 378))
+	w.inventoryStatus:SetText(Fit(w.inventoryStatus, text or "", 610))
 	w.inventoryStatus:SetTextColor(c[1], c[2], c[3])
 end
 
@@ -1081,79 +1095,51 @@ local function FillWatchFromCursor(box)
 	return true, id
 end
 
-local function ComponentText(components, complete)
-	if not complete then
-		local bag = components and components.bag
-		return bag ~= nil and ("背包" .. tostring(bag) .. "·其余—") or "—"
+-- 与制造/商人行共用同一条真实点击同步搜索链；这里绝不打开制作面板或安排延时重试。
+function ns.ClickInventoryRow(_, e)
+	if not e then return false, "no_item" end
+	local id = Inventory.ParseItemID(e.itemID)
+	if not id then return false, "invalid_item" end
+	ns.inventoryView.selected = id
+	GameTooltip:Hide()
+	if ns.HideRowCard then ns.HideRowCard() end
+	local name, nameSource = e.name, e.nameSource
+	if type(name) ~= "string" or Trim(name) == "" then
+		local metadata = ItemMetadata(id)
+		name, nameSource = metadata.name, metadata.nameSource
+	else
+		name = Trim(name)
 	end
-	return ("%s/%s/%s/%s"):format(tostring(components.bag or "—"), tostring(components.bank or "—"),
-		tostring(components.reagentBank or "—"), tostring(components.accountBank or "—"))
+	if nameSource == "fallback" or name == ("物品 #" .. tostring(id)) then
+		local message = ("物品名称尚未加载：#%d 暂未搜索；请先查看该物品或稍后名称加载后再点"):format(id)
+		SetStatus(message, { 1, 0.75, 0.3 })
+		ns.Print(message)
+		ns.Render()
+		return false, "name_unresolved"
+	end
+	local ok, why = false, "no_search"
+	if type(ns.SearchInAH) == "function" then ok, why = ns.SearchInAH(name) end
+	if ok then
+		local searchKind = why == "ah_auctionator" and "精确搜索" or "名称搜索"
+		SetStatus(("已发起拍卖行%s：「%s」#%d"):format(searchKind, name, id), { 0.3, 0.95, 0.45 })
+	else
+		local message
+		if why == "ah_closed" then
+			message = ("拍卖行没打开：打开拍卖行后再点原料，可搜索「%s」"):format(name)
+		else
+			message = ("拍卖行搜索没触发：「%s」"):format(name)
+		end
+		SetStatus(message, { 1, 0.75, 0.3 })
+		ns.Print(message)
+	end
+	ns.Render()
+	return ok, why
 end
 
 local function RowTooltip(row)
 	local e = row.report
-	if not e then return end
-	GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
-	local q = e.quality or 1
-	local colors = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
-	GameTooltip:AddLine((e.pinned and "★ " or "") .. e.name .. " · " .. tostring(e.itemID),
-		colors and colors.r or 1, colors and colors.g or 1, colors and colors.b or 1)
-	GameTooltip:AddLine(("实盘 %s（背包/银行/材料银行/账号银行：%s）· 观测 %s")
-		:format(e.physical == nil and "—" or tostring(e.physical), ComponentText(e.components, e.physicalComplete),
-			tostring(e.physicalObservedAt or "—")), 0.85, 0.85, 0.85, true)
-	if e.physicalReason then GameTooltip:AddLine("实盘未确认：" .. e.physicalReason, 1, 0.75, 0.3) end
-	if not e.accountIncluded then GameTooltip:AddLine("实盘口径不含账号银行（未见已加载账号银行容器时不计入，不把未知数量当 0）。", 1, 0.75, 0.3) end
-	GameTooltip:AddLine(("台账剩余 %s · 加权均价 %s · 持仓成本 %s%s")
-		:format(e.ledger, Money(e.weightedAverage), Money(e.holdingCost),
-			e.costComplete and "" or "（含未知成本，已知部分 " .. Money(e.knownCost) .. "）"), 0.85, 0.85, 0.85, true)
-	GameTooltip:AddLine(("当前价 %s · %s"):format(Money(e.currentPrice), e.priceSourceLabel or "缺价"),
-		0.85, 0.85, 0.85, true)
-	if e.chainKind then
-		GameTooltip:AddLine(("产业链：%s · 结构下游 %s · 当前在售 %s")
-			:format(e.chainKind, e.downstreamCount == nil and "—" or tostring(e.downstreamCount),
-				e.listedQty == nil and "—" or tostring(e.listedQty)), 0.8, 0.9, 1, true)
-		if #(e.downstreamExamples or {}) > 0 then
-			local names = {}
-			for _, example in ipairs(e.downstreamExamples) do names[#names + 1] = example.name or tostring(example.item) end
-			GameTooltip:AddLine("下游示例：" .. table.concat(names, "、"), 0.75, 0.8, 0.85, true)
-		end
-		GameTooltip:AddLine(("本行直购 %s · 纯自制 %s · 混合取得 %s（%s）")
-			:format(Money(e.currentPrice), Money(e.pureCraftCost), Money(e.bestAcquisitionCost),
-				e.acquisitionReason or "缺价"), 0.85, 0.85, 0.85, true)
-		for _, share in ipairs(e.leafShares or {}) do
-			GameTooltip:AddLine(("叶子成本：%s · 单件用量 %.3f · 成本占比 %.1f%% · 在售 %s")
-				:format(share.name or tostring(share.product), share.quantity or 0, share.costSharePct or 0,
-					share.listedQty == nil and "—" or tostring(share.listedQty)), 0.8, 0.9, 1, true)
-		end
-		if e.chainKind == "叶子" and #(e.leafShares or {}) == 0 then
-			GameTooltip:AddLine("叶子成本占比：—（本行缺价或下游纯链未知）", 1, 0.75, 0.3, true)
-		end
-		if e.alternatives then
-			GameTooltip:AddLine(("替代路线：%s %s → %s %s · 次便宜溢价 %.1f%%")
-				:format(e.alternatives.cheapestProf or "?", e.alternatives.cheapestRecipe or "?",
-					e.alternatives.secondProf or "?", e.alternatives.secondRecipe or "?",
-					e.alternatives.premiumPct or 0), 0.8, 0.9, 1, true)
-		end
-	end
-	GameTooltip:AddLine(("保守净价 %s · 保守估值 %s · 浮盈 %s")
-		:format(Money(e.conservativeNet), Money(e.valuation.conservativeValue), Money(e.valuation.profit)),
-		0.85, 0.85, 0.85, true)
-	local t = e.targets
-	GameTooltip:AddLine(("目标买价 %s = max(做成品 %s, 转卖 %s) · %s")
-		:format(Money(t.target), Money(t.craftTarget), Money(t.resaleTarget), TARGET_RATE_TEXT),
-		1, 0.82, 0.3, true)
-	for i = 1, math.min(3, #t.recipes) do
-		local recipe = t.recipes[i]
-		GameTooltip:AddLine(("%s · 单耗 %d · 其他材料 %s · 保本 %s · 目标 %s · 可做 %s")
-			:format(recipe.name or "?", recipe.use, Money(recipe.otherCost), Money(recipe.breakEven),
-				Money(recipe.target), recipe.craftCount == nil and "—" or tostring(recipe.craftCount)),
-			0.8, 0.9, 1, true)
-	end
-	if t.skipped > 0 then GameTooltip:AddLine("另有 " .. t.skipped .. " 条关联配方因其他材料/产物缺价被跳过，不猜 0", 1, 0.75, 0.3) end
-	GameTooltip:AddLine("可做次数只按本原料实盘计算，不代表其他材料充足。", 0.7, 0.7, 0.7, true)
-	if #e.reasons > 0 then GameTooltip:AddLine("低可信/待核对：" .. table.concat(e.reasons, " · "), 1, 0.55, 0.4, true) end
-	GameTooltip:AddLine("实盘不含在途邮件、在售挂单；Journalator 时间是邮件处理时间，不是下单时间。", 0.7, 0.7, 0.7, true)
-	GameTooltip:Show()
+	if not e or type(ns.ShowRowTooltip) ~= "function" then return end
+	ns.ShowRowTooltip(row, e, nil)
 end
 
 local function FillInventoryRow(row, e)
@@ -1236,6 +1222,17 @@ function ns.MakeInventoryUI(w)
 	end
 
 	w.inventoryInputs = {}
+	-- 两条操作带与独立状态带：控件位置沿用，视觉层级和纵向留白与制造页一致。
+	for _, y in ipairs({ -49, -77 }) do
+		local band = f:CreateTexture(nil, "BACKGROUND")
+		band:SetPoint("TOPLEFT", f, "TOPLEFT", 8, y)
+		band:SetSize(994, 27)
+		band:SetColorTexture(1, 1, 1, 0.025)
+	end
+	local statusRule = f:CreateTexture(nil, "BACKGROUND")
+	statusRule:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -103)
+	statusRule:SetSize(982, 1)
+	statusRule:SetColorTexture(1, 1, 1, 0.08)
 	Label("物品ID/链接", 14, -55, 64)
 	Input("watch", 82, -52, 120)
 	w.inventoryCursorButton = Button("填入光标物品", 208, -52, 96, function()
@@ -1276,8 +1273,8 @@ function ns.MakeInventoryUI(w)
 		ns.Render()
 	end, "点击即确认本次导入；只读 buyer 发票、只写关注物品、重复不新增。不修改 Journalator。")
 	w.inventoryStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	w.inventoryStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 618, -55)
-	w.inventoryStatus:SetWidth(378)
+	w.inventoryStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -107)
+	w.inventoryStatus:SetWidth(610)
 	w.inventoryStatus:SetJustifyH("LEFT")
 	w.inventoryStatus:SetTextColor(0.82, 0.82, 0.82)
 	SetStatus("采购自动同步与制作自动归档已启用；手工台账可用")
@@ -1315,21 +1312,21 @@ function ns.MakeInventoryUI(w)
 		end
 		ns.Render()
 	end, "数量填写当前实盘目标；增加部分建期初批次，减少部分按 FIFO 调整；成本可空并标未知")
-	Label("选中行后操作 · 数量为实盘目标 · 成本可空(未知)", 640, -83, 356)
+	Label("选中行操作 · 数量=实盘目标 · 成本可空(未知)", 640, -107, 356)
 
 	for _, spec in ipairs(INV_COL) do
 		local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		header:SetPoint("TOPLEFT", f, "TOPLEFT", spec.x, -115)
+		header:SetPoint("TOPLEFT", f, "TOPLEFT", spec.x, -128)
 		header:SetWidth(spec.w)
-		header:SetJustifyH("LEFT")
+		header:SetJustifyH(spec.align or "LEFT")
 		header:SetTextColor(0.8, 0.8, 0.8)
 		header:SetText(Fit(header, spec.title, spec.w))
 	end
 	f.rows = {}
 	for index = 1, INV_ROWS do
 		local row = CreateFrame("Button", nil, f)
-		row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -134 - (index - 1) * 23)
-		row:SetSize(994, 22)
+		row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -148 - (index - 1) * 21)
+		row:SetSize(994, 20)
 		row.bg = row:CreateTexture(nil, "BACKGROUND")
 		row.bg:SetAllPoints()
 		row.bg:SetColorTexture(1, 1, 1, 0.08)
@@ -1339,15 +1336,13 @@ function ns.MakeInventoryUI(w)
 			local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 			fs:SetPoint("LEFT", row, "LEFT", spec.x - 8, 0)
 			fs:SetWidth(spec.w)
+			fs:SetJustifyH(spec.align or "LEFT")
 			fs:SetWordWrap(false)
 			fs:SetText("")
 			row.fs[spec.key] = fs
 		end
 		row:SetScript("OnClick", function(self)
-			if self.report then
-				ns.inventoryView.selected = self.report.itemID
-				ns.Render()
-			end
+			if self.report then ns.ClickInventoryRow(self, self.report) end
 		end)
 		row:SetScript("OnEnter", function(self)
 			self.bg:Show()
@@ -1356,6 +1351,7 @@ function ns.MakeInventoryUI(w)
 		row:SetScript("OnLeave", function(self)
 			self.bg:Hide()
 			GameTooltip:Hide()
+			if ns.HideRowCard then ns.HideRowCard() end
 		end)
 		f.rows[index] = row
 	end
