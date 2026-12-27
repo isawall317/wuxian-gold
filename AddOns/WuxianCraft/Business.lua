@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.19.3：自动同步 Journalator/TSM 销售、FIFO 成本匹配与经营复盘
+-- 无限千金（WuxianCraft）0.20.0：自动同步 Journalator/TSM 销售、FIFO 成本匹配与图表复盘派生
 -- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
@@ -945,6 +945,153 @@ function Business.SKUReport(sales)
 	return out
 end
 
+-- 近 N 个自然日按本地区日界线分桶；与 report.week 的滚动窗口并存且不互相改写。
+function Business.CalendarReport(sales, now, dayCount)
+	dayCount = math.max(1, math.floor(tonumber(dayCount) or 7))
+	local start = now and DayStart(now) or nil
+	local out = { start = start, days = {}, week = EmptySummary(), previousWeek = EmptySummary(), dayCount = dayCount }
+	for index = 1, dayCount do
+		local at = start and (start + (index - dayCount) * 86400) or nil
+		local ok, label = false, nil
+		if at then ok, label = pcall(date, "%m-%d", at) end
+		local day = EmptySummary()
+		day.start, day.label, day.today, day.profit, day.marginPct = at, ok and label or "—", at == start, nil, nil
+		out.days[index] = day
+	end
+	if not start then
+		out.week.profit, out.week.marginPct, out.previousWeek.profit, out.previousWeek.marginPct = nil, nil, nil, nil
+		return out
+	end
+	local function Fill(summary, sale)
+		Accumulate(summary, sale)
+		if summary.count > 0 then summary.profit = summary.costComplete and summary.knownProfit or nil end
+	end
+	for _, sale in ipairs(type(sales) == "table" and sales or {}) do
+		local at = Finite(sale.time)
+		if at then
+			local firstStart = start - (dayCount - 1) * 86400
+			local offset = math.floor((at - firstStart) / 86400) + 1
+			if at >= firstStart and at < start + 86400 then
+				local day = out.days[offset]
+				Fill(day, sale)
+				Fill(out.week, sale)
+			elseif at >= firstStart - dayCount * 86400 and at < firstStart then
+				Fill(out.previousWeek, sale)
+			end
+		end
+	end
+	for _, summary in ipairs({ out.week, out.previousWeek }) do
+		if summary.count == 0 then summary.profit, summary.marginPct = nil, nil end
+	end
+	return out
+end
+
+function Business.GoalProgress(value, target)
+	value, target = Finite(value) or 0, Finite(target)
+	if not target or target <= 0 then return { value = value, target = target, pct = nil, ratio = 0, gap = 0, met = false, exceeded = false } end
+	local pct = value / target * 100
+	return { value = value, target = target, pct = pct, ratio = math.max(0, math.min(1, pct / 100)),
+		gap = math.max(0, target - value), met = value >= target, exceeded = value > target }
+end
+
+function Business.TodayConclusion(summary, target)
+	summary = type(summary) == "table" and summary or EmptySummary()
+	local progress = Business.GoalProgress(summary.net or 0, target)
+	local unknown = (tonumber(summary.count) or 0) > 0 and summary.costComplete ~= true
+	local quality = unknown and " · 已知利润；成本未完整" or ""
+	if (tonumber(summary.count) or 0) == 0 then
+		return { kind = "empty", tone = "warning", progress = progress,
+			title = "今日暂无已记成交 · 可等待自动同步或首单入账",
+			detail = "可等待或检查自动同步；首单入账后可使用销售页手工入口仍可兜底。" }
+	end
+	if progress.met then
+		local title = progress.exceeded and ("今日净回款已超额达标 · %.1f%%"):format(progress.pct)
+			or ("今日净回款已达标 · %.1f%%"):format(progress.pct)
+		return { kind = "met", tone = "good", progress = progress, title = title .. quality,
+			detail = ("当前 %.1f%%；以当前日界线已记成交计算；没有时间依据，不预测当日剩余时间。"):format(progress.pct) .. quality }
+	end
+	local gapText = ns.MoneyStr and ns.MoneyStr(progress.gap) or tostring(progress.gap)
+	return { kind = "below", tone = "serious", progress = progress, gap = progress.gap,
+		title = ("今日净回款未达标 · 还差 %s（%.1f%%）"):format(gapText, progress.pct) .. quality,
+		detail = ("当前 %.1f%%；以当前日界线已记成交计算；没有时间依据，不预测当日剩余时间。"):format(progress.pct) .. quality }
+end
+
+function Business.ProfitComposition(sales)
+	local out = { count = 0, quantity = 0, gross = 0, fee = 0, net = 0, knownCOGS = 0, knownProfit = 0,
+		segments = nil, hasLoss = false, coverage = { knownQuantity = 0, unknownQuantity = 0, pct = nil } }
+	for _, sale in ipairs(type(sales) == "table" and sales or {}) do
+		local quantity, gross, fee, net, cogs, unknown = Finite(sale.quantity), Finite(sale.gross),
+			Finite(sale.fee), Finite(sale.net), Finite(sale.knownCOGS), Finite(sale.unknownQuantity)
+		if quantity and gross and fee and net and cogs and unknown and gross - fee == net then
+			out.coverage.knownQuantity = out.coverage.knownQuantity + math.max(0, quantity - unknown)
+			out.coverage.unknownQuantity = out.coverage.unknownQuantity + math.max(0, unknown)
+			if sale.costComplete == true and unknown == 0 then
+				local profit = net - cogs
+				out.count, out.quantity = out.count + 1, out.quantity + quantity
+				out.gross, out.fee, out.net, out.knownCOGS = out.gross + gross, out.fee + fee, out.net + net, out.knownCOGS + cogs
+				out.knownProfit = out.knownProfit + profit
+				if profit < 0 then out.hasLoss = true end
+			end
+		end
+	end
+	local total = out.coverage.knownQuantity + out.coverage.unknownQuantity
+	out.coverage.pct = total > 0 and out.coverage.knownQuantity / total * 100 or nil
+	if out.count > 0 and not out.hasLoss and out.gross > 0 then
+		out.segments = {
+			{ key = "cost", label = "成本", value = out.knownCOGS, pct = out.knownCOGS / out.gross * 100 },
+			{ key = "fee", label = "费用", value = out.fee, pct = out.fee / out.gross * 100 },
+			{ key = "profit", label = "已知利润", value = out.knownProfit, pct = out.knownProfit / out.gross * 100 },
+		}
+	end
+	return out
+end
+
+function Business.SKUProfitRanking(skus, limit)
+	limit = math.max(1, math.floor(tonumber(limit) or 6))
+	local rows, unknownCount, total = {}, 0, 0
+	for _, sku in ipairs(type(skus) == "table" and skus or {}) do
+		local value = Finite(sku.knownProfit)
+		if sku.costComplete == true and sku.profit ~= nil and value then
+			rows[#rows + 1] = { itemID = sku.itemID, name = sku.name, value = value, quantity = sku.quantity, net = sku.net }
+			total = total + math.abs(value)
+		else
+			unknownCount = unknownCount + 1
+		end
+	end
+	table.sort(rows, function(a, b)
+		if a.value == b.value then return (a.itemID or 0) < (b.itemID or 0) end
+		return a.value > b.value
+	end)
+	for index = #rows, limit + 1, -1 do rows[index] = nil end
+	for _, row in ipairs(rows) do row.sharePct = total > 0 and math.abs(row.value) / total * 100 or 0 end
+	return { rows = rows, unknownCount = unknownCount, totalAbs = total }
+end
+
+function Business.AgeDistribution(lots, staleDays)
+	staleDays = Finite(staleDays) or STALE_DAYS
+	local labels = { "0–7天", "8–30天", "31–60天", "61+天" }
+	local out = { buckets = {}, knownCost = 0, staleCost = 0, unknownCostLots = 0, unknownAgeLots = 0, staleDays = staleDays }
+	for index, label in ipairs(labels) do out.buckets[index] = { label = label, cost = 0, lots = 0 } end
+	for _, lot in ipairs(type(lots) == "table" and lots or {}) do
+		local age, cost = Finite(lot.ageDays), Finite(lot.knownCost)
+		if not age then
+			out.unknownAgeLots = out.unknownAgeLots + 1
+		else
+			local index = age <= 7 and 1 or age <= 30 and 2 or age <= 60 and 3 or 4
+			out.buckets[index].lots = out.buckets[index].lots + 1
+			if cost then
+				out.buckets[index].cost = out.buckets[index].cost + cost
+				out.knownCost = out.knownCost + cost
+				if age >= staleDays then out.staleCost = out.staleCost + cost end
+			else
+				out.unknownCostLots = out.unknownCostLots + 1
+			end
+		end
+	end
+	out.stalePct = out.knownCost > 0 and out.staleCost / out.knownCost * 100 or nil
+	return out
+end
+
 function Business.InventoryFeedback(lots, sales, now)
 	now = now or Now()
 	local sold = {}
@@ -986,7 +1133,7 @@ end
 
 local function BuildReport(char, inventoryChar)
 	local now = Now()
-	return { version = BUSINESS_VERSION, today = Business.SummarizeSales(char.sales, "today", now),
+	return { version = BUSINESS_VERSION, generatedAt = now, today = Business.SummarizeSales(char.sales, "today", now),
 		week = Business.SummarizeSales(char.sales, "week", now), all = Business.SummarizeSales(char.sales, "all", now),
 		skus = Business.SKUReport(char.sales), sales = char.sales, saleOut = char.saleOut,
 		inventory = Business.InventoryFeedback(inventoryChar.lots, char.sales, now),
@@ -1006,5 +1153,10 @@ function ns.GetBusinessReadOnlyReport()
 end
 
 WB:Expose("business", function()
-	return ns.GetBusinessReadOnlyReport()
+	local report = ns.GetBusinessReadOnlyReport()
+	local exposed = {}
+	for key, value in pairs(report) do
+		if key ~= "generatedAt" then exposed[key] = value end
+	end
+	return exposed
 end, "经营销售只读报告：今日/7日/累计回款、已匹配FIFO成本、未知成本、SKU与库龄周转；不初始化经营存档")

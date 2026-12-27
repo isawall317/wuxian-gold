@@ -1,4 +1,5 @@
--- 无限千金（WuxianCraft）0.19.3：六阶段经营流程驾驶舱 + 原制造/商人/库存/销售功能
+-- 无限千金（WuxianCraft）0.20.0：图表化经营驾驶舱 + 原制造/商人/库存/销售功能
+-- 0.20.0：复用只读报告和现有评估生成结论/KPI/图表，保留账本口径与全部原交互。
 -- 0.19.3：库存首屏不再建链，悬停按需补齐单行；EvalAll 不再同步计算逐配方产业链。
 -- 0.19.1：seller 名称解析按物品表引用建立一次只读索引；同步去抖优先使用可取消的 C_Timer.NewTimer。
 -- 0.19.0：现有登录/邮箱/AH 事件去抖链自动同步 Journalator seller 与 TSM Auction；先 Journalator 后 TSM，双来源去重，只读第三方数据。
@@ -3357,6 +3358,7 @@ function ns.SetMode(mode)
 			end
 		end
 		if not (craft or vendor) then row:Hide() end
+		if row.consBar and not craft then row.consBar:Hide() end
 	end
 	if ns.ApplyInventoryMode then ns.ApplyInventoryMode(w, ns.mode == "inventory") end
 	if ns.ApplyBusinessMode then ns.ApplyBusinessMode(w, ns.mode == "business") end
@@ -3365,11 +3367,13 @@ function ns.SetMode(mode)
 	for _, item in ipairs({ w.prev, w.next, w.pageText, w.note }) do
 		if item then if paged then item:Show() else item:Hide() end end
 	end
+	if w.craftSummary then if craft then w.craftSummary:Show() else w.craftSummary:Hide() end end
+	if w.sub then if craft then w.sub:Hide() else w.sub:Show() end end
 	if ns.RenderAHSelector then ns.RenderAHSelector() end
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.19.3"
+local WINDOW_VER = "0.20.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -3434,6 +3438,15 @@ local function MakeWindow()
 	sub:SetTextColor(0.78, 0.78, 0.78)
 	sub:SetText("")
 	w.sub = sub
+	local craftSummary = w.craftSummary or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+	craftSummary:ClearAllPoints()
+	craftSummary:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -40)
+	craftSummary:SetWidth(982)
+	craftSummary:SetJustifyH("LEFT")
+	craftSummary:SetTextColor(0.78, 0.78, 0.78)
+	craftSummary:SetText("")
+	craftSummary:Hide()
+	w.craftSummary = craftSummary
 	w.modeButtons = {}
 	-- 六阶段与标题、AH 选择器各占固定区间；阶段点击只切界面。
 	for _, spec in ipairs({ { "today", "今日经营", 214, 70 }, { "pick", "选品", 290, 58 },
@@ -3713,6 +3726,11 @@ local function MakeWindow()
 			w.rows[i] = row
 		end
 		-- 点击条目：拍卖行搜索产物 + 打开制作面板选中配方（0.9.2；旧行也补上脚本）
+		row.consBar = row.consBar or row:CreateTexture(nil, "BACKGROUND")
+		row.consBar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", COL.consDaily - 8, 0)
+		row.consBar:SetSize(0, 2)
+		row.consBar:SetColorTexture(0.098, 0.620, 0.439, 1)
+		row.consBar:Hide()
 		row:SetScript("OnClick", function(self)
 			if ns.mode == "vendor" then ns.ClickVendorRow(self, self.eval)
 			elseif self.eval then ns.ClickRow(self, self.eval) end
@@ -3900,6 +3918,7 @@ local function RenderVendor(w)
 			fs:Hide()
 			fs:SetText("")
 		end
+		if row.consBar then row.consBar:Hide() end
 		if not e then
 			row.eval, row.vendor = nil, nil
 			row:Hide()
@@ -3972,8 +3991,19 @@ function ns.Render(force)
 	if ahN > 0 and meta.ownT then parts[#parts + 1] = "搜索 " .. TimeHM(meta.ownT) end
 	local srcInfo = #parts > 0 and table.concat(parts, " · ") or ("咕咕 " .. tostring(pm.observed or "未抓"))
 	local histN = SyncCount(GetDB(), pm.ah)
-	FitText(w.sub, (IdentityText() .. " · %s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
-		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total), 770)
+	local craftSummary = ns.Dashboard and ns.Dashboard.CraftSummary and ns.Dashboard.CraftSummary(all) or { maxDaily = 0 }
+	local bestText = ""
+	if craftSummary.profitBest then
+		local best = craftSummary.profitBest
+		bestText = ("最赚 %s · 单件利 %s · 保守日利 %s · 利润率 %s · 可试 %s件 ｜ ")
+			:format(best.r and best.r.name or "—", MoneyStr(best.profit),
+				best.consDaily and ShortMoney(best.consDaily) or "—",
+				ShortPct(best.roi), tostring(best.trialItems or "—"))
+	end
+	local craftMeta = (IdentityText() .. " · %s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
+		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total)
+	FitText(w.sub, craftMeta, 770)
+	if w.craftSummary then FitText(w.craftSummary, bestText .. craftMeta, 982) end
 
 	for _, t in ipairs(w.tabs) do
 		local f = t and t:GetFontString()
@@ -4004,6 +4034,7 @@ function ns.Render(force)
 		end
 		if not e then
 			row:Hide()
+			if row.consBar then row.consBar:Hide() end
 			for _, cell in pairs(fs) do cell:SetText("") end
 		else
 			row:Show()
@@ -4062,6 +4093,11 @@ function ns.Render(force)
 			local scol = SRC_COLOR[sc] or GREY
 			fs.src:SetText(sl)
 			fs.src:SetTextColor(scol[1], scol[2], scol[3])
+		end
+		if row.consBar then
+			local ratio = e and (craftSummary.maxDaily or 0) > 0 and (tonumber(e.consDaily) or 0) / craftSummary.maxDaily or 0
+			row.consBar:SetWidth(COL_W.consDaily * math.max(0, math.min(1, ratio)))
+			if e and ratio > 0 then row.consBar:Show() else row.consBar:Hide() end
 		end
 		if row.bg then row.bg:Hide() end
 	end

@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.19.3：原料库存、采购/制作 FIFO 与经营销售联动
+-- 无限千金（WuxianCraft）0.20.0：原料库存、采购/制作 FIFO 与经营销售联动
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator/TSM 是可选只读来源：登录/邮箱等事件经同一个去抖计时器自动同步；手工入口保留。
@@ -1098,7 +1098,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.19.3"
+local UI_VER = "0.20.0"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 132, align = "RIGHT" },
@@ -1399,6 +1399,16 @@ function ns.MakeInventoryUI(w)
 		ns.Render()
 	end, "数量填写当前实盘目标；增加部分建期初批次，减少部分按 FIFO 调整；成本可空并标未知")
 	Label("选中行操作 · 数量=实盘目标 · 成本可空(未知)", 640, -114, 356)
+	f.healthTitle = Label("库存健康 · —", 640, -61, 356)
+	f.healthDetail = Label("成本覆盖 — · 风险 —", 640, -89, 356)
+	f.healthTrack = f:CreateTexture(nil, "BACKGROUND")
+	f.healthTrack:SetPoint("TOPLEFT", f, "TOPLEFT", 640, -79)
+	f.healthTrack:SetSize(356, 3)
+	f.healthTrack:SetColorTexture(0.22, 0.22, 0.21, 1)
+	f.healthFill = f:CreateTexture(nil, "BACKGROUND")
+	f.healthFill:SetPoint("TOPLEFT", f, "TOPLEFT", 640, -79)
+	f.healthFill:SetSize(0, 3)
+	f.healthFill:SetColorTexture(0.224, 0.529, 0.898, 1)
 
 	for _, spec in ipairs(INV_COL) do
 		local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -1456,6 +1466,16 @@ function ns.RenderInventory(w, reports)
 	if not w.inventoryFrame or w._inventoryVer ~= UI_VER then ns.MakeInventoryUI(w) end
 	local report = reports and reports.inventory or ns.GetInventoryReadOnlyReport({ skipChain = true })
 	local view = ns.inventoryView
+	if ns.Dashboard and ns.Dashboard.InventoryHealth then
+		local health = ns.Dashboard.InventoryHealth(report)
+		local estimate = health.valueIncomplete and (health.conservativeValue > 0 and "部分" .. Money(health.conservativeValue) or "—")
+			or Money(health.conservativeValue)
+		Fit(w.inventoryFrame.healthTitle, ("已知占用 %s · 保守估值 %s"):format(Money(health.knownCost), estimate), 356)
+		Fit(w.inventoryFrame.healthDetail, ("成本覆盖 %s · 成本未知 %d · 实盘风险 %d")
+			:format(health.costCoveragePct and ("%.1f%%"):format(health.costCoveragePct) or "—",
+				health.total - health.completeItems, health.stockTodos), 356)
+		w.inventoryFrame.healthFill:SetWidth(356 * math.max(0, math.min(1, (health.costCoveragePct or 0) / 100)))
+	end
 	local rows = report.items
 	view.pages = math.max(1, math.ceil(#rows / INV_ROWS))
 	view.page = math.max(1, math.min(view.pages, view.page or 1))

@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON = os.path.join(ROOT, "AddOns", "WuxianCraft")
 
 
-REAL_FONT_GEOMETRY_STUBS = ("uiFontStrings = {}\n" + GEOMETRY_STUBS).replace(
+REAL_FONT_GEOMETRY_STUBS = ("uiFontStrings = {}\nuiTextures = {}\n" + GEOMETRY_STUBS).replace(
     "function o:GetStringWidth() return #self._text * 6 end",
     r"""function o:GetStringWidth()
         local measured = {
@@ -80,6 +80,9 @@ REAL_FONT_GEOMETRY_STUBS = ("uiFontStrings = {}\n" + GEOMETRY_STUBS).replace(
 ).replace(
     "function o:GetParent() return nil end",
     "function o:GetParent() return self._parent end",
+).replace(
+    'f._parent, f._kind = self, "Texture"',
+    'f._parent, f._kind = self, "Texture"; uiTextures[#uiTextures + 1] = f',
 )
 
 
@@ -163,6 +166,16 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
             current = current._parent
         return True
 
+    def in_dashboard(self, obj, frame):
+        current, dashboard = obj, False
+        while current is not None:
+            if current.dashboard:
+                dashboard = True
+            if self.same(current, frame):
+                return dashboard
+            current = current._parent
+        return False
+
     def controls(self, mode):
         window = self.ns.window
         controls = []
@@ -225,6 +238,15 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
             for obj in self.values(self.lua.globals().uiObjects):
                 if self.same(obj._parent, frame) and obj._kind == "Button":
                     add(mode + "Button", obj)
+        page = window if mode in ("craft", "vendor") else window[{
+            "today": "todayFrame", "produce": "produceFrame", "review": "reviewFrame",
+            "inventory": "inventoryFrame", "business": "businessFrame",
+        }[mode]]
+        for obj in self.values(self.lua.globals().uiFontStrings):
+            if self.in_dashboard(obj, page):
+                add(mode + "DashboardText:" + obj.GetText(obj), obj)
+        if mode == "craft":
+            add("craftSummary", window.craftSummary)
         return controls
 
     def assert_complete_static_text(self, mode):
@@ -269,6 +291,14 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                 outer = self.rect(window)
                 self.assertEqual((outer[2] - outer[0], outer[3] - outer[1]), (1010, 546))
                 controls = self.controls(mode)
+                for texture in self.values(self.lua.globals().uiTextures):
+                    if self.in_dashboard(texture, window) and self.effectively_visible(texture):
+                        rect = self.rect(texture)
+                        self.assertGreaterEqual(rect[0], outer[0] - .01, "dashboard texture left")
+                        self.assertGreaterEqual(rect[1], outer[1] - .01, "dashboard texture top")
+                        self.assertLessEqual(rect[2], outer[2] + .01, "dashboard texture right")
+                        self.assertLessEqual(rect[3], outer[3] + .01, "dashboard texture bottom")
+                        self.assertGreaterEqual(rect[2] - rect[0], 0, "texture width cannot be negative")
                 self.assertTrue(any(name.startswith(("craftRow", "vendorRow")) for name, _ in controls)
                                 if mode in ("craft", "vendor") else True, "fixture must expose table rows")
                 rectangles = []
@@ -311,6 +341,98 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                               if self.same(text._parent, self.ns.window)}
                     self.assertEqual(widths["手续费固定5%"], 100)
                     self.assertEqual(widths["本金(G)"], 56)
+
+    def test_populated_dashboard_has_no_real_font_overlap_or_overflow(self):
+        self.lua.execute(r"""
+            testNow = 2000000
+            difftime = function(a,b) return a-b end
+            date = function(fmt, value)
+                if fmt == "*t" then return {year=1970,month=1,day=math.floor(value/86400)+1} end
+                return ("01-%02d"):format(math.floor(value/86400)+1)
+            end
+            time = function(value)
+                if type(value)=="table" then return (value.day-1)*86400 end
+                return testNow
+            end
+            local start = time({year=1970,month=1,day=24,hour=0,min=0,sec=0})
+            salesFixture = {
+                {time=start,itemID=1,quantity=4,gross=1500,fee=100,net=1400,knownCOGS=650,
+                 unknownQuantity=0,knownProfit=750,profit=750,costComplete=true},
+                {time=start-86400,itemID=2,quantity=2,gross=500,fee=50,net=450,knownCOGS=150,
+                 unknownQuantity=1,knownProfit=300,profit=nil,costComplete=false},
+                {time=start-2*86400,itemID=3,quantity=1,gross=100,fee=10,net=90,knownCOGS=140,
+                 unknownQuantity=0,knownProfit=-50,profit=-50,costComplete=true},
+            }
+            local function summary(period) return ns.Business.SummarizeSales(salesFixture,period,testNow) end
+            businessFixture = {generatedAt=testNow,today=summary("today"),week=summary("week"),all=summary("all"),
+                sales=salesFixture,skus={
+                    {itemID=1,name="很长但会正常截断的完整物品名称",quantity=4,net=1400,knownCOGS=650,knownProfit=750,profit=750,costComplete=true},
+                    {itemID=2,name="未知成本物品",quantity=2,net=450,knownCOGS=150,knownProfit=300,profit=nil,costComplete=false},
+                    {itemID=3,name="亏损物品",quantity=1,net=90,knownCOGS=140,knownProfit=-50,profit=-50,costComplete=true},
+                },inventory={
+                    {lotID=1,itemID=1,name="旧批次",remaining=2,ageDays=30,knownCost=800,dailySold=nil,turnoverDays=nil,stale=true},
+                    {lotID=2,itemID=2,name="新批次",remaining=3,ageDays=7,knownCost=400,dailySold=1,turnoverDays=3,stale=false},
+                },staleDays=30}
+            inventoryFixture = {items={}}
+            ns.GetBusinessReadOnlyReport = function() return businessFixture end
+            ns.GetBusinessReport = function() return businessFixture end
+            ns.GetInventoryReadOnlyReport = function() return inventoryFixture end
+        """)
+        for command, mode in (("今日", "today"), ("复盘", "review"), ("销售", "business"), ("生产", "produce")):
+            with self.subTest(stage=mode):
+                self.command(command)
+                outer = self.rect(self.ns.window)
+                controls = self.controls(mode)
+                rectangles = []
+                for name, obj in controls:
+                    rect = self.rect(obj)
+                    self.assertGreaterEqual(rect[0], outer[0] - .01, name)
+                    self.assertGreaterEqual(rect[1], outer[1] - .01, name)
+                    self.assertLessEqual(rect[2], outer[2] + .01, name)
+                    self.assertLessEqual(rect[3], outer[3] + .01, name)
+                    rectangles.append((name, rect))
+                collisions = []
+                for index, (first_name, first) in enumerate(rectangles):
+                    for second_name, second in rectangles[index + 1:]:
+                        if self.overlap(first, second):
+                            collisions.append((first_name, second_name))
+                self.assertEqual(collisions, [])
+                if mode in ("today", "review"):
+                    frame = self.ns.window.todayFrame if mode == "today" else self.ns.window.reviewFrame
+                    for swatch, labels in ((frame.daily.legendNet,
+                                            (frame.daily.legendNetText, frame.daily.title, frame.daily.subtitle)),
+                                           (frame.daily.legendProfit,
+                                            (frame.daily.legendProfitText, frame.daily.title, frame.daily.subtitle))):
+                        self.assertTrue(self.effectively_visible(swatch), "daily legend swatch must be visible")
+                        swatch_rect = self.rect(swatch)
+                        self.assertGreaterEqual(swatch_rect[0], outer[0])
+                        self.assertLessEqual(swatch_rect[2], outer[2])
+                        for label in labels:
+                            label_rect = self.rect(label)
+                            self.assertFalse(self.overlap(swatch_rect, label_rect),
+                                             "daily legend swatch must not cover title or legend text")
+                        label_rect = self.rect(labels[0])
+                        self.assertGreaterEqual(label_rect[0] - swatch_rect[2], 2)
+                    if mode == "review":
+                        frame.composition.Render(frame.composition, self.lua.table(
+                            count=1, gross=1000, knownProfit=400,
+                            segments=self.lua.table(
+                                self.lua.table(label="成本", value=500, pct=50),
+                                self.lua.table(label="费用", value=100, pct=10),
+                                self.lua.table(label="已知利润", value=400, pct=40))))
+                        for slot in self.values(frame.composition.segments):
+                            self.assertTrue(self.effectively_visible(slot.swatch),
+                                            "composition swatch must be visible for every segment")
+                            swatch_rect, label_rect = self.rect(slot.swatch), self.rect(slot.label)
+                            self.assertFalse(self.overlap(swatch_rect, label_rect),
+                                             "composition swatch must not cover its label")
+                            self.assertGreaterEqual(swatch_rect[0], outer[0])
+                            self.assertLessEqual(swatch_rect[2], outer[2])
+                            self.assertGreaterEqual(label_rect[0] - swatch_rect[2], 2)
+                    for metric in self.values(frame.kpis):
+                        for field in (metric.value, metric.sub):
+                            self.assertNotIn("…", field.GetText(field), "KPI key values must not be truncated: " + field.GetText(field))
+                    self.assertNotIn("…", frame.conclusion.title.GetText(frame.conclusion.title))
 
     def test_open_sales_drawer_has_no_real_font_overlap_or_overflow(self):
         self.command("销售")

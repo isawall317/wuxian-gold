@@ -1,0 +1,268 @@
+import io
+import os
+import unittest
+
+try:
+    from lupa import LuaRuntime
+except ImportError:
+    LuaRuntime = None
+
+from test_inventory_p0 import FIXTURES
+from test_inventory_ux import GEOMETRY_STUBS
+from test_workshop_lua_errors import TIMER_STUBS
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ADDON = os.path.join(ROOT, "AddOns", "WuxianCraft")
+
+
+@unittest.skipIf(LuaRuntime is None, "install lupa to execute Lua")
+class ChartPageTests(unittest.TestCase):
+    def setUp(self):
+        self.lua = LuaRuntime(unpack_returned_tuples=True)
+        self.lua.execute(GEOMETRY_STUBS)
+        self.lua.execute(FIXTURES)
+        self.lua.execute(TIMER_STUBS)
+        self.lua.execute(r"""
+            testNow = 2000000
+            difftime = function(a,b) return a-b end
+            date = function(fmt, value)
+                if fmt == "*t" then return {year=1970,month=1,day=math.floor(value/86400)+1} end
+                return ("01-%02d"):format(math.floor(value/86400)+1)
+            end
+            time = function(value)
+                if type(value)=="table" then return (value.day-1)*86400 end
+                return testNow
+            end
+        """)
+        self.lua.globals().WuxianCraftDB = self.lua.table()
+        for name in ("WuxianCraft.lua", "Inventory.lua", "Business.lua", "BusinessUI.lua", "Workflow.lua"):
+            with io.open(os.path.join(ADDON, name), encoding="utf-8") as handle:
+                namespace = self.lua.table() if name == "WuxianCraft.lua" else self.lua.globals().WoWBridgeNS["WuxianCraft"]
+                self.lua.execute(handle.read(), "WuxianCraft", namespace)
+        self.ns = self.lua.globals().WoWBridgeNS["WuxianCraft"]
+        self.lua.globals().ns = self.ns
+
+    def command(self, text):
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"](text)
+
+    @staticmethod
+    def text(obj):
+        value = obj.GetText(obj)
+        return value.decode("utf-8") if isinstance(value, bytes) else value
+
+    def install_report(self, sales, inventory_items=None):
+        sales = sales or []
+        self.lua.globals().salesFixture = self.lua.table(*sales)
+        self.lua.execute(r"""
+            local function summary(period)
+                return ns.Business.SummarizeSales(salesFixture, period, testNow)
+            end
+            businessFixture = {
+                version=1, generatedAt=testNow, today=summary("today"), week=summary("week"), all=summary("all"),
+                sales=salesFixture, saleOut={}, skus=ns.Business.SKUReport(salesFixture),
+                inventory={}, staleDays=30, depositIncluded=false, readOnly=true,
+            }
+            ns.GetBusinessReadOnlyReport = function() return businessFixture end
+            ns.GetBusinessReport = function() return businessFixture end
+        """)
+        self.lua.globals().inventoryFixture = self.lua.table(items=self.lua.table(*(inventory_items or [])))
+        self.lua.execute("ns.GetInventoryReadOnlyReport = function() return inventoryFixture end")
+
+    def sale(self, at, net, cogs, unknown=0, item=1):
+        quantity = 2
+        return self.lua.table(time=at, itemID=item, name="物品", quantity=quantity,
+            gross=net + 100, fee=100, net=net, knownCOGS=cogs, unknownQuantity=unknown,
+            knownProfit=net-cogs, profit=unknown == 0 and net-cogs or None,
+            costComplete=unknown == 0)
+
+    def test_empty_today_has_conclusion_four_kpis_chart_and_clear_todo_empty_state(self):
+        self.install_report([])
+        self.command("today")
+        frame = self.ns.window.todayFrame
+        self.assertEqual(len(frame.kpis), 4)
+        self.assertIsNotNone(frame.conclusion)
+        self.assertIsNotNone(frame.daily)
+        self.assertIn("暂无已记成交", self.text(frame.conclusion.title))
+        self.assertIn("等待自动同步", self.text(frame.conclusion.title))
+        self.assertIsNotNone(frame.todoEmpty)
+        self.assertIn("待复盘", self.text(frame.todos[4]))
+        self.assertNotIn("必须手工", self.text(frame.conclusion.detail))
+
+    def test_business_expose_preserves_original_fields_but_hides_internal_generated_at(self):
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 1000, 400)])
+        exposed = self.lua.globals().exposes["business"]()
+        internal = self.lua.globals().businessFixture
+        same_keys = self.lua.eval(r"""
+            function(exposed, internal)
+                for key in pairs(internal) do
+                    if key ~= "generatedAt" and exposed[key] == nil then return false end
+                end
+                for key in pairs(exposed) do
+                    if key == "generatedAt" or internal[key] == nil then return false end
+                end
+                return true
+            end
+        """)(exposed, internal)
+        self.assertTrue(same_keys)
+        self.assertIsNone(exposed["generatedAt"])
+        self.assertEqual(internal["generatedAt"], self.lua.globals().testNow)
+        for key in ("version", "staleDays", "depositIncluded", "readOnly"):
+            self.assertEqual(exposed[key], internal[key], key)
+        for key in ("today", "week", "all", "skus", "sales", "saleOut", "inventory"):
+            self.assertTrue(self.lua.globals().rawequalRef(exposed[key], internal[key]), key)
+
+    def test_goal_target_is_shared_and_sales_render_uses_the_same_value(self):
+        self.assertEqual(self.ns.Dashboard["TARGET_COPPER"], 10000000)
+        with io.open(os.path.join(ADDON, "BusinessUI.lua"), encoding="utf-8") as handle:
+            business_ui = handle.read()
+        self.assertIn("ns.Dashboard.TARGET_COPPER", business_ui)
+        self.assertNotIn("10000000", business_ui)
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 12500000, 5000000)])
+        self.command("business")
+        self.assertIn("125.0%", self.text(self.ns.window.businessFrame.summary))
+
+    def test_today_uses_met_conclusion_after_sales_and_preserves_unknown_cost(self):
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 12500000, 5000000, 1)])
+        self.command("today")
+        frame = self.ns.window.todayFrame
+        self.assertIn("超额达标", self.text(frame.conclusion.title))
+        self.assertIn("125.0%", self.text(frame.kpis[1].sub))
+        self.assertIn("成本未完整", self.text(frame.kpis[2].sub))
+        self.assertEqual(len(frame.todos), 4)
+        self.assertIn("优先", self.text(frame.todoEmpty))
+        self.assertIsNotNone(frame.todoButtons["business"])
+
+    def test_today_no_todo_has_a_real_empty_state(self):
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 1000, 400)])
+        self.command("today")
+        self.assertIn("无待办", self.text(self.ns.window.todayFrame.todoEmpty))
+
+    def test_review_has_chart_evidence_and_explicit_empty_previous_period_and_sample(self):
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 1000, 400)])
+        self.lua.execute(r"""
+            businessFixture.inventory = {
+                {lotID=1,itemID=1,name='旧批次',remaining=2,ageDays=31,knownCost=800,dailySold=nil,turnoverDays=nil,stale=true},
+            }
+        """)
+        self.command("review")
+        frame = self.ns.window.reviewFrame
+        for name in ("daily", "composition", "ranking", "age", "conclusion"):
+            self.assertIsNotNone(frame[name])
+        self.assertEqual(len(frame.kpis), 4)
+        self.assertIn("前7日无记录", self.text(frame.kpis[1].sub))
+        self.assertIn("样本不足", self.text(frame.kpis[4].sub))
+        self.assertIn("数据质量", self.text(frame.quality))
+
+    def test_review_risk_conclusion_also_summarizes_cumulative_performance(self):
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 1000, 400)])
+        self.lua.execute(r"""
+            businessFixture.inventory = {
+                {lotID=1,itemID=1,name='旧批次',remaining=2,ageDays=31,knownCost=800,dailySold=1,turnoverDays=2,stale=true},
+            }
+        """)
+        self.command("review")
+        conclusion = self.ns.window.reviewFrame.conclusion
+        self.assertIn("近7自然日净回款", self.text(conclusion.title))
+        self.assertIn("累计净回款", self.text(conclusion.title))
+        self.assertIn("长库龄", self.text(conclusion.title))
+
+    def test_production_summarizes_only_crafted_remaining_lots_without_zeroing_unknown(self):
+        self.install_report([], [self.lua.table(itemID=1, name="成品", conservativeNet=100,
+            holdingCost=800, knownCost=800, costComplete=True, physical=5, difference=0,
+            lots=self.lua.table(
+                self.lua.table(id=1, itemID=1, quantity=5, remaining=3, time=100, totalCost=600,
+                    remainingCost=300, source="crafted"),
+                self.lua.table(id=2, itemID=1, quantity=2, remaining=2, time=90, totalCost=None,
+                    remainingCost=None, source="crafted"),
+                self.lua.table(id=3, itemID=1, quantity=1, remaining=1, time=80, totalCost=200,
+                    remainingCost=200, source="manual")))])
+        self.command("produce")
+        frame = self.ns.window.produceFrame
+        self.assertEqual(self.text(frame.kpis[1].value), "2")
+        self.assertEqual(self.text(frame.kpis[2].value), "5")
+        self.assertEqual(self.text(frame.kpis[3].value), "5银")
+        self.assertIn("未知 1", self.text(frame.kpis[4].sub))
+        self.assertIn("3银", self.text(frame.kpis[4].value))
+
+    def test_production_with_no_price_has_unknown_recovery_not_zero(self):
+        self.install_report([], [self.lua.table(itemID=1, name="成品", conservativeNet=None,
+            lots=self.lua.table(self.lua.table(id=1, itemID=1, quantity=2, remaining=2, time=100,
+                remainingCost=300, source="crafted")))])
+        self.command("produce")
+        frame = self.ns.window.produceFrame
+        self.assertEqual(self.text(frame.kpis[3].value), "—")
+        self.assertIn("缺价", self.text(frame.kpis[3].sub))
+
+    def test_today_inventory_estimate_distinguishes_missing_from_zero(self):
+        self.install_report([], [self.lua.table(itemID=1, name="原料", knownCost=100,
+            holdingCost=100, costComplete=True, physical=2, difference=0, conservativeValue=None,
+            unknownCostQuantity=0, ledger=2, lots=self.lua.table())])
+        self.command("today")
+        sub = self.text(self.ns.window.todayFrame.kpis[3].sub)
+        self.assertIn("估值 —", sub)
+        self.assertIn("缺价", sub)
+        self.assertNotIn("部分0铜", sub)
+
+    def test_inventory_health_uses_existing_light_report_and_preserves_table_origin(self):
+        self.install_report([], [self.lua.table(itemID=1, name="原料", knownCost=100,
+            holdingCost=100, costComplete=True, physical=2, difference=0, conservativeValue=150,
+            unknownCostQuantity=0, ledger=2, quality=1,
+            components=self.lua.table(bag=2, bank=0, reagentBank=0, accountBank=0), physicalComplete=True,
+            valuation=self.lua.table(profit=50, conservativeValue=150), currentPrice=100,
+            currentPriceSource="ah", weightedAverage=50, target=50, targetSource="craft", craftCount=1,
+            status="可买/偏低", pinned=False,
+            lots=self.lua.table())])
+        self.command("inventory")
+        frame = self.ns.window.inventoryFrame
+        self.assertIsNotNone(frame.healthTitle)
+        self.assertIn("保守估值", self.text(frame.healthTitle))
+        self.assertIn("成本覆盖", self.text(frame.healthDetail))
+        self.assertEqual(frame.rows[1]._points[1].y, -155)
+
+    def test_sales_has_shared_daily_mini_chart_and_goal_progress_without_losing_controls(self):
+        start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
+        self.install_report([self.sale(start, 10000000, 5000000)])
+        self.command("business")
+        frame = self.ns.window.businessFrame
+        self.assertIsNotNone(frame.daily)
+        self.assertIsNotNone(frame.goal)
+        self.assertIsNotNone(frame.openSaleButton)
+        self.assertIsNotNone(frame.importButton)
+        self.assertEqual(frame.rows[1]._points[1].y, -134)
+
+    def test_craft_summary_reuses_eval_rows_and_adds_conservative_ratio_marks(self):
+        self.command("craft")
+        window = self.ns.window
+        self.assertIsNotNone(window.craftSummary)
+        self.assertIn("最赚", self.text(window.craftSummary))
+        self.assertIsNotNone(window.rows[1].consBar)
+        self.assertEqual(window.rows[1]._points[1].y, -138)
+
+    def test_craft_headline_does_not_mix_profit_winner_with_daily_winner(self):
+        self.command("craft")
+        self.lua.execute(r"""
+            ns.Dashboard.CraftSummary = function()
+                return {
+                    profitBest={r={name="利润冠军"},profit=1000,roi=10,consDaily=100,trialItems=1},
+                    dailyBest={r={name="日利冠军"},profit=100,roi=1,consDaily=900,trialItems=3},
+                    maxDaily=900,
+                }
+            end
+            ns.Render(true)
+        """)
+        summary = self.text(self.ns.window.craftSummary)
+        self.assertIn("最赚 利润冠军", summary)
+        self.assertIn("保守日利 1银", summary)
+        self.assertIn("可试 1件", summary)
+        self.assertNotIn("保守日利 9银", summary)
+        self.assertNotIn("可试 3件", summary)
+
+
+if __name__ == "__main__":
+    unittest.main()
