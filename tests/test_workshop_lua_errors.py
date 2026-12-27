@@ -118,11 +118,17 @@ print = function(...)
     prints[#prints + 1] = table.concat(parts, " ")
 end
 function record(value) protectedCalls[#protectedCalls + 1] = value end
-C_Timer.After = function(delay, fn)
+function newTestTimer(delay, fn)
     local timer = { delay = delay, fn = fn, cancelled = false }
     function timer:Cancel() self.cancelled = true end
     timers[#timers + 1] = timer
     return timer
+end
+C_Timer.NewTimer = function(delay, fn)
+    return newTestTimer(delay, fn)
+end
+C_Timer.After = function(delay, fn)
+    return newTestTimer(delay, fn)
 end
 C_Timer.NewTicker = function(delay, fn)
     local timer = { delay = delay, fn = fn, cancelled = false }

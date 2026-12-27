@@ -31,6 +31,19 @@ class AutomaticSalesTests(unittest.TestCase):
         self.lua.execute(STUBS)
         self.lua.execute(FIXTURES)
         self.lua.execute(TIMER_STUBS)
+        self.lua.execute(r'''
+            newTimerCalls, afterTimerCalls = 0, 0
+            local cancellableNewTimer = C_Timer.NewTimer
+            C_Timer.NewTimer = function(delay, fn)
+                newTimerCalls = newTimerCalls + 1
+                return cancellableNewTimer(delay, fn)
+            end
+            C_Timer.After = function(delay, fn)
+                afterTimerCalls = afterTimerCalls + 1
+                newTestTimer(delay, fn)
+                return nil -- 真实客户端 After 无返回值。
+            end
+        ''')
         self.lua.execute("testNow = 2000000; time = function() return testNow end")
         load_addon(self.lua, ("WuxianCraft.lua", "Inventory.lua", "Business.lua"))
         self.ns = self.lua.globals().WoWBridgeNS["WuxianCraft"]
@@ -62,6 +75,55 @@ class AutomaticSalesTests(unittest.TestCase):
 
     def sales(self):
         return self.ns.GetBusinessChar()["sales"]
+
+    def test_seller_name_index_scans_once_and_preserves_resolution_semantics(self):
+        self.lua.execute(r'''
+            WuxianCraftData.items = {}
+            for id = 1, 3000 do WuxianCraftData.items[id] = {name = "填充材料" .. id} end
+            WuxianCraftData.items[71001] = {name = "索引目标"}
+            WuxianCraftData.items["71001"] = {name = " 索引目标 "} -- 同 ID 同名不是歧义。
+            WuxianCraftData.items[71011] = {name = "歧义"}
+            WuxianCraftData.items[71012] = {name = " 歧义 "}
+            itemPairsScans = 0
+            local originalPairs = pairs
+            pairs = function(value)
+                if rawequal(value, WuxianCraftData.items) then itemPairsScans = itemPairsScans + 1 end
+                return originalPairs(value)
+            end
+            indexedItems = WuxianCraftData.items
+        ''')
+        records = [self.seller(itemName="索引目标", time=13000 + index) for index in range(20)]
+        records.append(self.seller(itemName="索引目标", time=13000))
+        records.extend((
+            self.seller(itemName="歧义", time=13100),
+            self.seller(itemName="未收录", time=13101),
+            self.seller(itemLink="|Hitem:13468:0|h[链接]|h", itemID=71099,
+                        itemName="歧义", time=13102),
+            self.seller(itemID=71003, itemName="未收录", time=13103),
+            self.seller(itemName="索引目标", time=13104,
+                        source=self.lua.table(character="Tester", realm="OtherRealm", faction="Horde")),
+        ))
+        context = self.lua.table(character="Tester", realm="TestRealm")
+        mapped = self.business.MapSellerInvoices(self.lua.table(*records), self.lua.table(), context)
+        self.assertEqual(len(mapped["candidates"]), 22)
+        self.assertEqual(mapped["duplicates"], 1)
+        reasons = [mapped["skipped"][index]["reason"] for index in range(1, len(mapped["skipped"]) + 1)]
+        self.assertEqual(set(reasons), {"ambiguous_item_name", "unresolved_item_name", "other_realm"})
+        sources = [mapped["candidates"][index]["evidence"]["itemIDSource"]
+                   for index in range(1, len(mapped["candidates"]) + 1)]
+        self.assertEqual((sources.count("unique_name"), sources.count("item_link"), sources.count("item_id")),
+                         (20, 1, 1))
+        self.assertEqual(self.lua.globals().itemPairsScans, 1)
+        self.assertTrue(self.lua.eval("rawequal(WuxianCraftData.items, indexedItems)"))
+
+        again = self.business.MapSellerInvoices(self.lua.table(*records), self.lua.table(), context)
+        self.assertEqual(len(again["candidates"]), 22)
+        self.assertEqual(self.lua.globals().itemPairsScans, 1, "same items reference should reuse runtime index")
+        self.lua.execute('WuxianCraftData.items = {[71002] = {name = "新索引目标"}}')
+        refreshed = self.business.MapSellerInvoices(self.lua.table(
+            self.seller(itemName="新索引目标", time=13200)), self.lua.table(), context)
+        self.assertEqual(refreshed["candidates"][1]["itemID"], 71002)
+        self.assertEqual(self.lua.globals().itemPairsScans, 2, "new items reference must invalidate the index")
 
     def test_tsm_csv_parser_accepts_header_crlf_and_headerless_rows(self):
         parsed = self.business.ParseTSMCSV(HEADER + "\r\n" + self.row() + "\r\n" + self.row(at=12346))
@@ -345,6 +407,15 @@ class AutomaticSalesTests(unittest.TestCase):
     def test_event_chain_auto_imports_without_clicks_and_uses_one_timer(self):
         self.set_journalator(self.seller())
         self.set_tsm(self.row())
+        self.lua.execute(r'''
+            salesSyncCalls = 0
+            local automaticSales = ns.SyncAutomaticSales
+            ns.SyncAutomaticSales = function(trigger)
+                salesSyncCalls = salesSyncCalls + 1
+                return automaticSales(trigger)
+            end
+            newTimerCalls, afterTimerCalls = 0, 0
+        ''')
         for event, arg in (("ADDON_LOADED", "WuxianCraft"), ("PLAYER_LOGIN", None),
                            ("PLAYER_ENTERING_WORLD", None), ("MAIL_INBOX_UPDATE", None),
                            ("MAIL_CLOSED", None), ("AUCTION_HOUSE_CLOSED", None)):
@@ -352,7 +423,10 @@ class AutomaticSalesTests(unittest.TestCase):
         active = self.lua.eval("(function() local n=0 for _,t in ipairs(timers) do if not t.cancelled then n=n+1 end end return n end)()")
         self.assertEqual(active, 1)
         self.assertEqual(len(self.sales()), 0)
+        self.assertEqual(self.lua.globals().salesSyncCalls, 0, "cancelled callbacks must not sync or write")
         self.lua.execute("drainTimers()")
+        self.assertEqual(self.lua.globals().salesSyncCalls, 1)
+        self.assertEqual((self.lua.globals().newTimerCalls, self.lua.globals().afterTimerCalls), (6, 0))
         self.assertEqual(len(self.sales()), 1)
         self.assertEqual(self.sales()[1]["source"], "journalator")
         summary = self.ns.businessAutoSync
@@ -360,8 +434,31 @@ class AutomaticSalesTests(unittest.TestCase):
         self.assertEqual(summary["tsm"]["crossSourceDuplicates"], 1)
         self.event(None, "MAIL_INBOX_UPDATE")
         self.lua.execute("drainTimers()")
+        self.assertEqual(self.lua.globals().salesSyncCalls, 2)
+        self.assertEqual(self.lua.globals().newTimerCalls, 7)
+        self.assertEqual(self.lua.globals().afterTimerCalls, 0)
         self.assertEqual(len(self.sales()), 1)
         self.assertEqual(len(self.ns.GetInventoryChar()["entries"]), 1)
+
+    def test_journalator_sync_falls_back_to_cancellable_after_when_new_timer_is_missing(self):
+        self.lua.execute(r'''
+            C_Timer.NewTimer = nil
+            C_Timer.After = function(delay, fn) return newTestTimer(delay, fn) end
+            salesSyncCalls = 0
+            local automaticSales = ns.SyncAutomaticSales
+            ns.SyncAutomaticSales = function(trigger)
+                salesSyncCalls = salesSyncCalls + 1
+                return automaticSales(trigger)
+            end
+        ''')
+        self.set_journalator(self.seller())
+        for event in ("PLAYER_LOGIN", "MAIL_INBOX_UPDATE", "MAIL_CLOSED", "AUCTION_HOUSE_CLOSED"):
+            self.event(None, event)
+        active = self.lua.eval("(function() local n=0 for _,t in ipairs(timers) do if not t.cancelled then n=n+1 end end return n end)()")
+        self.assertEqual(active, 1)
+        self.lua.execute("drainTimers()")
+        self.assertEqual(self.lua.globals().salesSyncCalls, 1)
+        self.assertEqual(len(self.sales()), 1)
 
     def test_absent_empty_and_failing_sources_are_safe_noops(self):
         result = self.ns.SyncAutomaticSales("absent")
@@ -437,6 +534,7 @@ class AutomaticSalesStaticTests(unittest.TestCase):
             toc = handle.read()
         self.assertNotRegex(business, r"(?m)^\s*TradeSkillMasterDB(?:\[|\.)")
         self.assertNotRegex(business, r"(?m)^\s*Journalator(?:\[|\.)")
+        self.assertEqual(inventory.count("timers.NewTimer("), 1)
         self.assertEqual(inventory.count("timers.After("), 1)
         self.assertNotIn("C_Timer.NewTicker", inventory)
         self.assertNotIn('SetScript("OnUpdate"', inventory)

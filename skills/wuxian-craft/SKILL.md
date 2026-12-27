@@ -2,6 +2,13 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 自动同步性能与可取消去抖（0.19.1，Issue #47，基于 0.19.0）
+
+- **seller 名称索引**：`Business.MapSellerInvoices` 不再对每张 seller 发票全表扫描 `WuxianCraftData.items`；首次需要按名称解析时只扫描一次，建立“归一化名称 → 唯一 itemID / 歧义标记”索引。模块级运行时缓存按 `items` 表引用 `rawequal` 失效，不写 SavedVariables、不改 `WuxianCraftData`。解析优先级仍是 `itemLink` → 显式 `itemID` → 唯一精确归一化名称；`item_link` / `item_id` / `unique_name`、`unresolved_item_name` / `ambiguous_item_name`、过滤顺序、去重键和计数语义不变，不做模糊或跨物品猜测。
+- **真正可取消的尾随去抖**：`ScheduleJournalatorSync` 优先以 `C_Timer.NewTimer(0.5, callback)` 保存 `cbObject`，新事件先 `Cancel()` 旧对象再安排新回调；仅当 `NewTimer` 不存在时回退 `C_Timer.After`。真实客户端 `After` 返回 nil，不能作为取消句柄。回调触发先清空 `ns._journalatorSyncTimer`；被取消回调不执行 buyer/seller/TSM 同步。事件集合、0.5 秒延迟和 buyer → seller → TSM 顺序不变。
+- **实测目标与非目标**：Issue #47 实测 0.19.0 重复同步约 985ms，其中 `MapSellerInvoices` 约 965.6ms，根因是 93 张 seller 发票 × 2000+ 物品逐张扫描。0.19.1 目标是消除该重复扫描，使一次映射最多建立一次物品索引；离线断言用 3000 物品与 26 张发票记录扫描次数，不以脆弱墙钟计时代替。`MapTSMSales`（实测约 9.6ms）和跨来源去重（约 2.1ms）不是本版重构目标；不修改 TSM/Journalator、不新增轮询/NewTicker/OnUpdate、延时重试、受保护调用或自动交易。
+- **安全与回归**：版本 0.19.1；`business.version=1`、`inventory.version=1`、`SavedVariables: WuxianCraftDB` 与 `WB:Expose` 不变。专项回归覆盖索引一次扫描与引用失效、同名同 ID/歧义/未收录、链接和显式 ID 优先、其他 realm 过滤、去重、真实 `After=nil` 下六个事件只同步一次、取消回调不写库及 `NewTimer` 缺失回退；既有 196 项随版本断言更新后须一起保持全绿。真实客户端耗时与连续邮件/AH 事件时序仍需 coordinator/玩家复验。
+
 ## 自动销售同步（0.19.0，Issue #45，基于 0.18.1）
 
 - **自动来源与触发**：复用 `Inventory.lua` 现有事件框和 `_journalatorSyncTimer`，在 `ADDON_LOADED`（WuxianCraft/Journalator）、`PLAYER_LOGIN`、`PLAYER_ENTERING_WORLD`、`MAIL_INBOX_UPDATE`、`MAIL_CLOSED`、`AUCTION_HOUSE_CLOSED` 后只保留一个 0.5 秒可取消尾随去抖。回调依次同步 Journalator buyer 入库、Journalator seller 成交、TSM Auction 成交，销售固定先 Journalator 后 TSM；手工「记成交」与「导入卖家成交」继续保留，手工导入与自动路径共用映射、`Business.CommitSale`、`business.imported` 去重。
@@ -290,7 +297,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.19.0（`WINDOW_VER="0.19.0"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.19.0"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.19.1（`WINDOW_VER="0.19.1"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.19.1"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
