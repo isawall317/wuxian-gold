@@ -95,6 +95,84 @@ class AutomaticSalesTests(unittest.TestCase):
         self.assertEqual((again["added"], again["duplicates"]), (0, 1))
         self.assertEqual(len(self.sales()), 1)
 
+    def test_tsm_forever_game_rules_realm_matches_real_client_probe(self):
+        self.lua.execute(r'''
+            UnitName = function() return "盲眼", "萨法" end
+            GetRealmName = function() return "" end
+            GetNormalizedRealmName = function() return "" end
+            Enum = {GameRule = {HardcoreRuleset = "HardcoreRuleset", RPRuleset = "RPRuleset", PvPRuleset = "PvPRuleset"}}
+            C_GameRules = {IsGameRuleActive = function() return false end}
+        ''')
+        self.lua.globals().Journalator = self.lua.table(State=self.lua.table(
+            Source=self.lua.table(realm="PvE"), Logs=self.lua.table(Invoices=self.lua.table())))
+        self.set_tsm(HEADER + "\n" + self.row(player="盲眼 萨法"), "Normal")
+        self.assertEqual(self.ns.PeekInventoryChar()["identity"]["realm"], "unknown-realm")
+        result = self.ns.ImportTSMSales("real_client_probe")
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["realm"], result["added"]), ("Normal", 1))
+        self.assertEqual(self.sales()[1]["net"], 950)
+
+    def test_tsm_forever_game_rules_cover_all_ruleset_combinations(self):
+        self.lua.execute(r'''
+            GetRealmName = function() return "" end
+            GetNormalizedRealmName = function() return "" end
+            Journalator = nil
+            Enum = {GameRule = {HardcoreRuleset = "HardcoreRuleset", RPRuleset = "RPRuleset", PvPRuleset = "PvPRuleset"}}
+            C_GameRules = {IsGameRuleActive = function(rule) return rulesetState[rule] == true end}
+        ''')
+        combinations = (
+            ("Hardcore", True, False, False),
+            ("Roleplay PvP", False, True, True),
+            ("Roleplay", False, True, False),
+            ("PvP", False, False, True),
+            ("Normal", False, False, False),
+        )
+        for index, (realm, hardcore, roleplay, pvp) in enumerate(combinations):
+            with self.subTest(realm=realm):
+                self.lua.globals().rulesetState = self.lua.table(
+                    HardcoreRuleset=hardcore, RPRuleset=roleplay, PvPRuleset=pvp)
+                self.set_tsm(self.row(at=12345 + index), realm)
+                result = self.ns.ImportTSMSales("ruleset_" + realm)
+                self.assertTrue(result["ok"])
+                self.assertEqual((result["realm"], result["added"]), (realm, 1))
+        self.assertEqual(len(self.sales()), len(combinations))
+
+    def test_tsm_game_rules_missing_or_failing_preserve_safe_fallbacks(self):
+        self.lua.execute(r'''
+            GetRealmName = function() return "TestRealm" end
+            GetNormalizedRealmName = function() return "" end
+            C_GameRules = nil
+            Enum = nil
+        ''')
+        self.set_tsm(self.row(), "Normal")
+        result = self.ns.ImportTSMSales("missing_game_rules")
+        self.assertEqual((result["ok"], result["reason"]), (False, "no_records"))
+        self.lua.globals().Journalator = self.lua.table(State=self.lua.table(Source=self.lua.table(realm="PvE")))
+        self.set_tsm(self.row(), "PvE")
+        result = self.ns.ImportTSMSales("journalator_realm_fallback")
+        self.assertEqual((result["ok"], result["realm"], result["added"]), (True, "PvE", 1))
+        self.lua.execute(r'''
+            Journalator = nil
+            Enum = {GameRule = {HardcoreRuleset = 1, RPRuleset = 2, PvPRuleset = 3}}
+            C_GameRules = {IsGameRuleActive = function() error("unavailable") end}
+        ''')
+        self.set_tsm(self.row(at=12346), "Normal")
+        result = self.ns.ImportTSMSales("failing_game_rules")
+        self.assertEqual((result["ok"], result["reason"]), (False, "no_records"))
+
+    def test_tsm_never_uses_unknown_realm_placeholder(self):
+        self.lua.execute(r'''
+            GetRealmName = function() return "unknown-realm" end
+            GetNormalizedRealmName = function() return "unknown-realm" end
+            Journalator = nil
+            C_GameRules = nil
+            Enum = nil
+        ''')
+        self.set_tsm(self.row(), "unknown-realm")
+        result = self.ns.ImportTSMSales("placeholder_realm")
+        self.assertEqual((result["ok"], result["reason"]), (False, "realm_unverifiable"))
+        self.assertIsNone(self.lua.eval("WuxianCraftDB.business"))
+
     def test_tsm_unit_net_inference_matches_rounded_fee_and_forces_net(self):
         gross, fee, exact = self.business.InferTSMGross(1456, 0.05)
         self.assertEqual((gross, fee, gross - fee, exact), (1533, 77, 1456, True))

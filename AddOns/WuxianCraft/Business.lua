@@ -734,20 +734,45 @@ local function SafeRealm(fn)
 	return ok and type(value) == "string" and Trim(value) ~= "" and Trim(value) or nil
 end
 
+-- 《无限》TSM 以公开 GameRules 生成 SavedVariables realm 域；API/枚举缺失或异常时不猜测。
+local function TSMGameRulesRealm()
+	local gameRules = rawget(_G, "C_GameRules")
+	local enum = rawget(_G, "Enum")
+	local rules = type(enum) == "table" and enum.GameRule or nil
+	if type(gameRules) ~= "table" or type(gameRules.IsGameRuleActive) ~= "function" or type(rules) ~= "table"
+		or rules.HardcoreRuleset == nil or rules.RPRuleset == nil or rules.PvPRuleset == nil then return nil end
+	local okHardcore, hardcore = pcall(gameRules.IsGameRuleActive, rules.HardcoreRuleset)
+	local okRoleplay, roleplay = pcall(gameRules.IsGameRuleActive, rules.RPRuleset)
+	local okPvP, pvp = pcall(gameRules.IsGameRuleActive, rules.PvPRuleset)
+	if not okHardcore or not okRoleplay or not okPvP or type(hardcore) ~= "boolean"
+		or type(roleplay) ~= "boolean" or type(pvp) ~= "boolean" then return nil end
+	if hardcore then return "Hardcore" end
+	if roleplay and pvp then return "Roleplay PvP" end
+	if roleplay then return "Roleplay" end
+	if pvp then return "PvP" end
+	return "Normal"
+end
+
 local function TSMRealmCandidates()
 	local out, seen = {}, {}
 	local function add(realm)
-		if realm and not seen[realm] then seen[realm] = true; out[#out + 1] = realm end
+		if type(realm) ~= "string" then return end
+		realm = Trim(realm)
+		local normalized = realm:lower():gsub("[_%s]+", "-")
+		if realm == "" or normalized == "unknown" or normalized == "unknown-realm" or seen[realm] then return end
+		seen[realm] = true
+		out[#out + 1] = realm
 	end
 	local inventoryChar = ns.PeekInventoryChar and ns.PeekInventoryChar() or nil
 	if type(inventoryChar) == "table" and type(inventoryChar.identity) == "table" then
-		add(type(inventoryChar.identity.realm) == "string" and Trim(inventoryChar.identity.realm) or nil)
+		add(inventoryChar.identity.realm)
 	end
 	add(SafeRealm(rawget(_G, "GetRealmName")))
 	add(SafeRealm(rawget(_G, "GetNormalizedRealmName")))
+	add(TSMGameRulesRealm())
 	local journalator = rawget(_G, "Journalator")
 	local current = journalator and journalator.State and journalator.State.Source or nil
-	add(type(current) == "table" and type(current.realm) == "string" and Trim(current.realm) or nil)
+	add(type(current) == "table" and current.realm or nil)
 	return out
 end
 
