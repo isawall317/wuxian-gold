@@ -1,8 +1,8 @@
--- 无限千金（WuxianCraft）0.19.3：自动同步摘要、销售主表与按需右侧「记成交」抽屉
+-- 无限千金（WuxianCraft）0.20.0：自动同步摘要、销售主表与按需右侧「记成交」抽屉
 -- 自动同步只更新状态并调度已有渲染；不搜索、不制作、不买卖、不挂单、不发送邮件。
 local addonName, ns = ...
 local Inventory = ns.Inventory
-local UI_VER = "0.19.3"
+local UI_VER = "0.20.0"
 local BUSINESS_ROWS = 12
 local TABLE_WIDTH = 994
 local COMPACT_WIDTH = 690
@@ -182,13 +182,17 @@ function ns.MakeBusinessUI(w)
 			:format(result.scanned, result.added, result.duplicates, result.ignored, result.skipped), { 0.3, 0.95, 0.45 }) end
 		ns.Render()
 	end, "手动再同步 Journalator seller 发票；与事件后的自动同步共用同一映射、提交和去重实现")
-	f.summary = Label(f, "—", 270, -57, 726)
+	f.summary = Label(f, "—", 270, -57, 526)
 	f.summary:SetTextColor(0.95, 0.9, 0.7)
 	w.businessStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	w.businessStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -82)
 	w.businessStatus:SetWidth(982)
 	w.businessStatus:SetJustifyH("LEFT")
 	SetStatus("自动同步已启用：事件后先 Journalator 再 TSM；手工记成交与导入按钮保留")
+	if ns.DashboardUI then
+		f.daily = ns.DashboardUI.MiniDaily(f, 806, -57, 190, 42)
+		f.goal = ns.DashboardUI.CompactProgress(f, 270, -98, 526)
+	end
 
 	for _, spec in ipairs(BUSINESS_COL) do
 		local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -347,9 +351,18 @@ function ns.RenderBusiness(w, reports)
 	if not w.businessFrame or w._businessVer ~= UI_VER then ns.MakeBusinessUI(w) end
 	local report = reports and reports.business or ns.GetBusinessReport()
 	local summaries = { report.today, report.week, report.all }
-	local compact = ("今日 · %s ｜ 7日 · %s ｜ 累计 · %s"):format(SummaryText(summaries[1]),
-		SummaryText(summaries[2]), SummaryText(summaries[3]))
-	Fit(w.businessFrame.summary, compact, 726)
+	local progress = ns.Business.GoalProgress(summaries[1] and summaries[1].net or 0, 10000000)
+	local calendar = ns.Business.CalendarReport(report.sales, report.generatedAt, 7)
+	if ns.DashboardUI then
+		if not w.businessFrame.daily then w.businessFrame.daily = ns.DashboardUI.MiniDaily(w.businessFrame, 806, -57, 190, 42) end
+		if not w.businessFrame.goal then w.businessFrame.goal = ns.DashboardUI.CompactProgress(w.businessFrame, 270, -98, 526) end
+		w.businessFrame.daily:Render(calendar)
+		w.businessFrame.goal:Render(progress)
+	end
+	local compact = ("今日 %s（%s）· 已知利润 %s ｜ 滚动7日 %s ｜ 累计 %s")
+		:format(Money(summaries[1] and summaries[1].net), progress.pct and ("%.1f%%"):format(progress.pct) or "—",
+			Money(summaries[1] and summaries[1].knownProfit), Money(summaries[2] and summaries[2].net), Money(summaries[3] and summaries[3].net))
+	Fit(w.businessFrame.summary, compact, 526)
 	local sales = {}
 	for _, sale in ipairs(report.sales) do sales[#sales + 1] = sale end
 	table.sort(sales, function(a, b) return (a.time or 0) > (b.time or 0) end)
