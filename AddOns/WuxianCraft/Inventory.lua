@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.17.2：原料库存、采购/制作 FIFO 与经营销售联动
+-- 无限千金（WuxianCraft）0.18.0：原料库存、采购/制作 FIFO 与经营销售联动
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator 是可选只读来源：登录/邮箱等事件自动同步，原「导入 Journalator」手动按钮保留。
@@ -253,6 +253,8 @@ local function PeekInventoryChar()
 	out.imported = type(char.imported) == "table" and char.imported or out.imported
 	return out
 end
+-- 只读快照入口：供 Business 只读报告与流程驾驶舱使用；绝不创建或规范化存档。
+ns.PeekInventoryChar = PeekInventoryChar
 
 local function ItemMetadata(id)
 	id = Inventory.ParseItemID(id)
@@ -1002,17 +1004,22 @@ function ns.GetInventoryReport(args)
 	return BuildInventoryReport(ns.GetPriceMap(ah), args.item)
 end
 
-WB:Expose("inventory", function(args)
+-- 只读入口：与 WB:Expose("inventory") 同一路径，供流程驾驶舱状态栏/生产/复盘使用，不初始化库存存档。
+function ns.GetInventoryReadOnlyReport(args)
 	local ah = ns.GetSelectedAH()
 	args = type(args) == "table" and args or {}
 	local report = BuildInventoryReport(ns.GetPriceMap(ah), args.item, PeekInventoryChar())
 	report.readOnly = true
 	return report
+end
+
+WB:Expose("inventory", function(args)
+	return ns.GetInventoryReadOnlyReport(args)
 end, "原料库存只读报告：关注物品、实盘分项/观测时间、台账批次与加权成本、当前选中拍卖行价及来源、保守估值/浮盈、目标买价与可做次数、低可信原因；args: {item} 可选")
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.17.2"
+local UI_VER = "0.18.0"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 130, align = "RIGHT" },
