@@ -289,6 +289,55 @@ class BusinessUITests(unittest.TestCase):
         self.assertTrue(frame.saleDrawer.IsShown(frame.saleDrawer))
         self.assertIn("未触发搜索", self.ns.businessStatus)
 
+    def test_first_sale_after_empty_drawer_restores_every_column_and_full_width(self):
+        self.command("销售")
+        frame = self.ns.window.businessFrame
+        self.click(frame.openSaleButton)
+        inputs = self.ns.window.businessInputs
+        for key, value in (("operation", "first-after-empty"), ("item", "13468"), ("quantity", "2"),
+                           ("total", "1000"), ("ah", "部落"), ("note", "首笔")):
+            inputs[key].SetText(inputs[key], value)
+        self.click(frame.recordButton)
+        self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
+        row = frame.rows[1]
+        self.assertIsNotNone(row.report)
+        expected = {"ah": "部落", "source": "手工", "operation": "first-after-empty", "note": "首笔"}
+        for key, text in expected.items():
+            with self.subTest(column=key):
+                self.assertEqual(row.fs[key].GetText(row.fs[key]), text)
+                self.assertTrue(row.fs[key].IsShown(row.fs[key]))
+        self.assertEqual(row._w, 994)
+
+    def test_existing_rows_keep_compact_column_visibility_across_render_and_paging(self):
+        for index in range(1, 14):
+            self.ns.RecordManualSale(self.lua.table(operationID="compact-%d" % index, itemID=13468,
+                                                    quantity=1, total=1000 + index, ah="horde"))
+        self.command("销售")
+        frame = self.ns.window.businessFrame
+        for row in self.values(frame.rows):
+            for fs in self.values(row.fs):
+                fs.Show(fs)  # FontStrings are visible by default in the real client.
+        self.click(frame.openSaleButton)
+        for _ in range(2):
+            self.lua.eval("ns.window.next.GetScript(ns.window.next, 'OnClick')()")
+            self.ns.Render()
+            for index in range(1, len(frame.rows) + 1):
+                row = frame.rows[index]
+                if not row.report:
+                    continue
+                self.assertEqual(row._w, 690)
+                for key in ("ah", "source", "operation", "note"):
+                    self.assertFalse(row.fs[key].IsShown(row.fs[key]))
+                for key in ("time", "name", "quantity", "net", "cogs", "profit", "coverage"):
+                    self.assertTrue(row.fs[key].IsShown(row.fs[key]))
+        self.click(frame.closeButton)
+        for index in range(1, len(frame.rows) + 1):
+            row = frame.rows[index]
+            if row.report:
+                self.assertEqual(row._w, 994)
+                for fs in self.values(row.fs):
+                    self.assertTrue(fs.IsShown(fs))
+
     def test_review_keeps_the_ascii_profit_formula(self):
         self.command("复盘")
         frame = self.ns.window.reviewFrame
@@ -306,6 +355,7 @@ class BusinessStaticTests(unittest.TestCase):
         with io.open(os.path.join(ADDON, "WuxianCraft.toc"), encoding="utf-8") as handle:
             toc = handle.read()
         self.assertIn('UI_VER = "0.18.0"', source)
+        self.assertNotIn('Label(f.saleDrawer, "记成交", 12, -10, 204, 250)', source)
         self.assertIn("## Version: 0.18.0", toc)
         self.assertNotIn("−", source)
         self.assertLess(toc.index("Inventory.lua"), toc.index("Business.lua"))

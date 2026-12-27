@@ -93,11 +93,12 @@ local function MakeToday()
 	f.summary = Label(f, "summary", "—", 20, -82, 970)
 	f.todos = {}
 	local specs = {
-		{ "stock", "待备料", "inventory", "实盘未知或账实不一致的关注原料；没有计划缺口就不生成采购数。" },
-		{ "produce", "待生产", "produce", "当前没有生产计划/MRP 数据；待生产 —，不会伪造生产单。" },
-		{ "sales", "待记销售", "business", "没有可核对的未记成交队列；待记销售 —，可手动核对后记录。" },
-		{ "review", "待复盘", "review", "未知成本、无销售数据或周转样本不足时提示复盘。" },
+		{ "stock", "待备料", "inventory", "实盘未知或账实不一致的关注原料；没有计划缺口就不生成采购数。", "去备料" },
+		{ "produce", "待生产", "produce", "当前没有生产计划/MRP 数据；待生产 —，不会伪造生产单。", "去生产" },
+		{ "sales", "待记销售", "business", "没有可核对的未记成交队列；待记销售 —，可手动核对后记录。", "去记销售" },
+		{ "review", "待复盘", "review", "未知成本、无销售数据或周转样本不足时提示复盘。", "去复盘" },
 	}
+	f.todoButtons = {}
 	for index, spec in ipairs(specs) do
 		local y = -112 - (index - 1) * 50
 		local band = f:CreateTexture(nil, "BACKGROUND")
@@ -106,7 +107,7 @@ local function MakeToday()
 		band:SetColorTexture(1, 1, 1, 0.025)
 		f.todos[index] = Label(f, nil, spec[2] .. " · " .. spec[4], 24, y, 850)
 		local mode = spec[3]
-		Button(f, "去" .. spec[2]:sub(2), 882, y - 4, 104, function()
+		f.todoButtons[mode] = Button(f, spec[5], 882, y - 4, 104, function()
 			ns.SetMode(mode)
 			if mode == "business" and ns.OpenSaleDrawer then ns.OpenSaleDrawer() end
 		end)
@@ -121,7 +122,7 @@ end
 local function MakeProduce()
 	local f = Page("produceFrame")
 	f.title = Label(f, nil, "生产记录 · 已归档 crafted 批次（不是生产计划）", 20, -56, 760, { 0.98, 0.9, 0.65 })
-	f.pickButton = Button(f, "去选品", 876, -54, 108, function() ns.SetMode("craft") end)
+	f.pickButton = Button(f, "去选品", 876, -56, 108, function() ns.SetMode("craft") end)
 	f.empty = Label(f, "empty", "暂无已归档制作批次；本版不生成计划、不自动制作。请去选品查看制造配方。", 20, -86, 970, { 1, 0.75, 0.3 })
 	Label(f, nil, "物品 / 批次", 24, -116, 260)
 	Label(f, nil, "剩余/产出", 290, -116, 120)
@@ -135,7 +136,7 @@ end
 
 local function MakeReview()
 	local f = Page("reviewFrame")
-	f.title = Label(f, nil, "经营复盘（只读）", 20, -54, 970, { 0.98, 0.9, 0.65 })
+	f.title = Label(f, nil, "经营复盘（只读）", 20, -56, 970, { 0.98, 0.9, 0.65 })
 	f.summaries = {}
 	for index, title in ipairs({ "今日", "7日", "累计" }) do
 		f.summaries[index] = Label(f, nil, title .. " · —", 20, -82 - (index - 1) * 22, 970)
@@ -154,9 +155,11 @@ end
 
 local function MakePickTabs(w)
 	w.pickTabs = {}
-	for _, spec in ipairs({ { "craft", "制造配方", 560 }, { "vendor", "商人套利", 650 } }) do
+	-- 顶栏空隙：阶段按钮止于 x=604，AH 选择器始于 x=826；两个子签各 82 宽、20 高，不占用子页内容带。
+	for _, spec in ipairs({ { "craft", "制造配方", 616 }, { "vendor", "商人套利", 704 } }) do
 		local mode, text, x = spec[1], spec[2], spec[3]
-		local b = Button(w, text, x, -52, 82, function() ns.SetMode(mode) end)
+		local b = Button(w, text, x, -4, 82, function() ns.SetMode(mode) end)
+		b:SetSize(82, 20)
 		w.pickTabs[mode] = b
 	end
 end
@@ -166,8 +169,15 @@ function ns.MakeWorkflowUI(w)
 	if w.todayFrame and w.todayFrame.Hide then w.todayFrame:Hide() end
 	if w.produceFrame and w.produceFrame.Hide then w.produceFrame:Hide() end
 	if w.reviewFrame and w.reviewFrame.Hide then w.reviewFrame:Hide() end
+	-- 热加载重建时隐藏旧版状态条与选品子签，避免新版窗口留下重复控件。
+	if w.workflowStatus and w.workflowStatus.Hide then w.workflowStatus:Hide() end
+	if type(w.pickTabs) == "table" then
+		for _, button in pairs(w.pickTabs) do
+			if button and button.Hide then button:Hide() end
+		end
+	end
 	w._workflowVer = UI_VER
-	w.workflowStatus = Label(w, nil, "—", 14, -28, 982, { 0.92, 0.88, 0.72 })
+	w.workflowStatus = Label(w, nil, "—", 14, -25, 982, { 0.92, 0.88, 0.72 })
 	MakeToday()
 	MakeProduce()
 	MakeReview()

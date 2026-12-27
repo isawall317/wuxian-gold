@@ -1,0 +1,311 @@
+import io
+import os
+import unittest
+
+try:
+    from lupa import LuaRuntime
+except ImportError:
+    LuaRuntime = None
+
+from test_inventory_p0 import FIXTURES
+from test_inventory_ux import GEOMETRY_STUBS
+from test_workshop_lua_errors import TIMER_STUBS
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ADDON = os.path.join(ROOT, "AddOns", "WuxianCraft")
+
+
+REAL_FONT_GEOMETRY_STUBS = ("uiFontStrings = {}\n" + GEOMETRY_STUBS).replace(
+    "function o:GetStringWidth() return #self._text * 6 end",
+    r"""function o:GetStringWidth()
+        local measured = { ["只看我会做"] = 78.77, ["只看盈利"] = 61.54,
+            ["只看活跃"] = 63.18, ["制造配方"] = 61.54 }
+        if measured[self._text] then return measured[self._text] end
+        local width, index = 0, 1
+        while index <= #self._text do
+            local byte = string.byte(self._text, index)
+            width = width + (byte >= 128 and 15.38 or 7.69)
+            index = index + (byte >= 240 and 4 or byte >= 224 and 3 or byte >= 192 and 2 or 1)
+        end
+        return width
+    end""",
+).replace(
+    "return lines * 12",
+    "return lines * 14.769",
+).replace(
+    """function o:CreateFontString(...)
+        local f = object()
+        f._parent, f._kind = self, "FontString"
+        return f
+    end""",
+    """function o:CreateFontString(...)
+        local f = object()
+        f._parent, f._kind = self, "FontString"
+        uiFontStrings[#uiFontStrings + 1] = f
+        return f
+    end""",
+).replace(
+    """function o:GetFontString()
+        if not self._fontString then self._fontString = object() end
+        return self._fontString
+    end""",
+    """function o:GetFontString()
+        if not self._fontString then
+            self._fontString = object()
+            self._fontString._parent, self._fontString._kind = self, "FontString"
+            uiFontStrings[#uiFontStrings + 1] = self._fontString
+        end
+        return self._fontString
+    end""",
+).replace(
+    "function o:Show() self._shown = true end",
+    "function o:Show() self._shown = true; self._visibilitySet = true end",
+).replace(
+    "function o:Hide() self._shown = false end",
+    "function o:Hide() self._shown = false; self._visibilitySet = true end",
+).replace(
+    "function o:GetParent() return nil end",
+    "function o:GetParent() return self._parent end",
+)
+
+
+@unittest.skipIf(LuaRuntime is None, "install lupa to execute Lua")
+class RealFontWorkflowGeometryTests(unittest.TestCase):
+    def setUp(self):
+        self.lua = LuaRuntime(unpack_returned_tuples=True)
+        self.lua.execute(REAL_FONT_GEOMETRY_STUBS)
+        self.lua.execute(FIXTURES)
+        self.lua.execute(TIMER_STUBS)
+        self.lua.globals().WuxianCraftDB = self.lua.table()
+        for name in ("WuxianCraft.lua", "Inventory.lua", "Business.lua", "BusinessUI.lua", "Workflow.lua"):
+            with io.open(os.path.join(ADDON, name), encoding="utf-8") as handle:
+                namespace = self.lua.table() if name == "WuxianCraft.lua" else self.lua.globals().WoWBridgeNS["WuxianCraft"]
+                self.lua.execute(handle.read(), "WuxianCraft", namespace)
+        self.ns = self.lua.globals().WoWBridgeNS["WuxianCraft"]
+        self.lua.globals().ns = self.ns
+
+    def command(self, text):
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"](text)
+
+    def same(self, first, second):
+        if first is None or second is None:
+            return False
+        return self.lua.eval("rawequalRef(...)", first, second)
+
+    @staticmethod
+    def values(table):
+        return list(table.values())
+
+    def rect(self, obj, seen=None):
+        seen = set() if seen is None else seen
+        if id(obj) in seen:
+            raise AssertionError("cyclic anchor")
+        seen.add(id(obj))
+        width, height = float(obj._w or 0), float(obj._h or 0)
+        if width <= 0:
+            width = float(obj.GetStringWidth(obj) or 0)
+        if height <= 0:
+            height = float(obj.GetStringHeight(obj) or 0)
+        points = self.values(obj._points)
+        if not points:
+            if obj._allPoints and obj._parent is not None:
+                return self.rect(obj._parent, seen)
+            return (0, 0, width, height)
+        point = points[0]
+        relative = point.relative or obj._parent
+        left, top, right, bottom = self.rect(relative, seen) if relative is not None else (0, 0, 0, 0)
+        anchor = point.relativePoint or point.point
+        x = right if "RIGHT" in anchor else ((left + right) / 2 if anchor in ("CENTER", "TOP", "BOTTOM") else left)
+        y = bottom if "BOTTOM" in anchor else ((top + bottom) / 2 if anchor in ("LEFT", "RIGHT", "CENTER") else top)
+        dx, dy = float(point.x or 0), float(point.y or 0)
+        if point.point == "TOPLEFT":
+            left, top = x + dx, y - dy
+        elif point.point == "TOPRIGHT":
+            left, top = x + dx - width, y - dy
+        elif point.point == "LEFT":
+            left, top = x + dx, y - dy - height / 2
+        elif point.point == "RIGHT":
+            left, top = x + dx - width, y - dy - height / 2
+        elif point.point == "BOTTOMLEFT":
+            left, top = x + dx, y - dy - height
+        elif point.point == "BOTTOMRIGHT":
+            left, top = x + dx - width, y - dy - height
+        elif point.point == "BOTTOM":
+            left, top = x + dx - width / 2, y - dy - height
+        else:
+            left, top = x + dx - width / 2, y - dy - height / 2
+        return (left, top, left + width, top + height)
+
+    @staticmethod
+    def overlap(first, second):
+        return (max(first[0], second[0]) < min(first[2], second[2]) - .01
+                and max(first[1], second[1]) < min(first[3], second[3]) - .01)
+
+    def effectively_visible(self, obj):
+        current = obj
+        while current is not None:
+            if current._visibilitySet and not current._shown:
+                return False
+            current = current._parent
+        return True
+
+    def controls(self, mode):
+        window = self.ns.window
+        controls = []
+
+        def add(name, obj):
+            if obj is None or not self.effectively_visible(obj):
+                return
+            for _, existing in controls:
+                if self.same(existing, obj):
+                    return
+            controls.append((name, obj))
+
+        add("title", window.title)
+        for key, button in window.modeButtons.items():
+            add("stage:" + key, button)
+        for key, button in window.ahButtons.items():
+            add("ah:" + key, button)
+        add("workflowStatus", window.workflowStatus)
+        add("sub", window.sub)
+        if mode in ("craft", "vendor"):
+            for key, button in window.pickTabs.items():
+                add("pick:" + key, button)
+        if mode in ("craft", "vendor", "inventory", "business"):
+            for name in ("prev", "next", "pageText", "note"):
+                add(name, window[name])
+        if mode == "craft":
+            for index, button in window.tabs.items():
+                add("profession:%s" % index, button)
+            for name in ("filter", "filterLabel", "filterActive", "filterActiveLabel",
+                         "filterMine", "filterMineLabel", "filterTrial", "filterTrialLabel"):
+                add(name, window[name])
+            for key, header in window.headers.items():
+                add("craftHeader:" + key, header)
+            add("srcHeader", window.srcHeader)
+            for index, row in window.rows.items():
+                add("craftRow:%s" % index, row)
+        elif mode == "vendor":
+            for index, control in window.vendorControls.items():
+                add("vendorControl:%s" % index, control)
+            for key, checkbox in window.vendorFilters.items():
+                add("vendorFilterLabel:" + key, checkbox.label)
+            for key, header in window.vendorHeaders.items():
+                add("vendorHeader:" + key, header)
+            for index, row in window.rows.items():
+                add("vendorRow:%s" % index, row)
+        elif mode in ("inventory", "business"):
+            frame = window.inventoryFrame if mode == "inventory" else window.businessFrame
+            for obj in self.values(self.lua.globals().uiObjects) + self.values(self.lua.globals().uiFontStrings):
+                if self.same(obj._parent, frame) and obj._kind in ("Button", "EditBox", "FontString"):
+                    add(mode + "Child", obj)
+            drawer = frame.saleDrawer if mode == "business" else None
+            if drawer is not None and drawer.IsShown(drawer):
+                for obj in self.values(self.lua.globals().uiObjects) + self.values(self.lua.globals().uiFontStrings):
+                    if self.same(obj._parent, drawer) and obj._kind in ("Button", "EditBox", "FontString"):
+                        add("drawerChild", obj)
+        else:
+            frame = window[{"today": "todayFrame", "produce": "produceFrame", "review": "reviewFrame"}[mode]]
+            for index, text in frame.texts.items():
+                add(mode + "Text:%s" % index, text)
+            for obj in self.values(self.lua.globals().uiObjects):
+                if self.same(obj._parent, frame) and obj._kind == "Button":
+                    add(mode + "Button", obj)
+        return controls
+
+    def assert_complete_static_text(self, mode):
+        window = self.ns.window
+        texts = []
+        if mode == "craft":
+            texts += [window[name] for name in ("filterLabel", "filterActiveLabel", "filterMineLabel", "filterTrialLabel")]
+            texts += [header.fs for header in self.values(window.headers)]
+            texts.append(window.srcHeader)
+        elif mode == "vendor":
+            texts += [checkbox.label for checkbox in self.values(window.vendorFilters)]
+            texts += [header.fs for header in self.values(window.vendorHeaders)]
+            texts += [control for control in self.values(window.vendorControls) if control._kind == "FontString"]
+        elif mode == "inventory":
+            frame = window.inventoryFrame
+            texts += [obj for obj in self.values(self.lua.globals().uiFontStrings)
+                      if self.same(obj._parent, frame) and not self.same(obj, window.inventoryStatus)]
+        elif mode == "business":
+            texts += list(self.values(window.businessFrame.headers))
+        else:
+            frame = window[{"today": "todayFrame", "produce": "produceFrame", "review": "reviewFrame"}[mode]]
+            dynamic = {id(frame[key]) for key in ("summary", "status", "quality", "note") if frame[key] is not None}
+            dynamic.update(id(line) for key in ("lines", "skus", "lots") if frame[key] is not None
+                           for line in self.values(frame[key]))
+            texts += [text for text in self.values(frame.texts) if id(text) not in dynamic]
+        for index, text in enumerate(texts, 1):
+            if self.effectively_visible(text):
+                detail = "%s #%d width=%s points=%s" % (text.GetText(text), index, text._w,
+                                                          [(p.point, p.x, p.y) for p in self.values(text._points)])
+                self.assertNotIn("…", text.GetText(text), detail)
+
+    def test_real_client_font_metrics_have_no_overlap_or_overflow_on_any_stage(self):
+        for command, mode in (("今日", "today"), ("制造", "craft"), ("商人", "vendor"),
+                              ("备料", "inventory"), ("生产", "produce"), ("销售", "business"), ("复盘", "review")):
+            with self.subTest(stage=mode):
+                self.command(command)
+                window = self.ns.window
+                if mode in ("craft", "vendor"):
+                    # 合成夹具可能没有该页数据；这里只验证 15 行槽位的真实布局。
+                    for row in self.values(window.rows):
+                        row.Show(row)
+                outer = self.rect(window)
+                self.assertEqual((outer[2] - outer[0], outer[3] - outer[1]), (1010, 546))
+                controls = self.controls(mode)
+                self.assertTrue(any(name.startswith(("craftRow", "vendorRow")) for name, _ in controls)
+                                if mode in ("craft", "vendor") else True, "fixture must expose table rows")
+                rectangles = []
+                for name, obj in controls:
+                    rect = self.rect(obj)
+                    self.assertGreaterEqual(rect[0], outer[0] - .01, name)
+                    self.assertGreaterEqual(rect[1], outer[1] - .01, name)
+                    self.assertLessEqual(rect[2], outer[2] + .01, name)
+                    self.assertLessEqual(rect[3], outer[3] + .01, name)
+                    if obj._kind == "Button":
+                        try:
+                            text = obj.GetText(obj)
+                        except UnicodeDecodeError:
+                            self.fail("button text is not valid UTF-8: " + name)
+                        self.assertNotIn("…", text, name)
+                        if text:
+                            self.assertLessEqual(float(obj.GetStringWidth(obj)), float(obj._w) + .01, name)
+                    rectangles.append((name, rect))
+                collisions = []
+                for index, (first_name, first) in enumerate(rectangles):
+                    for second_name, second in rectangles[index + 1:]:
+                        if self.overlap(first, second):
+                            collisions.append((first_name, second_name))
+                self.assertEqual(collisions, [])
+                self.assert_complete_static_text(mode)
+
+    def test_open_sales_drawer_has_no_real_font_overlap_or_overflow(self):
+        self.command("销售")
+        frame = self.ns.window.businessFrame
+        frame.openSaleButton.GetScript(frame.openSaleButton, "OnClick")(frame.openSaleButton)
+        outer = self.rect(self.ns.window)
+        controls = self.controls("business")
+        self.assertTrue(any(name == "drawerChild" for name, _ in controls))
+        rectangles = []
+        for name, obj in controls:
+            rect = self.rect(obj)
+            self.assertGreaterEqual(rect[0], outer[0] - .01, name)
+            self.assertGreaterEqual(rect[1], outer[1] - .01, name)
+            self.assertLessEqual(rect[2], outer[2] + .01, name)
+            self.assertLessEqual(rect[3], outer[3] + .01, name)
+            rectangles.append((name, rect))
+        collisions = []
+        for index, (first_name, first) in enumerate(rectangles):
+            for second_name, second in rectangles[index + 1:]:
+                if self.overlap(first, second):
+                    collisions.append((first_name, second_name))
+        self.assertEqual(collisions, [])
+        for obj in self.values(self.lua.globals().uiFontStrings):
+            if self.same(obj._parent, frame.saleDrawer) and not self.same(obj, frame.drawerStatus):
+                self.assertNotIn("…", obj.GetText(obj))
+
+
+if __name__ == "__main__":
+    unittest.main()

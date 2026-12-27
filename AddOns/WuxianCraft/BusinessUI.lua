@@ -74,7 +74,7 @@ local function SummaryText(summary)
 	return ("数量 %d · 净回款 %s · %s"):format(summary.quantity or 0, Money(summary.net), profit)
 end
 
-local function FillSaleRow(row, sale)
+local function FillSaleRow(row, sale, compact)
 	local function put(key, text, color)
 		local column
 		for _, spec in ipairs(BUSINESS_COL) do if spec.key == key then column = spec end end
@@ -83,6 +83,7 @@ local function FillSaleRow(row, sale)
 		fs:SetPoint("LEFT", row, "LEFT", column.x - 8, 0)
 		fs:SetWidth(column.w)
 		Fit(fs, text, column.w)
+		if compact and column.compactHide then fs:Hide() else fs:Show() end
 		local c = color or { 0.86, 0.86, 0.86 }
 		fs:SetTextColor(c[1], c[2], c[3])
 	end
@@ -114,6 +115,7 @@ function ns.MakeBusinessUI(w)
 	f:Hide()
 	w.businessFrame, w._businessVer = f, UI_VER
 	w.businessInputs, f.rows, f.headers = {}, {}, {}
+	f.compact = false
 	local automaticOperationID, operationNeedsRenewal
 	local operationSecond, operationSerial
 	local function NewAutomaticOperation()
@@ -167,12 +169,12 @@ function ns.MakeBusinessUI(w)
 	end
 
 	f.toolbar = f:CreateTexture(nil, "BACKGROUND")
-	f.toolbar:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -49)
+	f.toolbar:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -56)
 	f.toolbar:SetSize(994, 47)
 	f.toolbar:SetColorTexture(1, 1, 1, 0.025)
-	f.openSaleButton = Button(f, "记成交", 14, -52, 100, function() ns.OpenSaleDrawer() end,
+	f.openSaleButton = Button(f, "记成交", 14, -59, 100, function() ns.OpenSaleDrawer() end,
 		"打开右侧抽屉填写成交；抽屉关闭时不显示任何输入框")
-	f.importButton = Button(f, "导入卖家成交", 122, -52, 132, function()
+	f.importButton = Button(f, "导入卖家成交", 122, -59, 132, function()
 		local result = ns.ImportJournalatorSales()
 		if not result.ok then SetStatus("导入未完成：" .. tostring(result.reason), { 1, 0.75, 0.3 })
 		else SetStatus(("Journalator 卖家：扫描 %d · 新增 %d · 重复 %d · 忽略 %d · 跳过 %d")
@@ -237,7 +239,7 @@ function ns.MakeBusinessUI(w)
 	f.saleDrawer.bg:SetAllPoints()
 	f.saleDrawer.bg:SetColorTexture(0.02, 0.02, 0.03, 0.94)
 	f.saleDrawer:Hide()
-	f.drawerTitle = Label(f.saleDrawer, "记成交", 12, -10, 204, 250)
+	f.drawerTitle = Label(f.saleDrawer, "记成交", 12, -10, 204)
 	f.drawerTitle:SetTextColor(0.98, 0.9, 0.65)
 	f.closeButton = Button(f.saleDrawer, "关闭", 222, -8, 62, function() ns.CloseSaleDrawer() end)
 	f.inputLabels = {}
@@ -296,6 +298,8 @@ function ns.MakeBusinessUI(w)
 end
 
 local function SetCompact(f, compact)
+	compact = compact == true
+	f.compact = compact
 	for _, spec in ipairs(BUSINESS_COL) do
 		local header = f.headers[spec.key]
 		if header then
@@ -306,7 +310,7 @@ local function SetCompact(f, compact)
 		row:SetWidth(compact and COMPACT_WIDTH or TABLE_WIDTH)
 		for _, spec in ipairs(BUSINESS_COL) do
 			local fs = row.fs[spec.key]
-			if compact and spec.compactHide then fs:Hide() elseif fs:GetText() ~= "" then fs:Show() end
+			if compact and spec.compactHide then fs:Hide() else fs:Show() end
 		end
 	end
 	f.empty:SetWidth(compact and 680 or 978)
@@ -355,7 +359,7 @@ function ns.RenderBusiness(w)
 	for index = 1, BUSINESS_ROWS do
 		local row, sale = w.businessFrame.rows[index], sales[first + index]
 		row.report = sale
-		if sale then row:Show(); FillSaleRow(row, sale) else row:Hide(); row.report = nil end
+		if sale then row:Show(); FillSaleRow(row, sale, w.businessFrame.compact) else row:Hide(); row.report = nil end
 	end
 	if #sales > 0 then w.businessFrame.empty:Hide() else w.businessFrame.empty:Show() end
 	Fit(w.sub, "", 982)

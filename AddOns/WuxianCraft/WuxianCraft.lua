@@ -2067,8 +2067,8 @@ local COL = { name = 14, cost = 174, price = 268, profit = 362, roi = 456, qty =
 	active = 722, consDaily = 860, src = 942 }
 local COL_W = { name = 150, cost = 84, price = 84, profit = 84, roi = 62, qty = 50, trend = 124,
 	active = 128, consDaily = 72 }
-local HEADER_Y = -112
-local ROW_START_Y = -134
+local HEADER_Y = -116
+local ROW_START_Y = -138
 local ROW_PITCH = 23
 -- 商人页复用相同行/格，只有分组含义改变；位置在同一列内不重叠。
 local VENDOR_COL = { name = 14, cost = 166, price = 296, profit = 426, padding = 556,
@@ -3404,7 +3404,7 @@ local function MakeWindow()
 
 	-- 专业标签页
 	w.tabBar = w.tabBar or CreateFrame("Frame", nil, w)
-	w.tabBar:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -52)
+	w.tabBar:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -56)
 	w.tabBar:SetSize(528, 50) -- 7×76 中最后一个标签止于 528，不占右侧筛选区。
 	w.tabs = w.tabs or {}
 	local function MakeTabs()
@@ -3438,7 +3438,7 @@ local function MakeWindow()
 	if not w.filter then
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -52)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -56)
 		cb:SetScript("OnClick", function(self)
 			ns.view.onlyProfit = self:GetChecked() == true
 			ns.view.page = 1
@@ -3456,7 +3456,7 @@ local function MakeWindow()
 	if not w.filterActive then
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -124, -52)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -124, -56)
 		cb:SetScript("OnClick", function(self)
 			ns.view.onlyActive = self:GetChecked() == true
 			ns.view.page = 1
@@ -3474,7 +3474,7 @@ local function MakeWindow()
 	if not w.filterMine then
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -226, -52)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -226, -56)
 		cb:SetScript("OnClick", function(self)
 			ns.view.onlyMine = self:GetChecked() == true
 			ns.view.page = 1
@@ -3492,7 +3492,7 @@ local function MakeWindow()
 	if not w.filterTrial then
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -78)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -82)
 		cb:SetScript("OnClick", function(self)
 			ns.view.onlyTrial = self:GetChecked() == true
 			ns.view.page = 1
@@ -3520,7 +3520,7 @@ local function MakeWindow()
 	local function VendorInput(key, x, width)
 		local box = CreateFrame("EditBox", nil, w, "InputBoxTemplate")
 		box:SetSize(width, 20)
-		box:SetPoint("TOPLEFT", w, "TOPLEFT", x, -50)
+		box:SetPoint("TOPLEFT", w, "TOPLEFT", x, -56)
 		box:SetAutoFocus(false)
 		box:SetJustifyH("LEFT")
 		box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
@@ -3546,21 +3546,21 @@ local function MakeWindow()
 		w.vendorSettings[key] = box
 		w.vendorControls[#w.vendorControls + 1] = box
 	end
-	VendorText(14, -55, "本金(G)", 36)
-	VendorInput("capital", 54, 64)
-	VendorText(128, -55, "折扣", 32)
-	VendorInput("discount", 162, 45)
-	VendorText(218, -55, "手续费固定5%", 85)
-	VendorText(313, -55, "安全垫(铜)", 58)
-	VendorInput("minMargin", 375, 60)
-	for _, spec in ipairs({ { "onlyDoable", "只看可做", 14, 82 },
-		{ "onlyActive", "只看活跃", 102, 82 },
-		{ "onlyMeasuredUnlimited", "只看实测且不限量", 190, 142 },
-		{ "onlyManageable", "只看操作量可控", 340, 118 } }) do
+	VendorText(14, -61, "本金(G)", 54)
+	VendorInput("capital", 72, 64)
+	VendorText(146, -61, "折扣", 32)
+	VendorInput("discount", 182, 45)
+	VendorText(237, -61, "手续费固定5%", 94)
+	VendorText(339, -61, "安全垫(铜)", 77)
+	VendorInput("minMargin", 420, 60)
+	for _, spec in ipairs({ { "onlyDoable", "只看可做", 14, 86 },
+		{ "onlyActive", "只看活跃", 102, 88 },
+		{ "onlyMeasuredUnlimited", "只看实测且不限量", 190, 150 },
+		{ "onlyManageable", "只看操作量可控", 340, 142 } }) do
 		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPLEFT", w, "TOPLEFT", x, -76)
+		cb:SetPoint("TOPLEFT", w, "TOPLEFT", x, -82)
 		cb:SetScript("OnClick", function(self)
 			ns.vendorView[key] = self:GetChecked() == true
 			ns.vendorView.page = 1
@@ -3578,7 +3578,7 @@ local function MakeWindow()
 		{ "cost", "折后/原价", 166, 120, 0 }, { "price", "最低/贴边", 296, 120, 0 },
 		{ "profit", "单件净利", 426, 64, 0 }, { "roi", "ROI", 494, 52, 0 },
 		{ "padding", "保本/安全垫%", 556, 120, 0 }, { "units", "保守日销/在售", 686, 120, 0 },
-		{ "consDaily", "保守日利", 816, 108, 0 }, { "batch", "批量/风险", 934, 62, 0 } }) do
+		{ "consDaily", "保守日利", 816, 108, 0 }, { "batch", "批量风险", 934, 62, 0 } }) do
 		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
 		local h = CreateFrame("Button", nil, w)
 		h:SetSize(width, 18)

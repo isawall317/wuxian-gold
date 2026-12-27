@@ -12,7 +12,8 @@
 - **只读复盘**：今日/7日/累计、SKU、库龄/周转与数据质量提醒集中在复盘页；未知字段保持 `—`，无输入框、无写操作；口径行保留 ASCII `-`：`实现利润=净回款-已匹配FIFO成本`。
 - **命令路由**：`/zzlr 今日|home|today`、`选品|pick`、`制造|craft`、`商人|vendor`、`库存|inventory|备料|stock`、`生产|produce`、`销售|经营|business|sales`、`复盘|review`；`/zzlr 数据`、`/zzlr 同步` 与旧命令全部保留。
 - **只读小改动（已测）**：`Inventory.lua` 新增 `ns.PeekInventoryChar`（原 expose 内部 peek 的具名只读入口）与 `ns.GetInventoryReadOnlyReport`；`Business.lua` 新增 `ns.GetBusinessReadOnlyReport`，且 `PeekBusinessChar` 改用库存 peek 快照——此前 expose 只保证不初始化经营存档，现在空存档时连 `inventory` 也不创建。`Business.lua` 销售/FIFO/导入计算语义与 Journalator 解析完全未改；无新 SavedVariables 字段。
-- **回归与实机边界**：`tests/test_workflow_cockpit.py`（8 项）覆盖六阶段几何、命令路由、空态不编造、状态/复盘未知值、生产只列真实批次、状态栏不写存档与静态安全；`tests/test_business_ui.py`（11 项）覆盖抽屉默认隐藏/标签完整/不重叠、操作 ID 续成去重、成功关闭失败保留、显式导入计数、主表翻页与抽屉不遮关键列、版本重建、行点击不搜索。全套 159 项通过。本轮未同步、不 load/reload 游戏；六阶段目视、抽屉实机交互与真实导入仍需玩家验收。
+- **真实字体重排**：按运行中客户端 `GameFontNormalSmall`（ARKai_T、size 15）实测字高 14.769 重排：状态条 y=-25、sub y=-40，所有子页内容顶不低于 -56；制造整体下移 4、商人输入区下移 6、库存操作区下移 7。「制造配方 / 商人套利」子签移到顶栏 x=616/704 的空隙（20 高），不再与筛选区争位置；静态标签按实测字宽补足，不缩小字号。今日待办按钮使用显式完整中文「去备料/去生产/去记销售/去复盘」，不按 UTF-8 字节截取。
+- **回归与实机边界**：`tests/test_workflow_cockpit.py`（10 项）覆盖六阶段几何、命令路由、完整待办按钮及路由、空态不编造、状态/复盘未知值、生产只列真实批次、状态栏不写存档、热加载旧控件隐藏与静态安全；`tests/test_business_ui.py`（13 项）覆盖抽屉默认隐藏/标签完整/不重叠、操作 ID 续成去重、成功关闭失败保留、空表首笔成交列恢复、抽屉打开时翻页/Render 可见性、显式导入计数、主表与抽屉不遮关键列、版本重建、行点击不搜索；`tests/test_workflow_real_geometry.py`（2 项）用真实字高/字宽检查七阶段及打开抽屉的可见控件不重叠、不溢出。全套 165 项通过。本轮未同步、不 load/reload 游戏；六阶段与抽屉目视、实机交互和真实导入仍需玩家验收。
 
 ## 热加载界面版本重建修复（0.17.2，Issue #39，基于 0.17.1）
 

@@ -160,7 +160,7 @@ class WorkflowCockpitTests(unittest.TestCase):
         self.assertTrue(window.tabBar.IsShown(window.tabBar))
         self.command("备料")
         self.assertTrue(window.inventoryFrame.IsShown(window.inventoryFrame))
-        self.assertEqual(window.inventoryInputs["watch"]._points[1].y, -52)
+        self.assertEqual(window.inventoryInputs["watch"]._points[1].y, -59)
 
     def test_empty_today_and_production_do_not_invent_counts(self):
         self.command("today")
@@ -175,6 +175,50 @@ class WorkflowCockpitTests(unittest.TestCase):
         self.assertIn("去选品", self.ns.window.produceFrame.pickButton.GetText(self.ns.window.produceFrame.pickButton))
         self.click(self.ns.window.produceFrame.pickButton)
         self.assertEqual(self.ns.mode, "craft")
+
+    def test_today_todo_buttons_have_complete_labels_and_route_to_their_stages(self):
+        self.command("today")
+        frame = self.ns.window.todayFrame
+        expected = {
+            "去备料": "inventory", "去生产": "produce", "去记销售": "business", "去复盘": "review",
+        }
+        buttons = {}
+        for label in expected:
+            matches = [obj for obj in self.values(self.lua.globals().uiObjects)
+                       if obj._kind == "Button" and self.lua.eval("rawequalRef(...)", obj._parent, frame)
+                       and obj.GetText(obj) == label]
+            if len(matches) == 1:
+                buttons[label] = matches[0]
+        self.assertEqual(set(buttons), set(expected))
+        for label, mode in expected.items():
+            with self.subTest(label=label):
+                self.command("today")
+                self.click(buttons[label])
+                self.assertEqual(self.ns.mode, mode)
+                if mode == "business":
+                    self.assertTrue(self.ns.window.businessFrame.saleDrawer.IsShown(
+                        self.ns.window.businessFrame.saleDrawer))
+
+    def test_workflow_rebuild_hides_stale_status_and_pick_tab_controls(self):
+        for entry in ("apply", "status", "render"):
+            with self.subTest(entry=entry):
+                self.command("选品")
+                window = self.ns.window
+                old_status = window.workflowStatus
+                old_tabs = window.pickTabs
+                old_status.Show(old_status)
+                for button in self.values(old_tabs):
+                    button.Show(button)
+                window._workflowVer = "0.17.2"
+                if entry == "apply":
+                    self.ns.ApplyWorkflowMode(window, "craft")
+                elif entry == "status":
+                    self.ns.RenderWorkflowStatus(window)
+                else:
+                    self.ns.RenderWorkflow(window)
+                self.assertFalse(old_status.IsShown(old_status))
+                for button in self.values(old_tabs):
+                    self.assertFalse(button.IsShown(button))
 
     def test_status_and_workflow_pages_never_initialize_saved_variables(self):
         for command in ("今日", "生产", "复盘"):
