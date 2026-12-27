@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.19.1：原料库存、采购/制作 FIFO 与经营销售联动
+-- 无限千金（WuxianCraft）0.19.2：原料库存、采购/制作 FIFO 与经营销售联动
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator/TSM 是可选只读来源：登录/邮箱等事件经同一个去抖计时器自动同步；手工入口保留。
@@ -989,13 +989,16 @@ local function StatusFor(row)
 	return "不建议追价"
 end
 
-local function BuildInventoryReport(pm, itemFilter, char)
+local function BuildInventoryReport(pm, itemFilter, char, opts)
 	char = char or ns.GetInventoryChar()
+	opts = type(opts) == "table" and opts or {}
 	local data = rawget(_G, "WuxianCraftData") or {}
 	local fee = FiniteNumber(data.feeRate) or 0.05
 	local out = { version = INVENTORY_VERSION, ah = pm and pm.ah or ns.GetSelectedAH(),
 		character = CopyTable(char.identity), targetRate = TARGET_RATE, items = {} }
-	local chain = ns.GetChain and ns.GetChain(pm, out.ah) or nil
+	-- 状态栏与流程页只需要成本/实盘/批次字段；skipChain 时完全不触发产业链计算。
+	local skipChain = opts.skipChain == true
+	local chain = (not skipChain) and ns.GetChain and ns.GetChain(pm, out.ah) or nil
 	local rows = type(data.rows) == "table" and data.rows or {}
 	itemFilter = Inventory.ParseItemID(itemFilter)
 	-- 单物品查询维持原按需计算；完整报告则一次建索引，避免 N 个关注物品重复全表扫描。
@@ -1058,21 +1061,25 @@ function ns.GetInventoryReport(args)
 end
 
 -- 只读入口：与 WB:Expose("inventory") 同一路径，供流程驾驶舱状态栏/生产/复盘使用，不初始化库存存档。
+-- args.skipChain 为 true 时只返回成本/实盘/批次字段，不触发完整产业链计算；无参调用保持完整报告。
 function ns.GetInventoryReadOnlyReport(args)
 	local ah = ns.GetSelectedAH()
 	args = type(args) == "table" and args or {}
-	local report = BuildInventoryReport(ns.GetPriceMap(ah), args.item, PeekInventoryChar())
+	local report = BuildInventoryReport(ns.GetPriceMap(ah), args.item, PeekInventoryChar(),
+		{ skipChain = args.skipChain == true })
 	report.readOnly = true
 	return report
 end
 
 WB:Expose("inventory", function(args)
-	return ns.GetInventoryReadOnlyReport(args)
+	args = type(args) == "table" and args or {}
+	-- 对外只读入口始终返回完整报告，不接受跳过产业链的轻量参数。
+	return ns.GetInventoryReadOnlyReport({ item = args.item })
 end, "原料库存只读报告：关注物品、实盘分项/观测时间、台账批次与加权成本、当前选中拍卖行价及来源、保守估值/浮盈、目标买价与可做次数、低可信原因；args: {item} 可选")
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.19.1"
+local UI_VER = "0.19.2"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 132, align = "RIGHT" },
