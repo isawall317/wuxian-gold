@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.17.2：制造/商人/原料库存 + 经营销售账本
+-- 无限千金（WuxianCraft）0.18.0：六阶段经营流程驾驶舱 + 原制造/商人/库存/销售功能
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
 -- 实时价（游戏内运行时取，优先级从高到低；全部按拍卖行分桶，只取当前拍卖行）：
 --   1) 你在该拍卖行搜索或浏览物品时，插件只读 C_AuctionHouse 结果并记录（最新，每次都更新）
@@ -2021,7 +2021,12 @@ local function Filtered(ev)
 	return rows, all
 end
 
-ns.mode = (ns.mode == "vendor" or ns.mode == "inventory" or ns.mode == "business") and ns.mode or "craft"
+local MODE_ALIAS = { pick = "craft", stock = "inventory", produce = "produce", sales = "business",
+	home = "today", review = "review", today = "today" }
+local MODE_VALID = { craft = true, vendor = true, inventory = true, business = true,
+	today = true, produce = true, review = true }
+ns.mode = MODE_VALID[ns.mode] and ns.mode or "today"
+ns.pickTab = ns.mode == "vendor" and "vendor" or "craft"
 ns.vendorView = ns.vendorView or {
 	sort = "consDaily", desc = true, page = 1,
 	onlyDoable = false, onlyActive = false, onlyMeasuredUnlimited = false, onlyManageable = false,
@@ -2062,14 +2067,14 @@ local COL = { name = 14, cost = 174, price = 268, profit = 362, roi = 456, qty =
 	active = 722, consDaily = 860, src = 942 }
 local COL_W = { name = 150, cost = 84, price = 84, profit = 84, roi = 62, qty = 50, trend = 124,
 	active = 128, consDaily = 72 }
-local HEADER_Y = -112
-local ROW_START_Y = -134
+local HEADER_Y = -116
+local ROW_START_Y = -138
 local ROW_PITCH = 23
 -- 商人页复用相同行/格，只有分组含义改变；位置在同一列内不重叠。
 local VENDOR_COL = { name = 14, cost = 166, price = 296, profit = 426, padding = 556,
 	units = 686, consDaily = 816, batch = 934 }
 local VENDOR_W = { name = 142, cost = 120, price = 120, profit = 120, padding = 120,
-	units = 120, consDaily = 108, batch = 62 }
+	units = 120, consDaily = 108, batch = 68 }
 local VENDOR_FIELDS = { name = "name", cost = "cost", price = "price", profit = "profit",
 	padding = "qty", units = "trend", consDaily = "active", batch = "consDaily" }
 
@@ -3262,7 +3267,9 @@ function ns.ClickVendorRow(_, e)
 end
 
 function ns.SetMode(mode)
-	ns.mode = (mode == "vendor" or mode == "inventory" or mode == "business") and mode or "craft"
+	mode = MODE_ALIAS[mode] or mode
+	ns.mode = MODE_VALID[mode] and mode or "today"
+	if ns.mode == "craft" or ns.mode == "vendor" then ns.pickTab = ns.mode end
 	local w = ns.window
 	if not w then return end
 	local craft = ns.mode == "craft"
@@ -3270,7 +3277,8 @@ function ns.SetMode(mode)
 	for modeName, b in pairs(w.modeButtons or {}) do
 		local fs = b:GetFontString()
 		if fs then
-			if modeName == ns.mode then fs:SetTextColor(1, 0.82, 0) else fs:SetTextColor(1, 1, 1) end
+			local selected = modeName == ns.mode or (modeName == "pick" and (craft or vendor))
+			if selected then fs:SetTextColor(1, 0.82, 0) else fs:SetTextColor(1, 1, 1) end
 		end
 	end
 	for _, h in pairs(w.headers or {}) do
@@ -3302,15 +3310,20 @@ function ns.SetMode(mode)
 				fs:Hide()
 			end
 		end
-		if ns.mode == "inventory" or ns.mode == "business" then row:Hide() end
+		if not (craft or vendor) then row:Hide() end
 	end
 	if ns.ApplyInventoryMode then ns.ApplyInventoryMode(w, ns.mode == "inventory") end
 	if ns.ApplyBusinessMode then ns.ApplyBusinessMode(w, ns.mode == "business") end
+	if ns.ApplyWorkflowMode then ns.ApplyWorkflowMode(w, ns.mode) end
+	local paged = craft or vendor or ns.mode == "inventory" or ns.mode == "business"
+	for _, item in ipairs({ w.prev, w.next, w.pageText, w.note }) do
+		if item then if paged then item:Show() else item:Hide() end end
+	end
 	if ns.RenderAHSelector then ns.RenderAHSelector() end
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.17.2"
+local WINDOW_VER = "0.18.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -3339,6 +3352,7 @@ local function MakeWindow()
 	title:ClearAllPoints()
 	title:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -7)
 	title:SetJustifyH("LEFT")
+	title:SetWidth(190)
 	title:SetText("无限千金 · 实时行情")
 	w.title = title
 	-- 三拍卖行选择固定在标题栏右侧；切换只改变查看上下文，不改任何观测数据。
@@ -3367,16 +3381,18 @@ local function MakeWindow()
 
 	local sub = w.sub or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
 	sub:ClearAllPoints()
-	sub:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -30)
-	sub:SetPoint("TOPRIGHT", w, "TOPRIGHT", -290, -30)
+	sub:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -40)
+	sub:SetPoint("TOPRIGHT", w, "TOPRIGHT", -14, -40)
 	sub:SetJustifyH("LEFT")
+	sub:SetWidth(982)
 	sub:SetTextColor(0.78, 0.78, 0.78)
 	sub:SetText("")
 	w.sub = sub
 	w.modeButtons = {}
-	-- 模式入口与标题、AH 选择器同在 y=4..24；sub 独占 y=30 起，避免重叠。
-	for _, spec in ipairs({ { "craft", "制造配方", 450, 84 }, { "vendor", "商人套利", 540, 84 },
-		{ "inventory", "原料库存", 630, 84 }, { "business", "经营账本", 720, 84 } }) do
+	-- 六阶段与标题、AH 选择器各占固定区间；阶段点击只切界面。
+	for _, spec in ipairs({ { "today", "今日经营", 214, 70 }, { "pick", "选品", 290, 58 },
+		{ "inventory", "备料", 354, 58 }, { "produce", "生产", 418, 58 },
+		{ "business", "销售", 482, 58 }, { "review", "复盘", 546, 58 } }) do
 		local mode, text, left = spec[1], spec[2], spec[3]
 		local b = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
 		b:SetSize(spec[4], 20)
@@ -3388,7 +3404,7 @@ local function MakeWindow()
 
 	-- 专业标签页
 	w.tabBar = w.tabBar or CreateFrame("Frame", nil, w)
-	w.tabBar:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -52)
+	w.tabBar:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -56)
 	w.tabBar:SetSize(528, 50) -- 7×76 中最后一个标签止于 528，不占右侧筛选区。
 	w.tabs = w.tabs or {}
 	local function MakeTabs()
@@ -3422,7 +3438,7 @@ local function MakeWindow()
 	if not w.filter then
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -52)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -56)
 		cb:SetScript("OnClick", function(self)
 			ns.view.onlyProfit = self:GetChecked() == true
 			ns.view.page = 1
@@ -3440,7 +3456,7 @@ local function MakeWindow()
 	if not w.filterActive then
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -124, -52)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -124, -56)
 		cb:SetScript("OnClick", function(self)
 			ns.view.onlyActive = self:GetChecked() == true
 			ns.view.page = 1
@@ -3458,7 +3474,7 @@ local function MakeWindow()
 	if not w.filterMine then
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -226, -52)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -226, -56)
 		cb:SetScript("OnClick", function(self)
 			ns.view.onlyMine = self:GetChecked() == true
 			ns.view.page = 1
@@ -3476,7 +3492,7 @@ local function MakeWindow()
 	if not w.filterTrial then
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -78)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -82)
 		cb:SetScript("OnClick", function(self)
 			ns.view.onlyTrial = self:GetChecked() == true
 			ns.view.page = 1
@@ -3504,7 +3520,7 @@ local function MakeWindow()
 	local function VendorInput(key, x, width)
 		local box = CreateFrame("EditBox", nil, w, "InputBoxTemplate")
 		box:SetSize(width, 20)
-		box:SetPoint("TOPLEFT", w, "TOPLEFT", x, -50)
+		box:SetPoint("TOPLEFT", w, "TOPLEFT", x, -56)
 		box:SetAutoFocus(false)
 		box:SetJustifyH("LEFT")
 		box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
@@ -3530,21 +3546,21 @@ local function MakeWindow()
 		w.vendorSettings[key] = box
 		w.vendorControls[#w.vendorControls + 1] = box
 	end
-	VendorText(14, -55, "本金(G)", 36)
-	VendorInput("capital", 54, 64)
-	VendorText(128, -55, "折扣", 32)
-	VendorInput("discount", 162, 45)
-	VendorText(218, -55, "手续费固定5%", 85)
-	VendorText(313, -55, "安全垫(铜)", 58)
-	VendorInput("minMargin", 375, 60)
-	for _, spec in ipairs({ { "onlyDoable", "只看可做", 14, 82 },
-		{ "onlyActive", "只看活跃", 102, 82 },
-		{ "onlyMeasuredUnlimited", "只看实测且不限量", 190, 142 },
-		{ "onlyManageable", "只看操作量可控", 340, 118 } }) do
+	VendorText(14, -61, "本金(G)", 56)
+	VendorInput("capital", 72, 64)
+	VendorText(146, -61, "折扣", 32)
+	VendorInput("discount", 182, 45)
+	VendorText(237, -61, "手续费固定5%", 100)
+	VendorText(339, -61, "安全垫(铜)", 77)
+	VendorInput("minMargin", 420, 60)
+	for _, spec in ipairs({ { "onlyDoable", "只看可做", 14, 90 },
+		{ "onlyActive", "只看活跃", 102, 90 },
+		{ "onlyMeasuredUnlimited", "只看实测且不限量", 190, 152 },
+		{ "onlyManageable", "只看操作量可控", 340, 142 } }) do
 		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
 		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
 		cb:SetSize(20, 20)
-		cb:SetPoint("TOPLEFT", w, "TOPLEFT", x, -76)
+		cb:SetPoint("TOPLEFT", w, "TOPLEFT", x, -82)
 		cb:SetScript("OnClick", function(self)
 			ns.vendorView[key] = self:GetChecked() == true
 			ns.vendorView.page = 1
@@ -3562,7 +3578,7 @@ local function MakeWindow()
 		{ "cost", "折后/原价", 166, 120, 0 }, { "price", "最低/贴边", 296, 120, 0 },
 		{ "profit", "单件净利", 426, 64, 0 }, { "roi", "ROI", 494, 52, 0 },
 		{ "padding", "保本/安全垫%", 556, 120, 0 }, { "units", "保守日销/在售", 686, 120, 0 },
-		{ "consDaily", "保守日利", 816, 108, 0 }, { "batch", "批量/风险", 934, 62, 0 } }) do
+		{ "consDaily", "保守日利", 816, 108, 0 }, { "batch", "批量风险", 934, 68, 0 } }) do
 		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
 		local h = CreateFrame("Button", nil, w)
 		h:SetSize(width, 18)
@@ -3723,7 +3739,9 @@ function ns.RenderAHSelector()
 	local w = ns.window
 	if not w then return end
 	local selected = GetSelectedAH()
-	if w.title then w.title:SetText("无限千金 · " .. AH_LABEL[selected] .. "拍卖行") end
+	if w.title then
+		w.title:SetText(FitText(w.title, "无限千金 · " .. AH_LABEL[selected] .. "拍卖行", 190))
+	end
 	for ah, button in pairs(w.ahButtons or {}) do
 		local fs = button:GetFontString()
 		if fs then
@@ -3853,6 +3871,11 @@ function ns.Render(force)
 	if not w or (not force and not w:IsShown()) then return end
 	if ns.HideRowCard then ns.HideRowCard() end
 	if ns.RenderAHSelector then ns.RenderAHSelector() end
+	if ns.RenderWorkflowStatus then ns.RenderWorkflowStatus(w) end
+	if ns.mode == "today" or ns.mode == "produce" or ns.mode == "review" then
+		if ns.RenderWorkflow then ns.RenderWorkflow(w) end
+		return
+	end
 	local d = EnsureData()
 	if not d then
 		w.sub:SetText("没有数据：在电脑上运行 skills/wuxian-craft/build_craft.py 生成 WuxianCraft_Data.lua 后重载")
@@ -4488,11 +4511,23 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 	elseif cmd == "销售" or cmd == "经营" or cmd == "business" or cmd == "sales" then
 		ns.SetMode("business")
 		ToggleWindow(true)
-	elseif cmd == "库存" or cmd == "inventory" then
+	elseif cmd == "库存" or cmd == "inventory" or cmd == "备料" or cmd == "stock" then
 		ns.SetMode("inventory")
 		ToggleWindow(true)
 	elseif cmd == "制造" or cmd == "craft" then
 		ns.SetMode("craft")
+		ToggleWindow(true)
+	elseif cmd == "选品" or cmd == "pick" then
+		ns.SetMode(ns.pickTab or "craft")
+		ToggleWindow(true)
+	elseif cmd == "今日" or cmd == "home" or cmd == "today" then
+		ns.SetMode("today")
+		ToggleWindow(true)
+	elseif cmd == "生产" or cmd == "produce" then
+		ns.SetMode("produce")
+		ToggleWindow(true)
+	elseif cmd == "复盘" or cmd == "review" then
+		ns.SetMode("review")
 		ToggleWindow(true)
 	elseif cmd == "" or cmd == "show" then
 		ToggleWindow()
@@ -4569,7 +4604,7 @@ SlashCmdList["WUXIANCRAFT"] = function(msg)
 			Print("本拍卖行无新数据：" .. (reasons[why] or tostring(why)))
 		end
 	else
-		Print("用法：/zzlr 开关 · /zzlr 商人 / /zzlr 制造 / /zzlr 库存 切换并显示 · /zzlr 数据 看行情与商人统计 · /zzlr 同步 扫描（拍卖行要开着）")
+		Print("用法：/zzlr 开关 · /zzlr 今日 / 选品 / 制造 / 商人 / 备料 / 生产 / 销售 / 复盘 · /zzlr 数据 看行情统计 · /zzlr 同步 扫描（拍卖行要开着）")
 	end
 end
 

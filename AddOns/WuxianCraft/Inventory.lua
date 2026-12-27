@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.17.2：原料库存、采购/制作 FIFO 与经营销售联动
+-- 无限千金（WuxianCraft）0.18.0：原料库存、采购/制作 FIFO 与经营销售联动
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator 是可选只读来源：登录/邮箱等事件自动同步，原「导入 Journalator」手动按钮保留。
@@ -253,6 +253,8 @@ local function PeekInventoryChar()
 	out.imported = type(char.imported) == "table" and char.imported or out.imported
 	return out
 end
+-- 只读快照入口：供 Business 只读报告与流程驾驶舱使用；绝不创建或规范化存档。
+ns.PeekInventoryChar = PeekInventoryChar
 
 local function ItemMetadata(id)
 	id = Inventory.ParseItemID(id)
@@ -1002,25 +1004,30 @@ function ns.GetInventoryReport(args)
 	return BuildInventoryReport(ns.GetPriceMap(ah), args.item)
 end
 
-WB:Expose("inventory", function(args)
+-- 只读入口：与 WB:Expose("inventory") 同一路径，供流程驾驶舱状态栏/生产/复盘使用，不初始化库存存档。
+function ns.GetInventoryReadOnlyReport(args)
 	local ah = ns.GetSelectedAH()
 	args = type(args) == "table" and args or {}
 	local report = BuildInventoryReport(ns.GetPriceMap(ah), args.item, PeekInventoryChar())
 	report.readOnly = true
 	return report
+end
+
+WB:Expose("inventory", function(args)
+	return ns.GetInventoryReadOnlyReport(args)
 end, "原料库存只读报告：关注物品、实盘分项/观测时间、台账批次与加权成本、当前选中拍卖行价及来源、保守估值/浮盈、目标买价与可做次数、低可信原因；args: {item} 可选")
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.17.2"
+local UI_VER = "0.18.0"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
-	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 130, align = "RIGHT" },
+	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 132, align = "RIGHT" },
 	{ key = "ledger", title = "台账", x = 296, w = 56, align = "RIGHT" },
 	{ key = "average", title = "加权均价", x = 358, w = 80, align = "RIGHT" },
 	{ key = "holding", title = "持仓成本", x = 444, w = 100, align = "RIGHT" },
 	{ key = "current", title = "当前价·源", x = 550, w = 90, align = "RIGHT" },
-	{ key = "value", title = "保守估值/浮盈", x = 646, w = 100, align = "RIGHT" },
+	{ key = "value", title = "保守估值/浮盈", x = 646, w = 102, align = "RIGHT" },
 	{ key = "target", title = "目标买价", x = 752, w = 100, align = "RIGHT" },
 	{ key = "craft", title = "可做", x = 858, w = 44, align = "RIGHT" },
 	{ key = "status", title = "状态", x = 908, w = 88 },
@@ -1223,22 +1230,22 @@ function ns.MakeInventoryUI(w)
 
 	w.inventoryInputs = {}
 	-- 两条操作带与独立状态带：控件位置沿用，视觉层级和纵向留白与制造页一致。
-	for _, y in ipairs({ -49, -77 }) do
+	for _, y in ipairs({ -56, -84 }) do
 		local band = f:CreateTexture(nil, "BACKGROUND")
 		band:SetPoint("TOPLEFT", f, "TOPLEFT", 8, y)
 		band:SetSize(994, 27)
 		band:SetColorTexture(1, 1, 1, 0.025)
 	end
 	local statusRule = f:CreateTexture(nil, "BACKGROUND")
-	statusRule:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -103)
+	statusRule:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -110)
 	statusRule:SetSize(982, 1)
 	statusRule:SetColorTexture(1, 1, 1, 0.08)
-	Label("物品ID/链接", 14, -55, 64)
-	Input("watch", 82, -52, 120)
-	w.inventoryCursorButton = Button("填入光标物品", 208, -52, 96, function()
+	Label("物品ID/链接", 14, -62, 86)
+	Input("watch", 100, -59, 120)
+	w.inventoryCursorButton = Button("填入光标物品", 226, -59, 100, function()
 		FillWatchFromCursor(w.inventoryInputs.watch)
 	end, "手动拿起背包物品后点此，只读取物品ID，不会使用/移动物品，也不会清空光标或写入库存")
-	Button("添加", 310, -52, 50, function()
+	Button("添加", 328, -59, 50, function()
 		local lot, reason = ns.AddInventoryWatch(w.inventoryInputs.watch:GetText())
 		if lot then
 			ns.inventoryView.selected = lot.itemID
@@ -1249,17 +1256,17 @@ function ns.MakeInventoryUI(w)
 		end
 		ns.Render()
 	end, "支持数字 ID、物品链接及含 item:ID 的自定义文本；非法输入不写库")
-	Button("移除", 366, -52, 50, function()
+	Button("移除", 384, -59, 50, function()
 		local ok, reason = ns.RemoveInventoryWatch(ns.inventoryView.selected)
 		SetStatus(ok and "已从关注移除（历史批次保留）" or ("移除失败：" .. tostring(reason)), ok and nil or { 0.95, 0.4, 0.4 })
 		ns.Render()
 	end, "只移除关注，不删除历史批次")
-	Button("置顶", 422, -52, 50, function()
+	Button("置顶", 440, -59, 50, function()
 		local ok, reason = ns.ToggleInventoryPin(ns.inventoryView.selected)
 		SetStatus(ok and "已切换置顶" or ("置顶失败：" .. tostring(reason)), ok and nil or { 0.95, 0.4, 0.4 })
 		ns.Render()
 	end)
-	Button("导入 Journalator", 478, -52, 130, function()
+	Button("导入 Journalator", 496, -59, 130, function()
 		local result = ns.ImportJournalator()
 		if not result.ok then
 			local reasons = { not_loaded = "Journalator 未加载（手工台账不受影响）", read_failed = "读取失败",
@@ -1273,20 +1280,20 @@ function ns.MakeInventoryUI(w)
 		ns.Render()
 	end, "点击即确认本次导入；只读 buyer 发票、只写关注物品、重复不新增。不修改 Journalator。")
 	w.inventoryStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	w.inventoryStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -107)
+	w.inventoryStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -114)
 	w.inventoryStatus:SetWidth(610)
 	w.inventoryStatus:SetJustifyH("LEFT")
 	w.inventoryStatus:SetTextColor(0.82, 0.82, 0.82)
 	SetStatus("采购自动同步与制作自动归档已启用；手工台账可用")
-	Label("数量", 14, -83, 30)
-	Input("quantity", 46, -80, 48)
-	Label("单价", 102, -83, 30)
-	Input("unit", 134, -80, 70)
-	Label("总价", 212, -83, 30)
-	Input("total", 244, -80, 84)
-	Label("AH来源", 336, -83, 52)
-	Input("ah", 390, -80, 64)
-	Button("记采购", 462, -80, 72, function()
+	Label("数量", 14, -90, 34)
+	Input("quantity", 50, -87, 48)
+	Label("单价", 102, -90, 34)
+	Input("unit", 138, -87, 70)
+	Label("总价", 212, -90, 34)
+	Input("total", 248, -87, 84)
+	Label("AH来源", 336, -90, 54)
+	Input("ah", 392, -87, 64)
+	Button("记采购", 462, -87, 72, function()
 		local input = w.inventoryInputs
 		local lot, reason = ns.RecordManualPurchase(ns.inventoryView.selected, input.quantity:GetText(),
 			input.unit:GetText() ~= "" and input.unit:GetText() or nil,
@@ -1299,7 +1306,7 @@ function ns.MakeInventoryUI(w)
 		end
 		ns.Render()
 	end, "单价/总价二选一；铜可带「铜/c」，金可带「金/g」；AH 可留空或填 部落/联盟/中立")
-	Button("期初/盘点", 540, -80, 92, function()
+	Button("期初/盘点", 540, -87, 92, function()
 		local input = w.inventoryInputs
 		local result = ns.StocktakeInventory(ns.inventoryView.selected, input.quantity:GetText(),
 			input.unit:GetText() ~= "" and input.unit:GetText() or nil,
@@ -1312,11 +1319,11 @@ function ns.MakeInventoryUI(w)
 		end
 		ns.Render()
 	end, "数量填写当前实盘目标；增加部分建期初批次，减少部分按 FIFO 调整；成本可空并标未知")
-	Label("选中行操作 · 数量=实盘目标 · 成本可空(未知)", 640, -107, 356)
+	Label("选中行操作 · 数量=实盘目标 · 成本可空(未知)", 640, -114, 356)
 
 	for _, spec in ipairs(INV_COL) do
 		local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		header:SetPoint("TOPLEFT", f, "TOPLEFT", spec.x, -128)
+		header:SetPoint("TOPLEFT", f, "TOPLEFT", spec.x, -135)
 		header:SetWidth(spec.w)
 		header:SetJustifyH(spec.align or "LEFT")
 		header:SetTextColor(0.8, 0.8, 0.8)
@@ -1325,7 +1332,7 @@ function ns.MakeInventoryUI(w)
 	f.rows = {}
 	for index = 1, INV_ROWS do
 		local row = CreateFrame("Button", nil, f)
-		row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -148 - (index - 1) * 21)
+		row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -155 - (index - 1) * 21)
 		row:SetSize(994, 20)
 		row.bg = row:CreateTexture(nil, "BACKGROUND")
 		row.bg:SetAllPoints()

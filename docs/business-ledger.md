@@ -1,4 +1,4 @@
-# 经营账本：Journalator 数据源与会计口径（0.17.1；数据源核实于 0.17.0）
+# 经营账本：Journalator 数据源与会计口径（0.18.0；数据源核实于 0.17.0）
 
 ## 阶段 0：可确证字段与边界
 
@@ -43,7 +43,7 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 
 ## 经营数据与不可变流水
 
-`WuxianCraftDB.business = {version=1, chars={[charKey]={sales,saleOut,imported,nextSale,identity}}}` 与既有 `inventory.version=1` 并存。销售按角色隔离；旧库存存档无需迁移。`WB:Expose("business")` 通过不初始化经营存档的临时视图返回报告，不执行写入或游戏动作（返回表不是 Lua 的强制只读代理）。
+`WuxianCraftDB.business = {version=1, chars={[charKey]={sales,saleOut,imported,nextSale,identity}}}` 与既有 `inventory.version=1` 并存。销售按角色隔离；旧库存存档无需迁移。`WB:Expose("business")` 通过不初始化经营存档的临时视图返回报告，不执行写入或游戏动作（返回表不是 Lua 的强制只读代理）。0.18.0 起该只读链路改走 `ns.PeekInventoryChar` 库存快照（新增只读具名入口 `ns.GetBusinessReadOnlyReport` / `ns.GetInventoryReadOnlyReport`），空存档时也不再初始化 `inventory`；流程驾驶舱状态栏、今日/生产/复盘页只使用这两个只读报告。销售、FIFO、导入计算语义与 Journalator 解析均未改动。
 
 `sales` 每笔保留：ID、操作 ID/去重键、邮件时间或手工点击时间、itemID、数量、成交总额、手续费、净回款、拍卖行、来源、备注、逐 lot COGS 分配、已知 COGS、未知成本数量、完整利润（若可得）及押金未计标记。`saleOut` 与库存 `entries.type="sale_out"` 保存可追溯扣减。系统不提供改写/删除已记成交的按钮。
 
@@ -76,10 +76,10 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 
 ## 仍需游戏内玩家验收
 
-1. 完整重启游戏以加载新增 Lua 与 `.toc`，切换制造/商人/库存/经营，确认旧入口、三拍卖行、翻页和真实点击链不变。
+1. 完整重启游戏以加载新增 Lua 与 `.toc`，切换今日经营/选品（制造/商人子签）/备料/生产/销售/复盘，确认旧入口、三拍卖行、翻页和真实点击链不变。
 2. 先手工记一笔已知成交，检查手续费、净回款、FIFO 扣减、重复操作 ID 和重启后的持久化；再用库存不足/未知成本批次确认界面明确显示未知。
 3. 对一笔已知卖家邮件点击「导入卖家成交」，核对 `value`、`consignment`、角色/域过滤及重复导入；无 `itemLink` 的纯金币邮件应仅按唯一名称解析，未收录/歧义明确跳过；成交 AH 应取 `source.faction`，与当前查看 AH 无关；未知/中立 faction 记录应跳过。
-4. 目视检查 1010×546 页面、长物品名/操作 ID 截断、未知 `—`、库龄和周转展示。离线几何测试不等于玩家屏幕截图验收。0.17.1 另需确认手工输入七个标签完整、第一行输入/「记成交」与第二行控件不重叠，以及复盘第 3 行使用 ASCII `-` 不再显示缺字方框；本轮未在游戏内复验这些修复。
+4. 目视检查 1010×546 页面、长物品名/操作 ID 截断、未知 `—`、库龄和周转展示。离线几何测试不等于玩家屏幕截图验收。0.17.1 的手工输入标签与 ASCII `-` 口径保留（口径行现位于只读复盘页）。0.18.0 另需确认：六阶段顶栏与全局状态栏不重叠/不溢出；销售表单默认隐藏，「记成交」抽屉八个标签完整、成功关闭/失败保留、打开抽屉时主表关键列不被遮挡；SKU/库龄/周转只在复盘页；今日页待生产/待记销售保持 `—`；空存档打开今日/生产/复盘不创建 `business`/`inventory` 存档。本轮未在游戏内复验这些修复。
 5. 退款/冲正、跨服务器/跨阵营历史、重复合法同键邮件、归档记录加载路径尚不能用合成测试替代真实验收。
 
 未执行游戏 AddOns 文件修改、sync/load/reload，也未由工具打开面板、点击按钮或发起任何买卖、交易、制作、聊天或邮件动作。

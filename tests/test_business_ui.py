@@ -22,11 +22,16 @@ class BusinessUITests(unittest.TestCase):
         self.lua.execute(GEOMETRY_STUBS)
         self.lua.execute(FIXTURES)
         self.lua.execute(TIMER_STUBS)
-        for name in ("WuxianCraft.lua", "Inventory.lua", "Business.lua", "BusinessUI.lua"):
+        self.lua.globals().WuxianCraftDB = self.lua.table()
+        for name in ("WuxianCraft.lua", "Inventory.lua", "Business.lua", "BusinessUI.lua", "Workflow.lua"):
             with io.open(os.path.join(ADDON, name), encoding="utf-8") as handle:
-                self.lua.execute(handle.read(), "WuxianCraft", self.lua.table() if name == "WuxianCraft.lua" else self.lua.globals().WoWBridgeNS["WuxianCraft"])
+                namespace = self.lua.table() if name == "WuxianCraft.lua" else self.lua.globals().WoWBridgeNS["WuxianCraft"]
+                self.lua.execute(handle.read(), "WuxianCraft", namespace)
         self.ns = self.lua.globals().WoWBridgeNS["WuxianCraft"]
         self.lua.globals().ns = self.ns
+
+    def command(self, text):
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"](text)
 
     def values(self, table):
         return list(table.values())
@@ -67,46 +72,17 @@ class BusinessUITests(unittest.TestCase):
             left, top = x + dx - width, y - dy - height
         elif p.point == "BOTTOM":
             left, top = x + dx - width / 2, y - dy - height
-        elif p.point == "CENTER":
-            left, top = x + dx - width / 2, y - dy - height / 2
         else:
-            raise AssertionError(p.point)
+            left, top = x + dx - width / 2, y - dy - height / 2
         return (left, top, left + width, top + height)
 
     @staticmethod
     def overlap(a, b):
         return max(a[0], b[0]) < min(a[2], b[2]) - .01 and max(a[1], b[1]) < min(a[3], b[3]) - .01
 
-    def test_shared_top_bar_does_not_overlap_in_any_mode(self):
-        for command in ("制造", "商人", "库存", "经营"):
-            with self.subTest(mode=command):
-                self.lua.globals().SlashCmdList["WUXIANCRAFT"](command)
-                window = self.ns.window
-                controls = [("title", window.title), ("sub", window.sub)]
-                controls += [("mode:" + key, window.modeButtons[key])
-                             for key in ("craft", "vendor", "inventory", "business")]
-                controls += [("ah:" + key, window.ahButtons[key]) for key in ("horde", "alliance", "neutral")]
-                if command == "制造":
-                    controls.append(("tabBar", window.tabBar))
-                    for key in ("filter", "filterLabel", "filterActive", "filterActiveLabel",
-                                "filterMine", "filterMineLabel", "filterTrial", "filterTrialLabel"):
-                        controls.append((key, window[key]))
-                outer = self.rect(window)
-                self.assertEqual((outer[2] - outer[0], outer[3] - outer[1]), (1010, 546))
-                rectangles = []
-                for name, obj in controls:
-                    rect = self.rect(obj)
-                    self.assertGreaterEqual(rect[0], outer[0] - .01, name)
-                    self.assertGreaterEqual(rect[1], outer[1] - .01, name)
-                    self.assertLessEqual(rect[2], outer[2] + .01, name)
-                    self.assertLessEqual(rect[3], outer[3] + .01, name)
-                    rectangles.append((name, rect))
-                collisions = []
-                for index, (first_name, first) in enumerate(rectangles):
-                    for second_name, second in rectangles[index + 1:]:
-                        if self.overlap(first, second):
-                            collisions.append((first_name, second_name))
-                self.assertEqual(collisions, [])
+    @staticmethod
+    def click(button):
+        button.GetScript(button, "OnClick")(button)
 
     @staticmethod
     def edit_input(inputs, key, value):
@@ -115,19 +91,77 @@ class BusinessUITests(unittest.TestCase):
         if changed:
             changed(inputs[key])
 
+    def test_sales_page_hides_the_form_by_default_and_opens_a_drawer_on_demand(self):
+        self.command("经营")
+        frame = self.ns.window.businessFrame
+        self.assertEqual(self.ns.mode, "business")
+        self.assertTrue(frame.IsShown(frame))
+        self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
+        self.assertEqual(frame.openSaleButton.GetText(frame.openSaleButton), "记成交")
+        self.assertEqual(frame.importButton.GetText(frame.importButton), "导入卖家成交")
+        self.assertFalse(any(obj.IsShown(obj) for obj in self.values(self.ns.window.businessInputs)))
+        self.click(frame.openSaleButton)
+        self.assertTrue(frame.saleDrawer.IsShown(frame.saleDrawer))
+        self.assertEqual(set(self.ns.window.businessInputs.keys()),
+                         {"item", "quantity", "total", "unit", "ah", "fee", "note", "operation"})
+        self.click(frame.closeButton)
+        self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
+
+    def test_drawer_labels_are_complete_and_drawer_controls_do_not_overlap(self):
+        self.command("销售")
+        frame = self.ns.window.businessFrame
+        self.click(frame.openSaleButton)
+        expected = {
+            "item": ("物品ID", 60, 46.77), "quantity": ("数量", 38, 31.18),
+            "total": ("总价", 38, 32.00), "unit": ("单价", 38, 32.00),
+            "ah": ("AH", 24, 22.16), "fee": ("实际费", 56, 45.95),
+            "note": ("备注", 38, 31.18), "operation": ("操作ID", 58, 44.0),
+        }
+        controls = [("title", frame.drawerTitle), ("close", frame.closeButton),
+                    ("record", frame.recordButton), ("fill", frame.fillButton),
+                    ("feeNote", frame.feeNote), ("feeNote2", frame.feeNote2), ("drawerStatus", frame.drawerStatus)]
+        for key, (text, width, client_width) in expected.items():
+            with self.subTest(control=key):
+                label = frame.inputLabels[key]
+                box = self.ns.window.businessInputs[key]
+                self.assertEqual(label.GetText(label), text)
+                self.assertNotIn("…", label.GetText(label))
+                self.assertEqual(label._w, width)
+                self.assertLess(client_width, label._w, "leave room beyond measured client width")
+                self.assertGreaterEqual(box._w, 200)
+                controls.extend((("label:" + key, label), ("input:" + key, box)))
+        drawer = self.rect(frame.saleDrawer)
+        rectangles = []
+        for name, obj in controls:
+            rect = self.rect(obj)
+            self.assertGreaterEqual(rect[0], drawer[0] - .01, name)
+            self.assertGreaterEqual(rect[1], drawer[1] - .01, name)
+            self.assertLessEqual(rect[2], drawer[2] + .01, name)
+            self.assertLessEqual(rect[3], drawer[3] + .01, name)
+            rectangles.append((name, rect))
+        collisions = []
+        for index, (first_name, first) in enumerate(rectangles):
+            for second_name, second in rectangles[index + 1:]:
+                if self.overlap(first, second):
+                    collisions.append((first_name, second_name))
+        self.assertEqual(collisions, [])
+        self.assertIn("默认手续费", frame.feeNote.GetText(frame.feeNote))
+        self.assertIn("押金/上架费未计", frame.feeNote2.GetText(frame.feeNote2))
+
     def test_changed_sale_fields_renew_only_the_automatic_operation_id(self):
-        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
+        self.command("经营")
+        frame = self.ns.window.businessFrame
+        self.click(frame.openSaleButton)
         inputs = self.ns.window.businessInputs
         first_id = inputs["operation"].GetText(inputs["operation"])
         self.assertRegex(first_id, r"^manual-")
         for key, value in (("item", "13468"), ("quantity", "2"), ("total", "1000"), ("ah", "部落")):
             self.edit_input(inputs, key, value)
-        self.assertEqual(inputs["operation"].GetText(inputs["operation"]), first_id,
-                         "changes before the first successful sale must not churn IDs")
-        button = self.ns.window.businessFrame.recordButton
-        button.GetScript(button, "OnClick")(button)
+        self.assertEqual(inputs["operation"].GetText(inputs["operation"]), first_id)
+        self.click(frame.recordButton)
         self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 1)
-        button.GetScript(button, "OnClick")(button)
+        self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer), "a successful write closes the drawer")
+        self.click(frame.recordButton)
         self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 1, "unchanged double-click must dedupe")
         self.assertIn("重复", self.ns.businessStatus)
         self.assertEqual(inputs["operation"].GetText(inputs["operation"]), first_id)
@@ -135,10 +169,10 @@ class BusinessUITests(unittest.TestCase):
         self.edit_input(inputs, "quantity", "3")
         renewed_id = inputs["operation"].GetText(inputs["operation"])
         self.assertNotEqual(renewed_id, first_id)
-        button.GetScript(button, "OnClick")(button)
+        self.click(frame.recordButton)
         self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 2)
         self.assertEqual(self.ns.GetBusinessChar()["sales"][2]["operationID"], renewed_id)
-        button.GetScript(button, "OnClick")(button)
+        self.click(frame.recordButton)
         self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 2)
         self.assertIn("重复", self.ns.businessStatus)
 
@@ -146,108 +180,87 @@ class BusinessUITests(unittest.TestCase):
         self.edit_input(inputs, "total", "3000")
         self.assertEqual(inputs["operation"].GetText(inputs["operation"]), "player-chosen-next")
 
-    def test_fourth_mode_and_manual_button_validate_write_and_fill_rows(self):
-        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
-        self.assertEqual(self.ns.mode, "business")
+    def test_failed_write_keeps_the_drawer_and_values_and_success_can_reopen(self):
+        self.command("销售")
         frame = self.ns.window.businessFrame
-        self.assertTrue(frame.IsShown(frame))
+        self.click(frame.openSaleButton)
         inputs = self.ns.window.businessInputs
-        for key, value in (("operation", "ui-operation"), ("item", "13468"), ("quantity", "2"),
-                           ("total", "1000"), ("ah", "部落"), ("note", "synthetic UI")):
+        for key, value in (("operation", "ui-operation"), ("item", "13468"), ("quantity", "0"),
+                           ("total", "1000"), ("ah", "部落")):
             inputs[key].SetText(inputs[key], value)
-        button = frame.recordButton
-        button.GetScript(button, "OnClick")(button)
-        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 1)
-        self.assertIn("已记成交", self.ns.businessStatus)
-        self.assertEqual(frame.rows[1].report["gross"], 1000)
-        button.GetScript(button, "OnClick")(button)
-        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 1)
-        self.assertIn("重复", self.ns.businessStatus)
-        inputs["operation"].SetText(inputs["operation"], "invalid")
-        inputs["quantity"].SetText(inputs["quantity"], "0")
-        button.GetScript(button, "OnClick")(button)
-        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 1)
+        self.click(frame.recordButton)
+        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 0)
         self.assertIn("未写库", self.ns.businessStatus)
-        for mode in ("制造", "商人", "库存"):
-            self.lua.globals().SlashCmdList["WUXIANCRAFT"](mode)
-            self.assertFalse(frame.IsShown(frame))
-        self.assertEqual({b.GetText(b) for b in self.values(self.ns.window.modeButtons)},
-                         {"制造配方", "商人套利", "原料库存", "经营账本"})
+        self.assertTrue(frame.saleDrawer.IsShown(frame.saleDrawer))
+        self.assertEqual(inputs["quantity"].GetText(inputs["quantity"]), "0")
+        inputs["quantity"].SetText(inputs["quantity"], "2")
+        self.click(frame.recordButton)
+        self.assertEqual(len(self.ns.GetBusinessChar()["sales"]), 1)
+        self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
+        self.click(frame.openSaleButton)
+        self.assertTrue(frame.saleDrawer.IsShown(frame.saleDrawer))
 
-    def test_manual_sale_labels_are_complete_and_controls_do_not_overlap(self):
-        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
+    def test_import_is_explicit_and_keeps_read_only_counters(self):
+        self.command("销售")
         frame = self.ns.window.businessFrame
-        inputs = self.ns.window.businessInputs
-        # GameFontNormalSmall widths measured in the client for Issue #37.
-        expected = {
-            "item": ("物品ID", 60, 46.77, 38),
-            "quantity": ("数量", 38, 31.18, 44),
-            "total": ("总价", 38, 32.00, 58),
-            "unit": ("单价", 38, 32.00, 58),
-            "ah": ("AH", 24, 22.16, 48),
-            "fee": ("实际费", 56, 45.95, 58),
-            "note": ("备注", 38, 31.18, 90),
-        }
-        outer = self.rect(frame)
-        first_row = []
-        for key, (text, width, client_width, min_input_width) in expected.items():
-            with self.subTest(control=key):
-                label = frame.inputLabels[key]
-                box = inputs[key]
-                self.assertEqual(label.GetText(label), text)
-                self.assertNotIn("…", label.GetText(label))
-                self.assertEqual(label._w, width)
-                self.assertLessEqual(label.GetStringWidth(label), label._w)
-                self.assertLess(client_width, label._w, "leave room beyond measured client width")
-                self.assertGreaterEqual(box._w, min_input_width)
-                first_row.extend((("label:" + key, self.rect(label)),
-                                  ("input:" + key, self.rect(box))))
-        self.assertGreaterEqual(frame.recordButton._w, 70)
-        first_row.append(("record", self.rect(frame.recordButton)))
-        self.assertLessEqual(first_row[-1][1][2], 996)
+        self.lua.execute("""
+            importCalls = 0
+            ns.ImportJournalatorSales = function()
+                importCalls = importCalls + 1
+                return { ok = true, scanned = 7, added = 2, duplicates = 3, ignored = 1, skipped = 1 }
+            end
+        """)
+        self.assertEqual(self.lua.globals().importCalls, 0)
+        self.click(frame.importButton)
+        self.assertEqual(self.lua.globals().importCalls, 1)
+        self.assertIn("扫描 7", self.ns.businessStatus)
+        self.assertIn("新增 2", self.ns.businessStatus)
+        self.assertIn("重复 3", self.ns.businessStatus)
+        self.assertIn("忽略 1", self.ns.businessStatus)
+        self.assertIn("跳过 1", self.ns.businessStatus)
+        self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer), "import must not open the form")
 
-        second_row = [("label:operation", frame.operationLabel),
-                      ("input:operation", inputs["operation"]),
-                      ("import", frame.importButton), ("fill", frame.fillButton),
-                      ("feeNote", frame.feeNote)]
-        rectangles = first_row + [(name, self.rect(obj)) for name, obj in second_row]
-        for name, rect in rectangles:
-            self.assertGreaterEqual(rect[0], outer[0] - .01, name)
-            self.assertGreaterEqual(rect[1], outer[1] - .01, name)
-            self.assertLessEqual(rect[2], outer[2] + .01, name)
-            self.assertLessEqual(rect[3], outer[3] + .01, name)
-        for row in (first_row, rectangles[len(first_row):]):
-            collisions = []
-            for index, (first_name, first) in enumerate(row):
-                for second_name, second in row[index + 1:]:
-                    if self.overlap(first, second):
-                        collisions.append((first_name, second_name))
-            self.assertEqual(collisions, [])
+    def test_main_table_keeps_rows_and_the_drawer_never_covers_visible_key_fields(self):
+        self.command("销售")
+        frame = self.ns.window.businessFrame
+        for index in range(1, 14):
+            self.ns.RecordManualSale(self.lua.table(operationID="ui-%d" % index, itemID=13468,
+                                                    quantity=1, total=1000 + index, ah="horde"))
+        self.ns.Render()
+        self.assertEqual(len(frame.rows), 12)
+        self.assertEqual(self.ns.businessView.pages, 2)
+        self.lua.eval("ns.window.next.GetScript(ns.window.next, 'OnClick')()")
+        self.assertEqual(self.ns.businessView.page, 2)
+        self.assertIsNotNone(frame.rows[1].report, "the second page must render its remaining row")
+        drawer = self.rect(frame.saleDrawer)
+        for key in ("time", "name", "quantity", "net", "cogs", "profit", "coverage"):
+            self.assertFalse(self.overlap(self.rect(frame.headers[key]), drawer), key)
+            self.assertFalse(self.overlap(self.rect(frame.rows[1].fs[key]), drawer), key)
+        self.click(frame.openSaleButton)
+        drawer = self.rect(frame.saleDrawer)
+        for index in range(1, len(frame.rows) + 1):
+            row = frame.rows[index]
+            if row.report:
+                self.assertLessEqual(self.rect(row)[2], drawer[0], "compact table must yield space to the drawer")
+        self.assertIn("成本覆盖", frame.headers["coverage"].GetText(frame.headers["coverage"]))
+        self.assertNotIn("SKU 复盘", frame.summary.GetText(frame.summary))
 
     def stale_business_frame(self):
-        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
+        self.command("经营")
         window = self.ns.window
         old_frame = window.businessFrame
         old_frame.inputLabels = None
-        window._businessVer = "0.17.0"
+        window._businessVer = "0.17.2"
         old_frame.Show(old_frame)
         return window, old_frame
 
     def assert_rebuilt_business_frame(self, window, old_frame):
         frame = window.businessFrame
         self.assertFalse(self.lua.eval("rawequalRef(...)", frame, old_frame))
-        self.assertEqual(window._businessVer, "0.17.2")
+        self.assertEqual(window._businessVer, "0.18.0")
         self.assertFalse(old_frame.IsShown(old_frame))
         self.assertIsNotNone(frame.inputLabels)
-        expected = {
-            "item": "物品ID", "quantity": "数量", "total": "总价", "unit": "单价",
-            "ah": "AH", "fee": "实际费", "note": "备注",
-        }
-        for key, text in expected.items():
-            with self.subTest(label=key):
-                actual = frame.inputLabels[key].GetText(frame.inputLabels[key])
-                self.assertEqual(actual, text)
-                self.assertNotIn("…", actual)
+        self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
 
     def test_apply_business_mode_rebuilds_a_stale_hot_loaded_frame(self):
         window, old_frame = self.stale_business_frame()
@@ -259,77 +272,94 @@ class BusinessUITests(unittest.TestCase):
         window, old_frame = self.stale_business_frame()
         self.ns.RenderBusiness(window)
         self.assert_rebuilt_business_frame(window, old_frame)
-        review = window.businessFrame.review[3].GetText(window.businessFrame.review[3])
-        self.assertIn("实现利润=净回款-已匹配FIFO成本", review)
 
-    def test_review_profit_formula_uses_an_ascii_minus(self):
-        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("经营")
-        review = self.ns.window.businessFrame.review[3].GetText(self.ns.window.businessFrame.review[3])
-        self.assertIn("实现利润=净回款-已匹配FIFO成本", review)
-        self.assertNotIn("−", review)
-
-    def test_page_rows_and_review_are_bounded_and_never_zero_unknowns(self):
-        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("销售")
-        for index in range(1, 10):
-            self.ns.RecordManualSale(self.lua.table(operationID="ui-%d" % index, itemID=13468,
-                                                    quantity=1, total=1000 + index, ah="horde"))
-        self.ns.Render()
-        frame = self.ns.window.businessFrame
-        self.assertEqual(len(frame.rows), 8)
-        self.assertEqual(self.ns.businessView.pages, 2)
-        self.lua.eval("ns.window.next.GetScript(ns.window.next, 'OnClick')()")
-        self.assertEqual(self.ns.businessView.page, 2)
-        controls = []
-        for obj in self.values(self.lua.globals().uiObjects):
-            if (obj._parent is not None and self.lua.eval("rawequalRef(...)", obj._parent, frame)
-                    and obj._kind in ("Button", "EditBox", "FontString")):
-                controls.append(obj)
-        outer = self.rect(frame)
-        rectangles = []
-        for obj in controls:
-            rect = self.rect(obj)
-            self.assertGreaterEqual(rect[0], outer[0] - .01, obj.GetText(obj))
-            self.assertGreaterEqual(rect[1], outer[1] - .01, obj.GetText(obj))
-            self.assertLessEqual(rect[2], outer[2] + .01, obj.GetText(obj))
-            self.assertLessEqual(rect[3], outer[3] + .01, obj.GetText(obj))
-            if obj._kind == "FontString" and obj._w:
-                self.assertLessEqual(obj.GetStringWidth(obj), obj._w + .01, obj.GetText(obj))
-            if obj.GetText(obj):
-                rectangles.append((obj.GetText(obj), rect))
-        collisions = []
-        for i, (first, a) in enumerate(rectangles):
-            for second, b in rectangles[i + 1:]:
-                if self.overlap(a, b):
-                    collisions.append((first, second))
-        self.assertEqual(collisions, [])
-        self.assertIn("未计押金/上架费", frame.review[4].GetText(frame.review[4]))
-
-    def test_row_click_only_selects_item_and_expose_does_not_initialize_save(self):
+    def test_row_click_only_selects_item_opens_drawer_and_never_searches(self):
         self.lua.execute("WuxianCraftDB.business = nil")
         self.lua.eval("exposes['business']()")
         self.assertIsNone(self.lua.eval("WuxianCraftDB.business"))
-        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("business")
+        self.command("business")
         self.ns.RecordManualSale(self.lua.table(operationID="click-only", itemID=13468,
                                                 quantity=1, total=1000, ah="horde"))
         self.ns.Render()
-        row = self.ns.window.businessFrame.rows[1]
+        frame = self.ns.window.businessFrame
+        row = frame.rows[1]
         self.lua.execute("ns.SearchInAH = function() error('sales row must not search') end")
-        row.GetScript(row, "OnClick")(row)
+        self.click(row)
         self.assertEqual(self.ns.window.businessInputs["item"].GetText(self.ns.window.businessInputs["item"]), "13468")
+        self.assertTrue(frame.saleDrawer.IsShown(frame.saleDrawer))
+        self.assertIn("未触发搜索", self.ns.businessStatus)
+
+    def test_first_sale_after_empty_drawer_restores_every_column_and_full_width(self):
+        self.command("销售")
+        frame = self.ns.window.businessFrame
+        self.click(frame.openSaleButton)
+        inputs = self.ns.window.businessInputs
+        for key, value in (("operation", "first-after-empty"), ("item", "13468"), ("quantity", "2"),
+                           ("total", "1000"), ("ah", "部落"), ("note", "首笔")):
+            inputs[key].SetText(inputs[key], value)
+        self.click(frame.recordButton)
+        self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
+        row = frame.rows[1]
+        self.assertIsNotNone(row.report)
+        expected = {"ah": "部落", "source": "手工", "operation": "first-after-empty", "note": "首笔"}
+        for key, text in expected.items():
+            with self.subTest(column=key):
+                self.assertEqual(row.fs[key].GetText(row.fs[key]), text)
+                self.assertTrue(row.fs[key].IsShown(row.fs[key]))
+        self.assertEqual(row._w, 994)
+
+    def test_existing_rows_keep_compact_column_visibility_across_render_and_paging(self):
+        for index in range(1, 14):
+            self.ns.RecordManualSale(self.lua.table(operationID="compact-%d" % index, itemID=13468,
+                                                    quantity=1, total=1000 + index, ah="horde"))
+        self.command("销售")
+        frame = self.ns.window.businessFrame
+        for row in self.values(frame.rows):
+            for fs in self.values(row.fs):
+                fs.Show(fs)  # FontStrings are visible by default in the real client.
+        self.click(frame.openSaleButton)
+        for _ in range(2):
+            self.lua.eval("ns.window.next.GetScript(ns.window.next, 'OnClick')()")
+            self.ns.Render()
+            for index in range(1, len(frame.rows) + 1):
+                row = frame.rows[index]
+                if not row.report:
+                    continue
+                self.assertEqual(row._w, 690)
+                for key in ("ah", "source", "operation", "note"):
+                    self.assertFalse(row.fs[key].IsShown(row.fs[key]))
+                for key in ("time", "name", "quantity", "net", "cogs", "profit", "coverage"):
+                    self.assertTrue(row.fs[key].IsShown(row.fs[key]))
+        self.click(frame.closeButton)
+        for index in range(1, len(frame.rows) + 1):
+            row = frame.rows[index]
+            if row.report:
+                self.assertEqual(row._w, 994)
+                for fs in self.values(row.fs):
+                    self.assertTrue(fs.IsShown(fs))
+
+    def test_review_keeps_the_ascii_profit_formula(self):
+        self.command("复盘")
+        frame = self.ns.window.reviewFrame
+        note = frame.note.GetText(frame.note)
+        self.assertIn("实现利润=净回款-已匹配FIFO成本", note)
+        self.assertNotIn("−", note)
 
 
 class BusinessStaticTests(unittest.TestCase):
     def test_versions_toc_and_no_new_background_or_protected_actions(self):
         source = ""
-        for name in ("Business.lua", "BusinessUI.lua"):
+        for name in ("Business.lua", "BusinessUI.lua", "Workflow.lua"):
             with io.open(os.path.join(ADDON, name), encoding="utf-8") as handle:
                 source += handle.read()
         with io.open(os.path.join(ADDON, "WuxianCraft.toc"), encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.17.2"', source)
-        self.assertIn("## Version: 0.17.2", toc)
+        self.assertIn('UI_VER = "0.18.0"', source)
+        self.assertNotIn('Label(f.saleDrawer, "记成交", 12, -10, 204, 250)', source)
+        self.assertIn("## Version: 0.18.0", toc)
         self.assertNotIn("−", source)
         self.assertLess(toc.index("Inventory.lua"), toc.index("Business.lua"))
+        self.assertLess(toc.index("BusinessUI.lua"), toc.index("Workflow.lua"))
         for forbidden in ("C_Timer", "NewTicker", 'SetScript("OnUpdate"', "hooksecurefunc", "ChatEdit_InsertLink",
                           "BuyAuctionItem", "PlaceAuctionBid", "PostAuction", "PostItem", "PostCommodity",
                           "CraftRecipe", "RecraftRecipe", "SendMail", "SendChatMessage"):

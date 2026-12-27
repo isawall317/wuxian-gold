@@ -2,6 +2,19 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 六阶段经营流程驾驶舱（0.18.0，Issue #41，基于 0.17.2）
+
+- **六阶段顶栏**：同一 1010×546 窗口顶部改为「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」，左侧保留标题与当前拍卖行，右侧保留「部落/联盟/中立」选择器；点击只切换 UI。内部模式仍为 `craft/vendor/inventory/business`，新增 `today/produce/review`；「选品」页内以子签「制造配方 / 商人套利」完整复用原两种表格与点击链，「备料」原样复用原料库存页（布局、480 宽悬停卡、行点击搜索均不变）。
+- **全局紧凑状态栏**：所有阶段顶部显示「今日净回款 / 目标1000金 ｜ 完整利润（或已知利润+成本未完整）｜ 库存占用（已知值，成本未完整时标注）｜ 待办数」。数据只来自 `ns.GetBusinessReadOnlyReport()` / `ns.GetInventoryReadOnlyReport()`（即 `WB:Expose("business"/"inventory")` 同一 peek 路径），空存档绝不初始化 `business`/`inventory`；未知不按 0，长文本按宽度截断。
+- **今日经营首页**：`/zzlr` 无参数默认今日经营（窗口已打开时仍为开关），窗口不自动弹出。待备料=实盘未知或账实不一致的关注原料数；待生产与待记销售没有可推导数据源，恒显示「—」并说明，不伪造计划；待复盘=未知成本/无销售数据/周转样本不足提示数。各待办带「去备料/去生产/去记销售/去复盘」入口；最近成交只列已有流水。
+- **生产骨架页**：只展示库存报告中 `source="crafted"` 且剩余>0 的真实批次（剩余/产出、时间、已知成本与完整性）；无批次显示明确空态与「去选品」。不生成生产计划、不自动制作、无受保护调用。
+- **销售主表+按需抽屉**：默认只显示工具栏（记成交 / 导入卖家成交 + 状态）与 12 行主表；「记成交」打开右侧 296 宽抽屉，含物品ID/数量/总价/单价/AH/实际费/备注/操作ID、记成交、带入库存选中与默认手续费说明，标签完整不截断。抽屉打开时主表缩至 690 并隐藏 AH/来源/操作ID/备注列，关键列不被遮挡；成功记账关闭抽屉，失败保留输入。自动操作 ID 续成与双击去重不变；行点击只带物品并开抽屉，不搜索；Journalator 导入仍仅显式按钮触发并显示扫描/新增/重复/忽略/跳过计数。今日/7日/累计紧凑汇总保留。
+- **只读复盘**：今日/7日/累计、SKU、库龄/周转与数据质量提醒集中在复盘页；未知字段保持 `—`，无输入框、无写操作；口径行保留 ASCII `-`：`实现利润=净回款-已匹配FIFO成本`。
+- **命令路由**：`/zzlr 今日|home|today`、`选品|pick`、`制造|craft`、`商人|vendor`、`库存|inventory|备料|stock`、`生产|produce`、`销售|经营|business|sales`、`复盘|review`；`/zzlr 数据`、`/zzlr 同步` 与旧命令全部保留。
+- **只读小改动（已测）**：`Inventory.lua` 新增 `ns.PeekInventoryChar`（原 expose 内部 peek 的具名只读入口）与 `ns.GetInventoryReadOnlyReport`；`Business.lua` 新增 `ns.GetBusinessReadOnlyReport`，且 `PeekBusinessChar` 改用库存 peek 快照——此前 expose 只保证不初始化经营存档，现在空存档时连 `inventory` 也不创建。`Business.lua` 销售/FIFO/导入计算语义与 Journalator 解析完全未改；无新 SavedVariables 字段。
+- **真实字体重排**：按运行中客户端 `GameFontNormalSmall`（ARKai_T、size 15）实测字高 14.769 重排：状态条 y=-25、sub y=-40，所有子页内容顶不低于 -56；制造整体下移 4、商人输入区下移 6、库存操作区下移 7。「制造配方 / 商人套利」子签移到顶栏 x=616/704 的空隙（20 高），不再与筛选区争位置；静态标签按实测字宽补足，不缩小字号。今日待办按钮使用显式完整中文「去备料/去生产/去记销售/去复盘」，不按 UTF-8 字节截取。
+- **回归与实机边界**：`tests/test_workflow_cockpit.py`（10 项）覆盖六阶段几何、命令路由、完整待办按钮及路由、空态不编造、状态/复盘未知值、生产只列真实批次、状态栏不写存档、热加载旧控件隐藏与静态安全；`tests/test_business_ui.py`（13 项）覆盖抽屉默认隐藏/标签完整/不重叠、操作 ID 续成去重、成功关闭失败保留、空表首笔成交列恢复、抽屉打开时翻页/Render 可见性、显式导入计数、主表与抽屉不遮关键列、版本重建、行点击不搜索；`tests/test_workflow_real_geometry.py`（2 项）用真实字高/字宽检查七阶段及打开抽屉的可见控件不重叠、不溢出。全套 165 项通过。本轮未同步、不 load/reload 游戏；六阶段与抽屉目视、实机交互和真实导入仍需玩家验收。
+
 ## 热加载界面版本重建修复（0.17.2，Issue #39，基于 0.17.1）
 
 - **根因与修复**：热加载时主文件可能先在新窗口调用旧版模式入口，留下带旧 `_businessVer`/`_inventoryVer` 的子 frame；新版 Apply/Render 原先只检查 frame 是否存在，绕过 Make UI 内已有版本守卫。现 `ApplyBusinessMode`/`RenderBusiness` 与 `ApplyInventoryMode`/`RenderInventory` 均在 frame 缺失或版本不等于当前 `UI_VER` 时调用对应 Make UI，由其隐藏旧 frame 并重建。
@@ -256,13 +269,13 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua`；版本 0.17.2（`WINDOW_VER="0.17.2"`、`Inventory.lua`/`BusinessUI.lua` 的 `UI_VER="0.17.2"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「制造配方 / 商人套利 / 原料库存 / 经营账本」四模式，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.18.0（`WINDOW_VER="0.18.0"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.18.0"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
   - 拍卖行标题栏按钮「无限千金」（`WuxianCraftAHButton`，在无限副本手册「行情扫描」按钮左边）；
   - 窗口右上角 X；或 `/zzlr`、`/wuxiancraft`。
-- 命令：`/zzlr` 开关；`/zzlr 商人` / `/zzlr 制造` / `/zzlr 库存` / `/zzlr 销售` / `/zzlr 经营` 切模式并显示；`/zzlr 数据` 打印实时价覆盖、同步记录数和商人汇总；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
+- 命令：`/zzlr` 开关（无参数默认今日经营）；`/zzlr 今日|home|today`、`选品|pick`、`制造|craft`、`商人|vendor`、`库存|inventory|备料|stock`、`生产|produce`、`销售|经营|business|sales`、`复盘|review` 切阶段并显示；`/zzlr 数据` 打印实时价覆盖、同步记录数和商人汇总；`/zzlr 同步` 立即整服扫描（拍卖行要开着）。
 - 交互：专业标签（炼金术/制皮/烹饪）、表头排序（物品/成本/售价/利润/利润率/在售/趋势/活跃/保守日利，同列再点反转）、只看盈利、只看活跃、只看可试、只看我会做、翻页/滚轮、悬停重点卡片（见上）、价格来源、咕咕活跃与最近 11 次同步趋势。
 - `WoWBridgeNS["WuxianCraft"]` exposes `toggle`、`report {ah}`、`live {ah}`、`sync`、`trend {item=id, ah}`、`active {minRank, prof, mine, limit, sort, ah}`、`conservative {prof, mine, limit, ah}`、`vendor {item, limit, sort, desc, ah}`、`inventory {item=id}`、`chain {item=id, ah}`、`business`；库存与产业链 expose 均为只读，库存 expose 不初始化库存存档；其余行情 exposes 除 `toggle` 外都返回 `ah`/`market`，默认当前选中/识别拍卖行。
 - 热加载小坑：`ns` 命名空间对象跨热加载保留，`MakeWindow` 用 `_craftVer` 判断版本不符时重建窗口；`WuxianCraftDB` 用 `GetDB()` 确保始终指向全局表并完成分桶迁移。

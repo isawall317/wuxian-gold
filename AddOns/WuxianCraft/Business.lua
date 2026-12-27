@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.17.0：销售回款账本、FIFO 成本匹配与经营复盘
+-- 无限千金（WuxianCraft）0.18.0：销售回款账本、FIFO 成本匹配与经营复盘
 -- 只有玩家显式点击按钮才记成交/导入；不买卖、不挂单、不修改 Journalator。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
@@ -114,13 +114,15 @@ function ns.GetBusinessChar()
 end
 
 local function PeekBusinessChar()
-	local identity = ns.GetInventoryChar().identity
+	-- 0.18.0：只读链路改用库存 peek 快照，空存档时连 inventory 也不初始化；计算口径不变。
+	local inventoryChar = ns.PeekInventoryChar and ns.PeekInventoryChar() or ns.GetInventoryChar()
+	local identity = inventoryChar.identity
 	local db = ns.GetDB()
 	local business = type(db.business) == "table" and db.business or nil
 	local chars = business and type(business.chars) == "table" and business.chars or nil
 	local char = chars and chars[identity.key] or nil
-	if type(char) ~= "table" then return NewChar(identity), ns.GetInventoryChar() end
-	return char, ns.GetInventoryChar()
+	if type(char) ~= "table" then return NewChar(identity), inventoryChar end
+	return char, inventoryChar
 end
 
 local function ValidPlan(allocation, quantity)
@@ -536,9 +538,14 @@ function ns.GetBusinessReport()
 	return BuildReport(ns.GetBusinessChar(), ns.GetInventoryChar())
 end
 
-WB:Expose("business", function()
+-- 只读入口：与 WB:Expose("business") 同一路径，供流程驾驶舱状态栏/复盘使用，不初始化经营存档。
+function ns.GetBusinessReadOnlyReport()
 	local char, inventoryChar = PeekBusinessChar()
 	local report = BuildReport(char, inventoryChar)
 	report.readOnly = true
 	return report
+end
+
+WB:Expose("business", function()
+	return ns.GetBusinessReadOnlyReport()
 end, "经营销售只读报告：今日/7日/累计回款、已匹配FIFO成本、未知成本、SKU与库龄周转；不初始化经营存档")
