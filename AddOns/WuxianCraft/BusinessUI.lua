@@ -1,8 +1,8 @@
--- 无限千金（WuxianCraft）0.18.1：销售主表与按需右侧「记成交」抽屉
--- 仅响应玩家显式按钮/行点击；不搜索、不制作、不买卖、不挂单、不发送邮件。
+-- 无限千金（WuxianCraft）0.19.0：自动同步摘要、销售主表与按需右侧「记成交」抽屉
+-- 自动同步只更新状态并调度已有渲染；不搜索、不制作、不买卖、不挂单、不发送邮件。
 local addonName, ns = ...
 local Inventory = ns.Inventory
-local UI_VER = "0.18.1"
+local UI_VER = "0.19.0"
 local BUSINESS_ROWS = 12
 local TABLE_WIDTH = 994
 local COMPACT_WIDTH = 690
@@ -65,6 +65,7 @@ local function SetStatus(text, color)
 	local c = color or { 0.82, 0.82, 0.82 }
 	w.businessStatus:SetTextColor(c[1], c[2], c[3])
 end
+ns.SetBusinessStatus = SetStatus
 
 local function SummaryText(summary)
 	summary = type(summary) == "table" and summary or {}
@@ -99,7 +100,7 @@ local function FillSaleRow(row, sale, compact)
 		complete and (sale.profit >= 0 and { 0.3, 0.95, 0.45 } or { 0.95, 0.4, 0.4 }) or { 1, 0.75, 0.3 })
 	put("coverage", Percent(coverage))
 	put("ah", AH_LABEL[sale.ah] or sale.ah)
-	put("source", sale.source == "journalator" and "导入" or "手工")
+	put("source", sale.source == "journalator" and "导入" or sale.source == "tsm" and "TSM*" or "手工")
 	put("operation", sale.operationID)
 	put("note", sale.note or "")
 end
@@ -180,14 +181,14 @@ function ns.MakeBusinessUI(w)
 		else SetStatus(("Journalator 卖家：扫描 %d · 新增 %d · 重复 %d · 忽略 %d · 跳过 %d")
 			:format(result.scanned, result.added, result.duplicates, result.ignored, result.skipped), { 0.3, 0.95, 0.45 }) end
 		ns.Render()
-	end, "只读 Journalator 已加载的 seller 发票；只由本次点击触发，不自动导入")
+	end, "手动再同步 Journalator seller 发票；与事件后的自动同步共用同一映射、提交和去重实现")
 	f.summary = Label(f, "—", 270, -57, 726)
 	f.summary:SetTextColor(0.95, 0.9, 0.7)
 	w.businessStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	w.businessStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -82)
 	w.businessStatus:SetWidth(982)
 	w.businessStatus:SetJustifyH("LEFT")
-	SetStatus("手工记成交与 Journalator 导入均只由按钮触发")
+	SetStatus("自动同步已启用：事件后先 Journalator 再 TSM；手工记成交与导入按钮保留")
 
 	for _, spec in ipairs(BUSINESS_COL) do
 		local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -363,6 +364,6 @@ function ns.RenderBusiness(w, reports)
 	end
 	if #sales > 0 then w.businessFrame.empty:Hide() else w.businessFrame.empty:Show() end
 	Fit(w.sub, "", 982)
-	if w.note then Fit(w.note, "销售只记录回款与成本证据；不替玩家挂单、买卖、交易、制作或发送邮件。SKU/库龄/周转见复盘。", 990) end
+	if w.note then Fit(w.note, "TSM*=手续费与AH按费率/角色阵营推断；不自动挂单、买卖、交易、制作或发邮件。SKU/库龄见复盘。", 990) end
 	if w.pageText then w.pageText:SetText(("第 %d / %d 页 · 成交 %d 笔"):format(view.page, view.pages, #sales)) end
 end

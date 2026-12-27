@@ -1,8 +1,8 @@
-# 经营账本：Journalator 数据源与会计口径（0.18.1；数据源核实于 0.17.0）
+# 经营账本：自动销售同步与会计口径（0.19.0；数据源核实于 2026-12-27）
 
 ## 阶段 0：可确证字段与边界
 
-核实于 2026-12-27。只读检查了本机 Journalator 的 `Source/Monitor/AuctionMail.lua`、`Source/Monitor/AuctionPosting.lua`、`Source/Constants.lua`、SavedVariables 的结构，以及当前游戏中日志的**字段名、类型和数量**。仓库不包含原始角色、账号、服务器、物品链接或真实成交样本；测试全部使用合成数据。
+核实于 2026-12-27。只读检查了本机 Journalator 的 `Source/Monitor/AuctionMail.lua`、`Source/Monitor/AuctionPosting.lua`、`Source/Constants.lua`、SavedVariables 的结构，以及当前游戏中日志的**字段名、类型和数量**。TSM v4.15.15 的 `Transactions.lua` 与本机 `TradeSkillMasterDB` 只读确认了 `CSV_KEYS`、Auction/Trade/Vendor 分布和每件净价样例；本插件不需要 TSM 全局 API。仓库不包含原始角色、账号、服务器、物品链接或真实成交样本；测试全部使用合成数据。
 
 ### `Journalator.State.Logs.Invoices`
 
@@ -39,7 +39,63 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 - 当前卖家导入未识别退款/退佣冲正记录，不虚构冲销；后续取得可确证证据再处理。已有不可变流水不会被自动改写。
 - `source.faction` 可给部落/联盟提供证据：能映射为 `horde` 或 `alliance` 时，成交 AH 就记该阵营，**不依赖当前界面查看的 AH**；查看中立或另一阵营时也绝不会改记。无法映射（缺失、未知、中立）才以 `ah_unverifiable` 跳过；中立手工记账仍保留。
 - `source.character` 必须与当前角色匹配，`source.realm` 必须与 `Journalator.State.Source.realm`（缺失时用库存身份 realm）匹配。缺证据、跨角色、跨域均跳过并计数；当前查看 AH 不参与导入归属判断。
-- 导入仅由「导入卖家成交」按钮触发；读取 `State.Logs.Invoices` 或现有 `Archiving.GetRange(0,"Invoices")`。不注册新事件、不轮询、不修改 Journalator。
+- 0.19.0 起，seller 导入由现有登录/邮箱/AH 事件链自动触发，也保留「导入卖家成交」按钮强制再同步；两条路径共用 `ReadSellerInvoices`、`Business.MapSellerInvoices`、`Business.CommitSale` 与 `business.imported`。读取 `State.Logs.Invoices` 或现有 `Archiving.GetRange(0,"Invoices")`，不修改 Journalator。
+
+## 0.19.0 自动销售同步
+
+### 触发顺序与安全边界
+
+- 复用 `Inventory.lua` 已有事件框和 `_journalatorSyncTimer`。`ADDON_LOADED`（WuxianCraft/Journalator）、`PLAYER_LOGIN`、`PLAYER_ENTERING_WORLD`、`MAIL_INBOX_UPDATE`、`MAIL_CLOSED`、`AUCTION_HOUSE_CLOSED` 只安排一个 0.5 秒可取消尾随去抖；新事件取消旧回调，不为 seller/TSM 新建第二个计时器。
+- 回调依次执行 buyer 自动入库、Journalator seller 自动入账、TSM Auction 自动入账。销售来源优先级固定为 **Journalator → TSM**；某来源未加载、无记录、realm/角色/阵营不可验证或读取失败时安全跳过，不影响另一来源或手工账本。
+- 自动同步默认开启，不新增配置或 SavedVariables 字段。每次结果只写运行时 `ns.businessAutoSync` / `ns.businessStatus`，销售页显示 `自动同步：Journalator +N · TSM +M · 重复 D · 跳过 S`；窗口可见时调用一次已有 `ScheduleRender(0.2)`，隐藏时不渲染，也不自动打开任何面板。今日经营、复盘和库存反馈在下一次渲染直接读取新流水。
+- 没有新增轮询、`NewTicker`、`OnUpdate`、延时重试链、安全链 hook、受保护交易/聊天/邮件/制作调用。只读 `Journalator` 和 `TradeSkillMasterDB`，不写第三方对象或文件；`WB:Expose` 语义不变。
+
+### TSM `csvSales` 字段与过滤
+
+只读当前 realm 的 `TradeSkillMasterDB["r@<realm>@internalData@csvSales"]`。realm 候选依次来自现有库存只读身份、`GetRealmName` / `GetNormalizedRealmName`、《无限》公开 GameRules 推导，以及可用的 `Journalator.State.Source.realm`；空值和 `unknown` / `unknown-realm` 等身份占位值全部过滤。只接受精确键，不枚举后猜测唯一键，也不在多 realm 键中串用其他 realm。
+
+《无限》TSM 的 realm 域不是直接使用 `GetRealmName`，而是按 `C_GameRules.IsGameRuleActive(Enum.GameRule.*Ruleset)` 映射：Hardcore 优先为 `Hardcore`；RP+PvP 为 `Roleplay PvP`；RP 为 `Roleplay`；PvP 为 `PvP`；三者均 false 为 `Normal`。只有 `C_GameRules`、`Enum.GameRule` 和三个规则枚举齐全，且三次 pcall 查询都返回布尔值时才添加该候选；缺失、异常或非布尔结果不添加，保持非《无限》客户端兼容。本插件不调用 TSM 内部模块或全局 API。字段顺序固定为：
+
+```text
+itemString,stackSize,quantity,price,otherPlayer,player,time,source
+```
+
+表头可存在也可省略；CRLF/LF/CR 均可读。空行忽略，列数不符、非法整数、非法 `itemString`、坏行逐条计数并跳过。仅接受：
+
+- `source == "Auction"`；`Vendor`、`Trade` 和其他来源不计销售。
+- `player` 与当前角色归一化名称完全相同；其他角色不跨账。
+- `itemString` 以 `i:<正整数>` 开头，可有后续 `:modifier`，只取基础 itemID；`p:`、负 ID、空 ID 等跳过。
+- `stackSize`、`quantity`、`price`、`time` 都是十进制正整数。`quantity` 是记录总件数，`price` 是**每件净收入**；`net=price*quantity`。聚合记录的 `stackSize` 只作为去重证据，不代替聚合后的 quantity。
+
+稳定去重键为 `tsm:character:realm:time:itemID:quantity:price:stackSize:otherPlayer`，仍写入当前角色的 `business.imported`。缺 `otherPlayer` 用 `unknown` 占位；超过现有 128 字节操作 ID 上限则跳过，不截断成可能冲突的键。
+
+### TSM `csvSales` 落盘时机与实时性边界
+
+只读核实 TSM `Accounting.lua`：`private.settings.csvSales` 只在 `HandleLogout`（`Lifecycle.EVENT.LOGOUT`，即登出或 `/reload` 界面重载）由 `Transactions.SaveData()` 写回 `TradeSkillMasterDB`；会话中新成交先进入 TSM 内存流水，不会即时更新 SavedVariables 中的 `csvSales`。因此：
+
+- Journalator seller 发票仍随现有邮件/AH 事件及 0.5 秒去抖实时自动入账。
+- TSM 自动同步在登录或界面重载后读取上次登出/重载时落盘的 `csvSales` 并自动导入；会话中新成交要到下一次 `/reload` 或下次登录后才进入 CSV 被同步。
+- 会话中已由 Journalator 实时入账的成交，后续出现在 TSM CSV 时由跨来源去重跳过，不重复记账。
+- 本插件不新增轮询、不 hook TSM、不读取 TSM 内部内存流水，也不要求或修改第三方即时落盘；这里明确是数据源时效限制，不是自动同步遗漏。
+
+### TSM 手续费与 AH 推导口径
+
+TSM 没有实际 gross、consignment、deposit 或 faction，因此推导值绝不冒充 actual：
+
+1. 令 `r=WuxianCraftData.feeRate`（缺省 `0.05`），`net=price*quantity`。
+2. 在 `net/(1-r)` 附近寻找整数 `gross`，优先满足账本公式 `fee=floor(gross*r+0.5)` 且 `gross-fee=net`。
+3. 若该费率/取整边界无精确解，选公式误差最小的整数 `gross`，再强制 `fee=gross-net`；净额始终等于 TSM，且 gross/fee/net 非负一致。
+4. 流水标 `source="tsm"`、`feeSource="tsm_inferred"`、`feeEstimated=true`，保存 `feeRate` 与公式是否精确的证据；绝不标 `actual` 或 `journalator_consignment`。备注明确押金/上架费未计。
+5. 只有 `UnitFactionGroup("player")` 能确定为 Horde/Alliance 时才入账，分别映射 `ah="horde"|"alliance"`，并标 `ahSource="character_faction"`、`ahInferred=true`。这表示**按角色阵营推断 AH**，不是拍卖行位置证据；Neutral/未知阵营以 `ah_unverifiable` 跳过，绝不依据当前查看 AH 或默认部落。
+
+`ValidateSale` 对 TSM 独立校验去重键、时间、数量、单位净额、推导 gross/fee/net 数学与全部证据标记，再进入同一个 `Business.CommitSale`。FIFO、未知成本、不可变流水和写入失败回滚与手工/Journalator 完全相同；历史无库存批次的数量进入 `unknownQuantity`，完整利润保持 `nil`。
+
+### 双来源去重与聚合数量
+
+- **Journalator 先入账**：TSM 候选按 itemID、350 秒（含边界）时间窗口和净额容差，匹配当前角色账本中已有的非 TSM 销售。总额容差为 `quantity` 铜（每件最多 1 铜），容纳 TSM 每件净价取整；必须精确凑齐相同总数量。多个 Journalator 流水可通过稀疏数量组合匹配一个 TSM 聚合行，已匹配流水不会被另一个 TSM 候选重复使用。
+- **TSM 先入账**：之后的 Journalator 候选可匹配已有 TSM 聚合行的一部分或全部。每个 TSM 行只提供一次数量容量；部分匹配按 TSM 单位净额比例校验，每条 Journalator 的数量与净额都必须在窗口/容差内。容量不足时剩余候选正常入账，避免同一 TSM 数量重复挡住多笔真实成交。
+- 同次扫描和跨次扫描均幂等；精确键去重与跨来源匹配共同计数为 duplicates。不同角色、物品、数量、净额超容差或时间超 350 秒不匹配。匹配只跳过新候选，**不重写、不删除、不提升已有 TSM 推导流水为 actual**。
+- TSM 五分钟合并语义意味着一条 TSM 行可能对应多封 Journalator 邮件；350 秒窗口覆盖 5 分钟聚合及两端时间差，但不代表官方全局交易 ID。完全相同来源键的合法重复记录仍可能被折叠，这一固有限制与 Journalator 原键相同。
 
 ## 经营数据与不可变流水
 
@@ -51,7 +107,7 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 - 完整库存报告只扫描配方一次并建立“解析后的原料 ID → 相关配方”索引。材料 ID 每个配方只解析一次；原料价格仍按原原始键查询，其他材料仍按原顺序累加，所以目标买价、保本价、保守净值、可做次数、跳过数和未知 `nil` 不变。带 `args.item` 的单物品报告保留原按需扫描；公开 `Inventory.ComputeTargets` 对非法/空 ID 仍走原兼容路径。
 - 没有新增轮询、延时重试、受保护调用、自动动作或存档字段；`WB:Expose` 仍返回原只读报告口径。
 
-`sales` 每笔保留：ID、操作 ID/去重键、邮件时间或手工点击时间、itemID、数量、成交总额、手续费、净回款、拍卖行、来源、备注、逐 lot COGS 分配、已知 COGS、未知成本数量、完整利润（若可得）及押金未计标记。`saleOut` 与库存 `entries.type="sale_out"` 保存可追溯扣减。系统不提供改写/删除已记成交的按钮。
+`sales` 每笔保留：ID、操作 ID/去重键、邮件处理时间/TSM 记录时间/手工点击时间、itemID、数量、成交总额、手续费、净回款、拍卖行、来源、备注、逐 lot COGS 分配、已知 COGS、未知成本数量、完整利润（若可得）及押金未计标记。TSM 流水还保留每件净价、推导费率、公式精确性及 AH 推断标记；销售页显示 `TSM*`，与手工/Journalator 的 `导入` 区分。`saleOut` 与库存 `entries.type="sale_out"` 保存可追溯扣减。系统不提供改写/删除已记成交的按钮。
 
 手工记成交要求显式 `operationID`，同一角色内去重；重复点击返回 `duplicate_operation`，不改任何存档。界面默认填自动 ID；成功记账后不改任何成交字段时保留它，立即连点仍去重；随后修改物品/数量/总价/单价/AH/实际费/备注任一项时，仅当当前仍是自动 ID 才续为未使用的新 ID，玩家手填 ID 不会被覆盖。总价/单价必须二选一；金额与数量为有限铜整数，实际手续费允许为 0，但不能为负或大于总额；备注最长 240 字节。
 
@@ -61,8 +117,8 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 - **制作**：真实制作结果生成 `crafted` 产物批次；其必需材料 FIFO 消耗形成产物成本。缺材料证据时成本不完整。
 - **产成品**：可销售的库存物品；与背包实盘、邮件在途、当前挂单分开。销售匹配的是台账批次，不声称所有实盘都已入账。
 - **挂单**：尚未成交的供应，不计收入或实现利润。
-- **成交**：本版只来自玩家手工确认或有完整字段证据的 Journalator seller 发票。
-- **手续费**：手工未填实际值时 `floor(gross × WuxianCraftData.feeRate + 0.5)`，标 `estimated_rate`；实际值标 `actual`；卖家导入用 `consignment`，标 `journalator_consignment`。
+- **成交**：来自玩家手工确认、有完整字段证据的 Journalator seller 发票，或当前角色当前 realm 的合法 TSM Auction CSV 记录；TSM 的 gross/手续费/AH 是明确标记的推导值，不是实际收据字段。
+- **手续费**：手工未填实际值时 `floor(gross × WuxianCraftData.feeRate + 0.5)`，标 `estimated_rate`；实际值标 `actual`；卖家导入用 `consignment`，标 `journalator_consignment`；TSM 按上述净额反解，标 `tsm_inferred` 与 `feeEstimated=true`，绝不冒充实际手续费。
 - **净回款**：`gross - fee`，铜整数。押金/上架费未计；没有把它们假设为 0 成本或 0 损失。
 - **FIFO COGS**：按 `time,id` 排序扣减同 itemID 批次；部分批次按剩余成本比例四舍五入并夹紧到剩余成本。`knownCOGS` 只累加已知成本。
 - **未知成本**：无批次的超卖数量、以及成本为 nil 的批次消耗数量。扣掉已有部分，其余保持未匹配；不伪造批次、不产生负库存、不把未知成本当 0。
@@ -78,14 +134,15 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 
 ## 原子性与安全
 
-销售提交先完整验证输入、去重和 FIFO 分配，再暂存所有将改变的值并统一提交。写入异常时恢复批次、销售、扣减、库存 entries 和计数器；非法输入与重复操作不写库。新模块无轮询、无延时重试、无安全链 hook、无自动买卖/挂单/制作/聊天/邮件/交易。
+销售提交先完整验证输入、去重和 FIFO 分配，再暂存所有将改变的值并统一提交。写入异常时恢复批次、销售、扣减、库存 entries 和计数器；非法输入与重复操作不写库。自动来源读取失败不创建经营存档；两个第三方来源只读，来源之间失败互不影响。新模块无轮询、无延时重试、无安全链 hook、无自动买卖/挂单/制作/聊天/邮件/交易；自动同步复用原去抖计时器，不新增计时器或受保护调用。
 
 ## 仍需游戏内玩家验收
 
-1. 完整重启游戏以加载新增 Lua 与 `.toc`，切换今日经营/选品（制造/商人子签）/备料/生产/销售/复盘，确认旧入口、三拍卖行、翻页和真实点击链不变。
+1. 完整重启游戏以加载更新后的 `.toc` 与 Lua，切换今日经营/选品（制造/商人子签）/备料/生产/销售/复盘，确认旧入口、三拍卖行、翻页和真实点击链不变。
 2. 先手工记一笔已知成交，检查手续费、净回款、FIFO 扣减、重复操作 ID 和重启后的持久化；再用库存不足/未知成本批次确认界面明确显示未知。
 3. 对一笔已知卖家邮件点击「导入卖家成交」，核对 `value`、`consignment`、角色/域过滤及重复导入；无 `itemLink` 的纯金币邮件应仅按唯一名称解析，未收录/歧义明确跳过；成交 AH 应取 `source.faction`，与当前查看 AH 无关；未知/中立 faction 记录应跳过。
 4. 目视检查 1010×546 页面、长物品名/操作 ID 截断、未知 `—`、库龄和周转展示。离线几何测试不等于玩家屏幕截图验收。0.17.1 的手工输入标签与 ASCII `-` 口径保留（口径行现位于只读复盘页）。0.18.0 另需确认：六阶段顶栏与全局状态栏不重叠/不溢出；销售表单默认隐藏，「记成交」抽屉八个标签完整、成功关闭/失败保留、打开抽屉时主表关键列不被遮挡；SKU/库龄/周转只在复盘页；今日页待生产/待记销售保持 `—`；空存档打开今日/生产/复盘不创建 `business`/`inventory` 存档。0.18.1 另需在完整数据下打开今日/生产/复盘/备料/销售并执行一次强制刷新，确认不再出现 `script ran too long`，且状态栏与页面数值一致、重复刷新后数据仍为最新；这项目前只有离线计数与等价性回归，未在真实客户端计时。
-5. 退款/冲正、跨服务器/跨阵营历史、重复合法同键邮件、归档记录加载路径尚不能用合成测试替代真实验收。
+5. 0.19.0 自动同步尚需在真实客户端只读验收：完整重启后，不点击导入按钮，依次观察登录、邮箱与关闭 AH 事件；确认先 Journalator 后 TSM、状态摘要与今日/复盘更新，隐藏窗口不自动打开。用一笔可核对的 TSM Auction 记录检查《无限》GameRules 推导的 realm 精确键、当前角色过滤、每件净价×数量、推导手续费与 `TSM*` 标记；用真实五分钟聚合成交检查双向去重不重复也不漏记。Neutral/未知阵营、Vendor/Trade、其他角色与坏行应跳过。会话中新 TSM 成交在 `/reload` 或下次登录前没有写入 `csvSales`，因此不应预期当次会话即时导入；重载/登录后应读取落盘记录并与已实时入账的 Journalator 去重。以上均未在本 worker 中做真实客户端验证，需 coordinator/玩家执行，不能由离线合成数据替代。
+6. 退款/冲正、跨服务器/跨阵营历史、重复合法同键邮件、归档记录加载路径尚不能用合成测试替代真实验收。
 
 未执行游戏 AddOns 文件修改、sync/load/reload，也未由工具打开面板、点击按钮或发起任何买卖、交易、制作、聊天或邮件动作。
