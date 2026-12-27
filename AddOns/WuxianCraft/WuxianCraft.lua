@@ -1,5 +1,5 @@
--- 无限千金（WuxianCraft）0.19.2：六阶段经营流程驾驶舱 + 原制造/商人/库存/销售功能
--- 0.19.2：产业链明细/叶子展开/结构下游按被查询物品惰性计算并缓存，非库存页面与状态栏不再触发完整建链。
+-- 无限千金（WuxianCraft）0.19.3：六阶段经营流程驾驶舱 + 原制造/商人/库存/销售功能
+-- 0.19.3：库存首屏不再建链，悬停按需补齐单行；EvalAll 不再同步计算逐配方产业链。
 -- 0.19.1：seller 名称解析按物品表引用建立一次只读索引；同步去抖优先使用可取消的 C_Timer.NewTimer。
 -- 0.19.0：现有登录/邮箱/AH 事件去抖链自动同步 Journalator seller 与 TSM Auction；先 Journalator 后 TSM，双来源去重，只读第三方数据。
 -- 数据：WuxianCraft_Data.lua（配方结构 + 共享物品元数据 + markets[ah] 三市场咕咕快照，由 skills/wuxian-craft/build_craft.py 生成）
@@ -1780,7 +1780,6 @@ local function EvalAll(pm, ah)
 	ah = NormalizeAH(ah) or mapAH or GetSelectedAH()
 	if not d then return {} end
 	if mapAH and mapAH ~= ah then return {} end
-	local chain = GetChain(pm, ah)
 	local fee = tonumber(d.feeRate) or 0.05
 	local ev = {}
 	local function take(rec, acc)
@@ -1860,7 +1859,6 @@ local function EvalAll(pm, ah)
 		e.trial, e.trialItems, e.lowConfidence, e.consReason = cons.trial, cons.trialItems,
 			cons.lowConfidence, cons.reason
 		e.consStockDays = cons.stockDays
-		e.chain = chain and Chain.EvaluateRecipe(chain, r, pm) or nil
 		ev[#ev + 1] = e
 	end
 	return ev
@@ -2280,6 +2278,9 @@ end
 
 function ns.ShowRowTooltip(row, e, pm)
 	if not e then return end
+	if e.inventoryItem and ns.Inventory and ns.Inventory.EnsureChainFields then
+		e = ns.Inventory.EnsureChainFields(e, pm) or e
+	end
 	local c = EnsureCard()
 	local r = e.r
 	local now = time()
@@ -2857,8 +2858,12 @@ function ns.ShowRowTooltip(row, e, pm)
 	end
 
 	-- ② 产业链：一层 / 纯自制 / 混合取得共用同一保守出售口径，中间步骤不扣手续费。
-	local chain = pm and GetChain(pm, e.ah) or nil
-	local cm = e.chain or (chain and Chain.EvaluateRecipe(chain, r, pm) or nil)
+	local cm = e.chain
+	if not cm then
+		local chain = pm and GetChain(pm, e.ah) or nil
+		cm = chain and Chain.EvaluateRecipe(chain, r, pm) or nil
+		if cm then e.chain = cm end
+	end
 	if cm then
 		local function chainMoney(value) return value and MoneyStr(value) or "—" end
 		local function chainLine(text, color)
@@ -3364,7 +3369,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.19.2"
+local WINDOW_VER = "0.19.3"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then

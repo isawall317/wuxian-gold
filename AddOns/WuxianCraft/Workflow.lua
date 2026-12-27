@@ -1,7 +1,7 @@
--- 无限千金（WuxianCraft）0.19.2：六阶段流程编排、今日经营、生产骨架与只读复盘
+-- 无限千金（WuxianCraft）0.19.3：六阶段流程编排、今日经营、生产骨架与只读复盘
 -- 自动销售同步只写销售/库存流水；流程页仍只读取现有经营/库存报告，不生成生产计划，不触发交易或制作。
 local addonName, ns = ...
-local UI_VER = "0.19.2"
+local UI_VER = "0.19.3"
 local TARGET_COPPER = 10000000
 local STAGE = {
 	today = { "todayFrame", "今日经营 · 从现有账目看下一步" },
@@ -212,9 +212,8 @@ local function GetReports(reports)
 	end
 	local inventory = reports and reports.inventory
 	if not inventory then
-		-- 库存页沿用原完整报告；状态栏与流程页只需要成本/实盘/批次字段，走不建产业链的轻量摘要。
-		inventory = ns.mode == "inventory" and ns.GetInventoryReport and ns.GetInventoryReport()
-			or ns.GetInventoryReadOnlyReport and ns.GetInventoryReadOnlyReport({ skipChain = true })
+		-- 状态栏与库存首屏只需要成本/实盘/批次字段；产业链留到单行悬停按需补齐。
+		inventory = ns.GetInventoryReadOnlyReport and ns.GetInventoryReadOnlyReport({ skipChain = true })
 			or (ns.GetInventoryReport and ns.GetInventoryReport()) or { items = {} }
 		inventory = type(inventory) == "table" and inventory or { items = {} }
 		if reports then reports.inventory = inventory end

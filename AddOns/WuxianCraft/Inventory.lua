@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.19.2：原料库存、采购/制作 FIFO 与经营销售联动
+-- 无限千金（WuxianCraft）0.19.3：原料库存、采购/制作 FIFO 与经营销售联动
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator/TSM 是可选只读来源：登录/邮箱等事件经同一个去抖计时器自动同步；手工入口保留。
@@ -989,6 +989,34 @@ local function StatusFor(row)
 	return "不建议追价"
 end
 
+local lightChainCache = setmetatable({}, { __mode = "k" })
+
+local function FillChainFields(row, chain)
+	local chainItem = chain and ns.Chain.Get(chain, row.itemID) or nil
+	row.chainKind = chainItem and (chainItem.isLeaf and "叶子" or "中间品") or nil
+	row.downstreamCount = chainItem and chainItem.downstreamCount or nil
+	row.downstreamExamples = chainItem and chainItem.downstreamExamples or {}
+	row.listedQty = chainItem and chainItem.listedQty or nil
+	row.pureCraftCost = chainItem and chainItem.pure or nil
+	row.bestAcquisitionCost = chainItem and chainItem.best or nil
+	row.acquisitionChoice = chainItem and chainItem.choice or nil
+	row.acquisitionReason = chainItem and chainItem.reason or nil
+	row.alternatives = chainItem and chainItem.alternatives or nil
+	row.leafShares = chain and chainItem and ns.Chain.LeafShares(chain, row.itemID, 3) or {}
+end
+
+-- 首屏轻量行只在悬停时计算本行产业链；同一份价格表重复悬停直接复用，失效后自动重算。
+function Inventory.EnsureChainFields(row, pm)
+	if type(row) ~= "table" or row._chainPending ~= true then return row end
+	pm = pm or (ns.GetPriceMap and ns.GetPriceMap(ns.GetSelectedAH()) or nil)
+	local cached = lightChainCache[row]
+	if cached and cached.pm == pm then return row end
+	local chain = ns.GetChain and ns.GetChain(pm, pm and pm.ah or ns.GetSelectedAH()) or nil
+	FillChainFields(row, chain)
+	lightChainCache[row] = { pm = pm }
+	return row
+end
+
 local function BuildInventoryReport(pm, itemFilter, char, opts)
 	char = char or ns.GetInventoryChar()
 	opts = type(opts) == "table" and opts or {}
@@ -1021,6 +1049,7 @@ local function BuildInventoryReport(pm, itemFilter, char, opts)
 				return (a.time or 0) < (b.time or 0)
 			end)
 			local row = { inventoryItem = true, itemID = id, name = meta.name, nameSource = meta.nameSource, quality = meta.quality,
+				_chainPending = skipChain and true or nil,
 				pinned = entry.pinned == true, physical = physical.quantity,
 				components = CopyTable(physical.components), physicalComplete = physical.complete,
 				physicalObservedAt = physical.observedAt, physicalReason = physical.reason,
@@ -1035,17 +1064,7 @@ local function BuildInventoryReport(pm, itemFilter, char, opts)
 				lowConfidence = valuation.lowConfidence, reasons = CopyTable(valuation.reasons),
 				difference = valuation.difference, replacementCost = valuation.replacementCost,
 				conservativeValue = valuation.conservativeValue, profit = valuation.profit }
-			local chainItem = chain and ns.Chain.Get(chain, id) or nil
-			row.chainKind = chainItem and (chainItem.isLeaf and "叶子" or "中间品") or nil
-			row.downstreamCount = chainItem and chainItem.downstreamCount or nil
-			row.downstreamExamples = chainItem and chainItem.downstreamExamples or {}
-			row.listedQty = chainItem and chainItem.listedQty or nil
-			row.pureCraftCost = chainItem and chainItem.pure or nil
-			row.bestAcquisitionCost = chainItem and chainItem.best or nil
-			row.acquisitionChoice = chainItem and chainItem.choice or nil
-			row.acquisitionReason = chainItem and chainItem.reason or nil
-			row.alternatives = chainItem and chainItem.alternatives or nil
-			row.leafShares = chain and chainItem and ns.Chain.LeafShares(chain, id, 3) or {}
+			FillChainFields(row, chain)
 			row.status = StatusFor(row)
 			out.items[#out.items + 1] = row
 		end
@@ -1079,7 +1098,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.19.2"
+local UI_VER = "0.19.3"
 local INV_COL = {
 	{ key = "name", title = "关注原料", x = 14, w = 140 },
 	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 132, align = "RIGHT" },
@@ -1435,7 +1454,7 @@ end
 
 function ns.RenderInventory(w, reports)
 	if not w.inventoryFrame or w._inventoryVer ~= UI_VER then ns.MakeInventoryUI(w) end
-	local report = reports and reports.inventory or ns.GetInventoryReport()
+	local report = reports and reports.inventory or ns.GetInventoryReadOnlyReport({ skipChain = true })
 	local view = ns.inventoryView
 	local rows = report.items
 	view.pages = math.max(1, math.ceil(#rows / INV_ROWS))

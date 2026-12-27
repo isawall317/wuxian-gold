@@ -1,8 +1,52 @@
-# 经营账本：自动销售同步与会计口径（0.19.2；数据源核实于 2026-12-27）
+# 经营账本：自动销售同步与会计口径（0.19.3；数据源核实于 2026-12-27）
 
 ## 阶段 0：可确证字段与边界
 
 核实于 2026-12-27。只读检查了本机 Journalator 的 `Source/Monitor/AuctionMail.lua`、`Source/Monitor/AuctionPosting.lua`、`Source/Constants.lua`、SavedVariables 的结构，以及当前游戏中日志的**字段名、类型和数量**。TSM v4.15.15 的 `Transactions.lua` 与本机 `TradeSkillMasterDB` 只读确认了 `CSV_KEYS`、Auction/Trade/Vendor 分布和每件净价样例；本插件不需要 TSM 全局 API。仓库不包含原始角色、账号、服务器、物品链接或真实成交样本；测试全部使用合成数据。
+
+## 0.19.3 库存冷首屏、制造评估与悬停按需产业链
+
+Issue #51 在 0.19.2 实测仍会超时：28 个关注物品进入库存模式时仍走完整报告；冷 `GetPriceMap` 约 42–68ms、冷 `GetChain` 约 84.8–89.1ms，价格表与裸链已热时完整报告仍约 52.4ms，并物化 490 个 items / 592 个 requirements / 513 个 exposure。制造/选品页的 `EvalAll` 还为全部 2301 条配方同步调用 `Chain.EvaluateRecipe`。0.19.2 的真实快照回归只使用默认单关注，且有一条测试明确要求库存模式建完整链，因此没有覆盖这两条路径。
+
+### 改动
+
+- **库存首屏零建链**：`Workflow.GetReports` 在所有模式（含库存）都只调用 `ns.GetInventoryReadOnlyReport({ skipChain = true })`；`RenderInventory` 没有共享报告时也走同一轻量路径。状态栏和 10 列表格只读取成本、实盘、台账与目标字段，首屏及 `InvalidatePrices()` 后的下一次可见 Render 都不调用 `GetChain`。
+- **库存悬停按需补水**：轻量行带仅运行时标记 `_chainPending`；`Inventory.EnsureChainFields` 在 `RowTooltip` / `ShowRowTooltip` 中只对被悬停行调用 `Chain.Get` 与 `Chain.LeafShares(chain, id, 3)`，补齐身份、结构下游、示例、在售、纯自制、最佳取得、原因、替代路线与叶子占比。弱键缓存按行和当前价格表身份复用；价格失效后行仍保留轻量标记，但缓存不再匹配，悬停按新价格重算。完整报告与轻量行共用同一填充函数，缺失纯链成本仍为 `nil` 并显示 `—`。
+- **公开库存接口保持完整**：无参 `ns.GetInventoryReadOnlyReport()`、`ns.GetInventoryReport()` 与 `WB:Expose("inventory")` 仍计算全部关注物品的产业链字段；`Expose("inventory")` 不接受外部 `skipChain`。
+- **EvalAll 不做同步链工作**：`EvalAll` 不再 `GetChain`，也不再为 2301 行逐行执行 `Chain.EvaluateRecipe`；基础 `ev` 字段、顺序、`known` 重算、排序与 `EvalResult` 不变。制造/选品悬停仅在被悬停时调用一次 `Chain.EvaluateRecipe` 并把结果缓存在该评估行上，`report/live/active/conservative` 冷启动与失效后都不触发配方链。
+- **不越界**：没有新增轮询、`NewTicker`、`OnUpdate`、分帧、延时重试、受保护调用、自动交易或 SavedVariables 字段；`business.version=1`、`inventory.version=1`、`SavedVariables: WuxianCraftDB` 不变。0.19.0/0.19.1 的自动销售同步、去重和会计口径不改。
+
+### 离线前后耗时（真实 2699 节点 / 2301 配方 / 28 关注，Lupa `os.clock`，五次中位数，仅供量级参考）
+
+| 路径 | 0.19.2 | 0.19.3 |
+|---|---:|---:|
+| 冷整窗 Render（库存） | 约 75ms | 约 17ms |
+| `InvalidatePrices` 后整窗 Render（库存） | 约 39ms | 约 17ms |
+| 冷整窗 Render（制造） | 约 121ms | 约 28ms |
+| `InvalidatePrices` 后整窗 Render（制造） | 约 98ms | 约 32ms |
+| 库存首悬停（0.19.2 已首屏预付） | 约 1ms | 约 32ms |
+| 库存失效后首悬停 | 约 0ms | 约 13ms |
+| 制造首悬停（0.19.2 已逐行预付） | 约 0ms | 约 35ms |
+| 制造失效后首悬停 | 约 0ms | 约 13ms |
+| 重复悬停 | 约 0ms | 约 0–1ms |
+| 热 Render（库存/制造） | 约 18/16ms | 约 14/16ms |
+
+0.19.3 把库存与制造的首屏链成本移到实际悬停：库存“首屏+首悬停”仍约 49ms，制造“首屏+首悬停”约 63ms；不悬停时首屏更轻。真实客户端的单行 `Chain.Get` / `LeafShares` 与图形卡耗时仍须实机复验，不能用 Lupa 数值代替看门狗验收。
+
+### 等价性与回归
+
+- 把 0.19.2（`ada8c11`）与 0.19.3 在同一真实快照上导出 `EvalAll` 全部 2301 行的非 `chain` 字段，并导出 `report/live/active/conservative/inventory`，逐字段规范化 diff 均为 0。
+- 真实 28 关注夹具固定包含 `13468`（共享下游叶子）、`3577`（多替代路线）与 `7076`（真实未知环/纯链成本缺失），其余补高频叶子与中间品；断言完整/轻量行的全部非链字段相同，悬停后的全部链字段与完整报告相同，重复悬停不重复计算，失效后重算，缺失纯链显示 `—`。
+- 结构预算用 `GetChain` / `Chain.EvaluateRecipe` / `Chain.Get` / `Chain.LeafShares` 调用次数和物化节点数，不设脆弱墙钟门槛；库存首屏、失效后 Render、四个公开评估 Expose 均不调用逐配方链。
+
+### 真实客户端复验项
+
+- 完整重启后首次 `/zzlr 备料`、库存页与 `ns.ToggleWindow(true)` 不再 `script ran too long`，首屏不建链。
+- 悬停共享原料、多替代路线、未知环和缺价物品时，卡片字段与完整 `WB:Expose("inventory")` 一致，缺失值保持 `—`。
+- 浏览行情触发 `InvalidatePrices()` 后，库存与制造页下一次 Render 以及随后首悬停均低于冷 100ms / 热 50ms 目标。
+- `/zzlr 制造` 首屏与悬停的 `cm` 字段，以及 `WB:Expose("report"/"live"/"active"/"conservative")` 数值与 0.19.2 一致。
+
+本节是离线实现与回归记录；本 worker 未同步游戏 AddOns，未 load/reload 或操作游戏。
 
 ### `Journalator.State.Logs.Invoices`
 
