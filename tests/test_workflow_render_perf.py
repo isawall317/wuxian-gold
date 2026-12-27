@@ -31,7 +31,8 @@ class RenderReportReuseTests(unittest.TestCase):
         self.ns = self.lua.globals().WoWBridgeNS["WuxianCraft"]
         self.lua.globals().ns = self.ns
         self.lua.execute(r"""
-            reportCalls = { businessReadOnly = 0, inventoryReadOnly = 0, business = 0, inventory = 0 }
+            reportCalls = { businessReadOnly = 0, inventoryReadOnly = 0, business = 0, inventory = 0,
+                            chain = 0, inventoryLight = 0 }
             local function counted(name, key)
                 local original = ns[name]
                 ns[name] = function(...)
@@ -40,9 +41,19 @@ class RenderReportReuseTests(unittest.TestCase):
                 end
             end
             counted("GetBusinessReadOnlyReport", "businessReadOnly")
-            counted("GetInventoryReadOnlyReport", "inventoryReadOnly")
             counted("GetBusinessReport", "business")
             counted("GetInventoryReport", "inventory")
+            if ns.GetChain then counted("GetChain", "chain") end
+            -- 轻量库存摘要与完整只读报告共用入口，靠 skipChain 区分计数。
+            local readOnly = ns.GetInventoryReadOnlyReport
+            ns.GetInventoryReadOnlyReport = function(args)
+                if type(args) == "table" and args.skipChain == true then
+                    reportCalls.inventoryLight = reportCalls.inventoryLight + 1
+                else
+                    reportCalls.inventoryReadOnly = reportCalls.inventoryReadOnly + 1
+                end
+                return readOnly(args)
+            end
         """)
 
     def command(self, text):
@@ -63,7 +74,8 @@ class RenderReportReuseTests(unittest.TestCase):
                 self.reset_calls()
                 self.ns.Render(True)
                 self.assertEqual(self.calls("businessReadOnly"), 1)
-                self.assertEqual(self.calls("inventoryReadOnly"), 1)
+                self.assertEqual(self.calls("inventoryLight"), 1)
+                self.assertEqual(self.calls("inventoryReadOnly"), 0)
                 self.assertEqual(self.calls("business"), 0)
                 self.assertEqual(self.calls("inventory"), 0)
                 status = self.ns.window.workflowStatus.GetText(self.ns.window.workflowStatus)
@@ -71,7 +83,43 @@ class RenderReportReuseTests(unittest.TestCase):
                 self.ns.Render(True)
                 self.assertEqual(self.calls("businessReadOnly"), 2,
                                  "a later Render must not reuse a stale cross-event report")
-                self.assertEqual(self.calls("inventoryReadOnly"), 2)
+                self.assertEqual(self.calls("inventoryLight"), 2)
+
+    def test_non_inventory_modes_never_build_the_full_chain(self):
+        self.command("今日")
+        for command in ("今日", "produce", "review", "销售"):
+            with self.subTest(mode=command):
+                self.command(command)
+                self.reset_calls()
+                self.ns.Render(True)
+                self.assertEqual(self.calls("chain"), 0,
+                                 "非库存页面与状态栏不得触发完整产业链计算")
+                self.assertEqual(self.calls("inventoryLight"), 1)
+                self.assertEqual(self.calls("inventoryReadOnly"), 0)
+                self.assertEqual(self.calls("inventory"), 0)
+
+    def test_inventory_mode_still_builds_the_complete_report_with_chain_fields(self):
+        self.command("备料")
+        self.reset_calls()
+        self.ns.Render(True)
+        self.assertEqual(self.calls("inventory"), 1)
+        self.assertEqual(self.calls("inventoryLight"), 0)
+        self.assertEqual(self.calls("inventoryReadOnly"), 0)
+        self.assertGreaterEqual(self.calls("chain"), 1)
+
+    def test_light_inventory_summary_keeps_the_fields_the_status_bar_reads(self):
+        self.command("今日")
+        full = self.ns.GetInventoryReadOnlyReport()
+        light = self.ns.GetInventoryReadOnlyReport(self.lua.table(skipChain=True))
+        self.assertEqual(light["total"], full["total"])
+        for index in range(1, int(full["total"]) + 1):
+            full_row, light_row = full["items"][index], light["items"][index]
+            for key in ("itemID", "name", "physical", "difference", "knownCost", "holdingCost",
+                        "costComplete", "ledger"):
+                self.assertEqual(light_row[key], full_row[key], key)
+            self.assertEqual(len(light_row["lots"]), len(full_row["lots"]))
+        self.assertIsNone(light["items"][1]["chainKind"])
+        self.assertEqual(len(light["items"][1]["leafShares"]), 0)
 
     def test_inventory_and_business_status_reuse_their_page_reports(self):
         cases = (
@@ -88,18 +136,22 @@ class RenderReportReuseTests(unittest.TestCase):
                 if page_key == "inventory":
                     self.assertEqual(self.calls("businessReadOnly"), 1)
                     self.assertEqual(self.calls("business"), 0)
+                    self.assertEqual(self.calls("inventoryLight"), 0)
                 else:
-                    self.assertEqual(self.calls("inventoryReadOnly"), 1)
+                    self.assertEqual(self.calls("inventoryLight"), 1)
                     self.assertEqual(self.calls("inventory"), 0)
+                    self.assertEqual(self.calls("businessReadOnly"), 0)
 
     def test_set_mode_performs_one_report_round(self):
         self.command("今日")
         self.reset_calls()
         self.ns.SetMode("review")
         self.assertEqual(self.calls("businessReadOnly"), 1)
-        self.assertEqual(self.calls("inventoryReadOnly"), 1)
+        self.assertEqual(self.calls("inventoryLight"), 1)
+        self.assertEqual(self.calls("inventoryReadOnly"), 0)
         self.assertEqual(self.calls("business"), 0)
         self.assertEqual(self.calls("inventory"), 0)
+        self.assertEqual(self.calls("chain"), 0)
     def test_main_hot_reload_rebuilds_a_0_18_0_window_and_reports_once(self):
         self.command("今日")
         old_window = self.ns.window
@@ -109,11 +161,11 @@ class RenderReportReuseTests(unittest.TestCase):
             self.lua.execute(handle.read(), "WuxianCraft", self.ns)
         self.assertFalse(self.lua.eval("rawequalRef(...)", old_window, self.ns.window))
         self.assertFalse(old_window.IsShown(old_window))
-        self.assertEqual(self.ns.window._craftVer, "0.19.1")
+        self.assertEqual(self.ns.window._craftVer, "0.19.2")
         self.reset_calls()
         self.ns.Render(True)
         self.assertEqual(self.calls("businessReadOnly"), 1)
-        self.assertEqual(self.calls("inventoryReadOnly"), 1)
+        self.assertEqual(self.calls("inventoryLight"), 1)
 
 
 @unittest.skipIf(LuaRuntime is None, "install lupa to execute Lua")
@@ -268,6 +320,80 @@ class InventoryTargetIndexTests(unittest.TestCase):
             end
         """)
         self.assertEqual(list(self.lua.globals().targetMismatches.values()), [])
+
+
+@unittest.skipIf(LuaRuntime is None, "install lupa to execute Lua")
+class RealSnapshotRenderBudgetTests(unittest.TestCase):
+    """真实数据快照上的结构性预算：用调用次数与物化节点数代替脆弱的墙钟断言。"""
+
+    def setUp(self):
+        self.lua = LuaRuntime(unpack_returned_tuples=True)
+        self.lua.execute(GEOMETRY_STUBS)
+        self.lua.execute(FIXTURES)
+        self.lua.execute(TIMER_STUBS)
+        with io.open(os.path.join(ADDON, "WuxianCraft_Data.lua"), encoding="utf-8-sig") as handle:
+            self.lua.execute(handle.read())
+        self.lua.globals().WuxianCraftDB = self.lua.table()
+        for name in ("WuxianCraft.lua", "Inventory.lua", "Business.lua", "BusinessUI.lua", "Workflow.lua"):
+            with io.open(os.path.join(ADDON, name), encoding="utf-8") as handle:
+                namespace = self.lua.table() if name == "WuxianCraft.lua" else self.lua.globals().WoWBridgeNS["WuxianCraft"]
+                self.lua.execute(handle.read(), "WuxianCraft", namespace)
+        self.ns = self.lua.globals().WoWBridgeNS["WuxianCraft"]
+        self.lua.globals().ns = self.ns
+        self.lua.execute(r"""
+            chainCalls = 0
+            local original = ns.GetChain
+            ns.GetChain = function(...)
+                chainCalls = chainCalls + 1
+                return original(...)
+            end
+            function materializedChainItems()
+                local chain = ns.GetChain(ns.GetPriceMap("horde"), "horde")
+                local count = 0
+                for _ in pairs(chain.items) do count = count + 1 end
+                return count, chain.nodeCount
+            end
+        """)
+        # 只同步关注列表，不渲染页面：由各个用例自己决定冷启动后的第一步。
+        self.ns.SyncInventoryTracking()
+
+    def test_cold_chain_build_materializes_nothing_before_a_query(self):
+        self.assertEqual(self.lua.globals().chainCalls, 0)
+        self.lua.execute("budgetCount, budgetNodes = materializedChainItems()")
+        self.assertEqual(self.lua.globals().budgetCount, 0,
+                         "冷启动建链不得为全部 2699 个节点预计算明细")
+        self.assertEqual(self.lua.globals().budgetNodes, 2699)
+
+    def test_full_inventory_report_only_materializes_queried_items(self):
+        report = self.ns.GetInventoryReadOnlyReport()
+        self.assertGreater(report["total"], 0)
+        self.lua.execute("budgetCount, budgetNodes = materializedChainItems()")
+        materialized, nodes = self.lua.globals().budgetCount, self.lua.globals().budgetNodes
+        self.assertGreater(materialized, 0, "完整报告仍需真实产业链字段")
+        self.assertLess(materialized * 10, nodes,
+                        "只应物化被关注物品与其叶子占比覆盖的产品，而不是全部节点")
+
+    def test_non_inventory_render_never_builds_the_chain_even_after_price_invalidation(self):
+        for command in ("今日", "复盘", "销售", "produce"):
+            with self.subTest(mode=command):
+                self.lua.globals().chainCalls = 0
+                self.lua.globals().SlashCmdList["WUXIANCRAFT"](command)
+                self.assertEqual(self.lua.globals().chainCalls, 0)
+                self.ns.Render(True)
+                self.assertEqual(self.lua.globals().chainCalls, 0)
+                self.ns.SelectAuctionHouse("horde", "test_invalidate")
+                self.lua.globals().chainCalls = 0
+                self.ns.Render(True)
+                self.assertEqual(self.lua.globals().chainCalls, 0,
+                                 "InvalidatePrices 后的状态栏渲染也不得重建产业链")
+
+    def test_exposed_inventory_report_stays_complete(self):
+        report = self.lua.globals().exposes["inventory"](self.lua.table())
+        row = report["items"][1]
+        self.assertEqual(row["chainKind"], "叶子")
+        self.assertGreater(row["downstreamCount"], 0)
+        self.assertGreater(len(row["leafShares"]), 0)
+        self.assertIsNotNone(row["bestAcquisitionCost"])
 
 
 if __name__ == "__main__":

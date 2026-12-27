@@ -387,6 +387,162 @@ class IndustryMetricsTests(unittest.TestCase):
         self.assertIn("叶子成本", joined)
         self.assertIn("静态候选", joined)
 
+    def test_chain_items_requirements_and_leaf_shares_are_computed_per_queried_item(self):
+        data = data_with([
+            recipe(1, 10, [(1, 2)], out=2),
+            recipe(2, 10, [(2, 3)], skill=164, prof="锻造"),
+            recipe(3, 11, [(1, 1), (2, 1)]),
+            recipe(4, 12, [(10, 1), (11, 1)]),
+            recipe(5, 21, [(22, 2)]),
+            recipe(6, 20, [(21, 1)]),
+            recipe(7, 21, [(20, 1)]),
+        ], {1: {"p": 100, "qty": 9}, 2: {"p": 50, "qty": 8}, 22: {"p": 30, "qty": 5}, 12: {"p": 400}})
+        self.load(data)
+        self.lua.globals().ns = self.ns
+        self.lua.execute(r"""
+            local function snapshot(value)
+                if type(value) ~= "table" then return value end
+                local out = {}
+                for key, item in pairs(value) do out[key] = snapshot(item) end
+                return out
+            end
+            probe = {}
+            local chain = ns.GetChain(ns.GetPriceMap("horde"), "horde")
+            probe.itemsBefore = rawget(chain.items, 12) ~= nil
+            probe.requirementsBefore = rawget(chain.requirements, 12) ~= nil
+            probe.exposureBefore = rawget(chain.topology.exposure, 1) ~= nil
+            local product = ns.Chain.Get(chain, 12)
+            probe.itemsAfter = rawget(chain.items, 12) ~= nil
+            probe.neighbourAfter = rawget(chain.items, 11) ~= nil
+            probe.farAfter = rawget(chain.items, 20) ~= nil
+            probe.nodeCount, probe.recipeCount = chain.nodeCount, chain.recipeCount
+            probe.converged, probe.iterations = chain.converged, chain.iterations
+            probe.product = snapshot(product)
+            probe.sharesOfOne = snapshot(ns.Chain.LeafShares(chain, 1, 3))
+            probe.sharesOfTwentyTwo = snapshot(ns.Chain.LeafShares(chain, 22, 3))
+            probe.farAfterShares = rawget(chain.items, 20) ~= nil
+        """)
+        probe = self.lua.globals().probe
+        self.assertFalse(probe["itemsBefore"], "未被查询的物品不得在 GetChain 时预计算")
+        self.assertFalse(probe["requirementsBefore"], "requirements 展开必须按需计算")
+        self.assertFalse(probe["exposureBefore"], "结构下游曝光必须按需计算")
+        self.assertTrue(probe["itemsAfter"])
+        self.assertFalse(probe["neighbourAfter"], "查询 12 不应顺带构建未被查询的 11")
+        self.assertEqual(probe["nodeCount"], 8)
+        self.assertEqual(probe["recipeCount"], 7)
+        self.assertTrue(probe["converged"])
+
+        product = probe["product"]
+        self.assertEqual(product["pure"], 250)
+        self.assertEqual(product["best"], 250)
+        self.assertEqual(product["choice"], "craft")
+        self.assertEqual(product["depth"], 2)
+        self.assertEqual(list(product["downstream"].values()), [])
+        self.assertEqual([(leaf["item"], leaf["quantity"]) for leaf in product["leaves"].values()],
+                         [(1, 2), (2, 1)])
+        self.assertAlmostEqual(product["leaves"][1]["costSharePct"], 80)
+        self.assertAlmostEqual(product["leaves"][2]["costSharePct"], 20)
+
+        shares = list(probe["sharesOfOne"].values())
+        self.assertEqual([row["product"] for row in shares], [10, 12, 11],
+                         "叶子占比按 costSharePct 降序、并列按 product 升序")
+        self.assertAlmostEqual(shares[0]["costSharePct"], 100)
+        self.assertAlmostEqual(shares[1]["costSharePct"], 80)
+        self.assertAlmostEqual(shares[2]["costSharePct"], 100 / 150 * 100)
+        self.assertEqual(shares[1]["quantity"], 2)
+
+        ring = list(probe["sharesOfTwentyTwo"].values())
+        self.assertEqual([row["product"] for row in ring], [20, 21])
+        self.assertAlmostEqual(ring[0]["costSharePct"], 100)
+        self.assertAlmostEqual(ring[1]["costSharePct"], 100)
+        self.assertTrue(probe["farAfterShares"], "叶子占比会按需构建其覆盖的产品节点")
+
+    def test_lazy_chain_results_do_not_depend_on_the_query_order(self):
+        data = data_with([
+            recipe(1, 10, [(1, 2)], out=2),
+            recipe(2, 10, [(2, 3)], skill=164, prof="锻造"),
+            recipe(3, 11, [(1, 1), (2, 1)]),
+            recipe(4, 12, [(10, 1), (11, 1)]),
+            recipe(5, 21, [(22, 2)]),
+            recipe(6, 20, [(21, 1)]),
+            recipe(7, 21, [(20, 1)]),
+        ], {1: {"p": 100, "qty": 9}, 2: {"p": 50, "qty": 8}, 22: {"p": 30, "qty": 5}, 12: {"p": 400}})
+        self.load(data)
+        self.lua.globals().ns = self.ns
+        self.lua.execute(r"""
+            local function snapshot(value)
+                if type(value) ~= "table" then return value end
+                local out = {}
+                for key, item in pairs(value) do out[key] = snapshot(item) end
+                return out
+            end
+            local function deepEqual(a, b)
+                if type(a) ~= type(b) then return false end
+                if type(a) ~= "table" then return a == b end
+                for key, value in pairs(a) do
+                    if not deepEqual(value, b[key]) then return false end
+                end
+                for key in pairs(b) do
+                    if a[key] == nil then return false end
+                end
+                return true
+            end
+            local order = { 12, 11, 10, 20, 21 }
+            local forward = ns.GetChain(ns.GetPriceMap("horde"), "horde")
+            forwardSnapshot = {}
+            for _, id in ipairs(order) do forwardSnapshot[id] = snapshot(ns.Chain.Get(forward, id)) end
+            forwardSnapshot.shares = snapshot(ns.Chain.LeafShares(forward, 1, 3))
+            forwardSnapshot.ringShares = snapshot(ns.Chain.LeafShares(forward, 22, 3))
+            forwardSnapshot.metric = snapshot(ns.Chain.EvaluateRecipe(forward, WuxianCraftData.rows[4],
+                ns.GetPriceMap("horde")))
+            -- 价格失效后重建，再按相反顺序查询；惰性缓存不得改变任何字段。
+            ns.SelectAuctionHouse("horde", "test_invalidate")
+            local backward = ns.GetChain(ns.GetPriceMap("horde"), "horde")
+            backwardSnapshot = {}
+            for index = #order, 1, -1 do
+                local id = order[index]
+                backwardSnapshot[id] = snapshot(ns.Chain.Get(backward, id))
+            end
+            backwardSnapshot.shares = snapshot(ns.Chain.LeafShares(backward, 1, 3))
+            backwardSnapshot.ringShares = snapshot(ns.Chain.LeafShares(backward, 22, 3))
+            backwardSnapshot.metric = snapshot(ns.Chain.EvaluateRecipe(backward, WuxianCraftData.rows[4],
+                ns.GetPriceMap("horde")))
+            orderMismatches = {}
+            for key, value in pairs(forwardSnapshot) do
+                if not deepEqual(value, backwardSnapshot[key]) then
+                    orderMismatches[#orderMismatches + 1] = tostring(key)
+                end
+            end
+            alternative = forwardSnapshot[10].alternatives
+        """)
+        self.assertEqual(list(self.lua.globals().orderMismatches.values()), [])
+        alternative = self.lua.globals().alternative
+        self.assertEqual(alternative["cheapestCost"], 100)
+        self.assertEqual(alternative["secondCost"], 150)
+        self.assertEqual(alternative["cheapestProf"], "炼金术")
+        self.assertEqual(alternative["secondProf"], "锻造")
+        self.assertEqual(alternative["knownRoutes"], 2)
+        self.assertEqual(alternative["allRoutes"], 2)
+        self.assertEqual(self.lua.globals().forwardSnapshot[20]["depth"], 2)
+        self.assertEqual(self.lua.globals().forwardSnapshot[21]["depth"], 1)
+        self.assertEqual(self.lua.globals().forwardSnapshot[21]["routeCount"], 2)
+        self.assertEqual(self.lua.globals().forwardSnapshot[20]["reasonCode"], "craft_only")
+
+    def test_deep_chain_requirements_expand_without_recursion_limits(self):
+        depth = 400
+        rows = [recipe(index, index + 1, [(index, 1)]) for index in range(1, depth + 1)]
+        data = data_with(rows, {1: {"p": 100}})
+        self.load(data)
+        item = self.item(depth + 1)
+        self.assertEqual(item["pure"], 100)
+        self.assertEqual(item["depth"], depth)
+        self.assertEqual(len(item["leaves"]), 1)
+        self.assertEqual(item["leaves"][1]["item"], 1)
+        self.assertEqual(item["leaves"][1]["quantity"], 1)
+        shares = self.ns.Chain.LeafShares(self.chain(), 1, 3)
+        self.assertEqual(len(shares), 3)
+        self.assertAlmostEqual(shares[1]["costSharePct"], 100)
+
     def test_read_only_chain_expose_and_versions(self):
         data = data_with([recipe(1, 2, [(1, 1)])], {1: {"p": 100}, 2: {"p": 500}})
         self.load(data, inventory=True)
@@ -395,11 +551,11 @@ class IndustryMetricsTests(unittest.TestCase):
         self.assertEqual(exposed["ah"], "horde")
         self.assertEqual(exposed["item"]["pure"], 100)
         self.assertIsNone(self.lua.globals().exposes["chain_write"])
-        self.assertEqual(self.ns.window["_craftVer"], "0.19.1")
-        self.assertEqual(self.ns.window["_inventoryVer"], "0.19.1")
+        self.assertEqual(self.ns.window["_craftVer"], "0.19.2")
+        self.assertEqual(self.ns.window["_inventoryVer"], "0.19.2")
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn("## Version: 0.19.1", toc)
+        self.assertIn("## Version: 0.19.2", toc)
         self.assertLess(toc.index("WuxianCraft.lua"), toc.index("Inventory.lua"))
 
     def test_real_snapshot_converges_and_matches_prototype_landmarks(self):

@@ -2,6 +2,15 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 冷启动渲染预算与惰性产业链（0.19.2，Issue #49，基于 0.19.1）
+
+- **问题与预算**：0.19.1 实测热加载后首次 `/zzlr 销售` 在 `BuildChain` 的 requirements 展开处 `script ran too long`，冷启动 `ns.ToggleWindow(true)` 在 `ChainNumber` 处超时；冷 `GetChain` 约 157.3ms（2699 节点）、冷报告约 187.2ms、冷 `GetPriceMap` 约 42.9ms，客户端看门狗约 200–250ms。目标是冷整窗 Render ≤100ms、热 ≤50ms，覆盖 `/zzlr 销售`、`/zzlr 今日`、`/zzlr 复盘`、`/zzlr 库存` 首次打开与 `InvalidatePrices()` 后的 Render。
+- **按需计算**：`topology.exposure`、`chain.items`、`chain.requirements` 改为 `__index` 惰性构建并 `rawset` 缓存，只有被 `Chain.Get` / `Chain.LeafShares` / `Chain.EvaluateRecipe` / 库存报告查询的物品才展开；`recipeMetrics` 保持原有按行缓存。收敛循环仍一次算出 `costs/depths/selected`，`nodeCount/recipeCount/iterations/converged`、`Chain.Get` 全部字段、替代路线、叶子排序与 tie-break（成本→深度→配方序号）不变，requirements 改为显式栈迭代展开并保留 `depths[reagent] < depths[id]` 环防御（400 层深链回归覆盖），缺价不按 0。
+- **非库存页面不建链**：`Workflow.lua` 的状态栏与今日/生产/复盘/销售页改用 `ns.GetInventoryReadOnlyReport({ skipChain = true })`，只取成本/实盘/批次字段，完全不调用 `ns.GetChain`；无参 `ns.GetInventoryReadOnlyReport()`、`ns.GetInventoryReport()` 与 `WB:Expose("inventory")` 仍返回完整报告，`Expose` 会忽略外部传入的 `skipChain`。
+- **价格失效**：`InvalidatePrices()` 仍清空价格与产业链缓存，拓扑按数据引用保留；失效后只有被查询的物品才重建明细，非库存页面渲染不再触发任何建链。收敛循环的“输入未变则跳过”在离线 A/B 中无可测量收益，已回退，不引入额外复杂度。
+- **离线证据（真实 2699 节点快照，`os.clock`，仅供量级参考）**：冷 `GetChain` 约 99→31ms，失效后约 29→12ms；冷整窗 Render 非库存页约 78–85→13ms、库存页约 77–81→46–49ms；失效后整窗 Render 非库存页约 39–41→11–12ms、库存页约 40–41→30–39ms；热 Render 约 10ms 不变。0.19.1 与 0.19.2 全量 2699 节点字段、requirements、叶子、替代路线与叶子占比逐字段 diff 为 0。
+- **回归口径**：不用脆弱墙钟门槛，改断言 `GetChain` 调用次数与物化节点数（冷建链物化 0 个、完整报告只物化被关注物品及其叶子占比覆盖的产品、非库存 Render 调用 0 次）。既有 198 项随版本断言更新后须一起保持全绿；真实客户端是否落入预算、含环/多路线/共享原料物品的悬停卡数值仍需 coordinator/玩家复验，本 worker 未执行 load/reload 或实机计时。
+
 ## 自动同步性能与可取消去抖（0.19.1，Issue #47，基于 0.19.0）
 
 - **seller 名称索引**：`Business.MapSellerInvoices` 不再对每张 seller 发票全表扫描 `WuxianCraftData.items`；首次需要按名称解析时只扫描一次，建立“归一化名称 → 唯一 itemID / 歧义标记”索引。模块级运行时缓存按 `items` 表引用 `rawequal` 失效，不写 SavedVariables、不改 `WuxianCraftData`。解析优先级仍是 `itemLink` → 显式 `itemID` → 唯一精确归一化名称；`item_link` / `item_id` / `unique_name`、`unresolved_item_name` / `ambiguous_item_name`、过滤顺序、去重键和计数语义不变，不做模糊或跨物品猜测。
@@ -297,7 +306,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.19.1（`WINDOW_VER="0.19.1"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.19.1"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.19.2（`WINDOW_VER="0.19.2"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.19.2"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；

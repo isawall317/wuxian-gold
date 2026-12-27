@@ -1,4 +1,4 @@
-# 经营账本：自动销售同步与会计口径（0.19.1；数据源核实于 2026-12-27）
+# 经营账本：自动销售同步与会计口径（0.19.2；数据源核实于 2026-12-27）
 
 ## 阶段 0：可确证字段与边界
 
@@ -40,6 +40,36 @@ journalator:character:realm:time:itemID:count:value:consignment:deposit
 - `source.faction` 可给部落/联盟提供证据：能映射为 `horde` 或 `alliance` 时，成交 AH 就记该阵营，**不依赖当前界面查看的 AH**；查看中立或另一阵营时也绝不会改记。无法映射（缺失、未知、中立）才以 `ah_unverifiable` 跳过；中立手工记账仍保留。
 - `source.character` 必须与当前角色匹配，`source.realm` 必须与 `Journalator.State.Source.realm`（缺失时用库存身份 realm）匹配。缺证据、跨角色、跨域均跳过并计数；当前查看 AH 不参与导入归属判断。
 - 0.19.0 起，seller 导入由现有登录/邮箱/AH 事件链自动触发，也保留「导入卖家成交」按钮强制再同步；两条路径共用 `ReadSellerInvoices`、`Business.MapSellerInvoices`、`Business.CommitSale` 与 `business.imported`。读取 `State.Logs.Invoices` 或现有 `Archiving.GetRange(0,"Invoices")`，不修改 Journalator。
+
+## 0.19.2 冷启动与价格失效后的渲染预算
+
+Issue #49 在 0.19.1 实测：热加载后首次 `/zzlr 销售` 在 `BuildChain` 的 requirements 展开处 `script ran too long`，冷启动 `ns.ToggleWindow(true)` 在 `ChainNumber` 处超时；冷 `GetPriceMap` 约 42.9ms、冷 `GetInventoryReadOnlyReport` 约 187.2ms（其中冷 `GetChain` 约 157.3ms，2699 节点），热报告约 36.9ms。`InvalidatePrices()` 会同时清空价格与产业链缓存，因此浏览行情后的状态栏渲染会再次付出同样代价。
+
+### 离线剖析（真实 2699 节点 / 2301 配方快照，Lupa `os.clock`，仅供量级参考）
+
+0.19.1 冷 `GetChain` 约 99ms 的构成：拓扑（节点/边/Kosaraju/全节点曝光 BFS）约 28ms、收敛循环约 12ms、全节点 items 约 4ms、替代路线约 1ms、全节点 requirements 展开约 4ms、叶子占比约 7ms；价格失效后重建（拓扑缓存命中）约 29ms。非库存页面的整窗冷 Render 约 78–85ms，库存页约 77–81ms。
+
+### 改动
+
+- **结构下游曝光按需**：`topology.exposure` 改为 `__index` 惰性 BFS，同一拓扑内按物品缓存，结果仍为排序后的去重列表；`cycleDependent` 只触发环节点的曝光。
+- **节点明细/替代路线/叶子展开按需**：`chain.items` 与 `chain.requirements` 改为 `__index` 惰性构建并 `rawset` 缓存。收敛循环仍一次性算出 `costs/depths/selected`（`nodeCount/recipeCount/iterations/converged` 口径不变）；requirements 用显式栈迭代展开（不叠加 `__index` 调用层数，深链安全），仍受 `depths[reagent] < depths[id]` 防御，环安全、缺价不补 0、tie-break（成本→深度→配方序号）与叶子排序不变。
+- **轻量库存摘要**：`ns.GetInventoryReadOnlyReport({ skipChain = true })` 只返回成本/实盘/批次等字段，完全不调用 `ns.GetChain`；`Workflow.lua` 的状态栏与今日/生产/复盘/销售页改走该路径。无参 `ns.GetInventoryReadOnlyReport()`、`ns.GetInventoryReport()` 与 `WB:Expose("inventory")` 仍返回完整报告（Expose 会丢弃外部传入的 `skipChain`）。
+- **未采用的方案**：给收敛循环加“输入未变则跳过”在离线 A/B 中没有可测量收益（冷 30–31ms 对 30–33ms），为保持热路径简单已回退；也没有新增分帧/轮询/计时器。
+- 等价性证据：对真实快照把 0.19.1 与 0.19.2 的全部 2699 个节点字段、requirements、叶子、替代路线、叶子占比导出后逐字段 diff，差异为 0，`iterations` 同为 9。
+
+### 优化后离线耗时（同一脚本、同一数据）
+
+| 路径 | 0.19.1 | 0.19.2 |
+|---|---|---|
+| 冷 `GetChain` | 约 99ms | 约 31ms |
+| `InvalidatePrices` 后 `GetChain` | 约 29ms | 约 12ms |
+| 冷整窗 Render（今日/生产/复盘/销售） | 约 78–85ms | 约 13ms |
+| 冷整窗 Render（库存） | 约 77–81ms | 约 46–49ms |
+| 失效后整窗 Render（非库存页） | 约 39–41ms | 约 11–12ms |
+| 失效后整窗 Render（库存页） | 约 40–41ms | 约 30–39ms |
+| 热 Render | 约 10ms | 约 10ms |
+
+非库存页面已完全不建产业链；库存页仍需一次收敛与完整报告，剩余成本来自价格表、收敛循环和按原料 ID 的配方索引。这些是离线数值，真实客户端是否落到 100ms/50ms 预算内必须由 coordinator/玩家复测，离线结果不能当作实机验收。
 
 ## 0.19.1 自动同步性能与可取消去抖
 
@@ -163,6 +193,7 @@ TSM 没有实际 gross、consignment、deposit 或 faction，因此推导值绝�
 4. 目视检查 1010×546 页面、长物品名/操作 ID 截断、未知 `—`、库龄和周转展示。离线几何测试不等于玩家屏幕截图验收。0.17.1 的手工输入标签与 ASCII `-` 口径保留（口径行现位于只读复盘页）。0.18.0 另需确认：六阶段顶栏与全局状态栏不重叠/不溢出；销售表单默认隐藏，「记成交」抽屉八个标签完整、成功关闭/失败保留、打开抽屉时主表关键列不被遮挡；SKU/库龄/周转只在复盘页；今日页待生产/待记销售保持 `—`；空存档打开今日/生产/复盘不创建 `business`/`inventory` 存档。0.18.1 另需在完整数据下打开今日/生产/复盘/备料/销售并执行一次强制刷新，确认不再出现 `script ran too long`，且状态栏与页面数值一致、重复刷新后数据仍为最新；这项目前只有离线计数与等价性回归，未在真实客户端计时。
 5. 0.19.0 自动同步尚需在真实客户端只读验收：完整重启后，不点击导入按钮，依次观察登录、邮箱与关闭 AH 事件；确认先 Journalator 后 TSM、状态摘要与今日/复盘更新，隐藏窗口不自动打开。用一笔可核对的 TSM Auction 记录检查《无限》GameRules 推导的 realm 精确键、当前角色过滤、每件净价×数量、推导手续费与 `TSM*` 标记；用真实五分钟聚合成交检查双向去重不重复也不漏记。Neutral/未知阵营、Vendor/Trade、其他角色与坏行应跳过。会话中新 TSM 成交在 `/reload` 或下次登录前没有写入 `csvSales`，因此不应预期当次会话即时导入；重载/登录后应读取落盘记录并与已实时入账的 Journalator 去重。以上均未在本 worker 中做真实客户端验证，需 coordinator/玩家执行，不能由离线合成数据替代。
 6. 0.19.1 需由 coordinator/玩家在真实客户端复验性能与取消语义：以 Issue #47 的 93 张 seller 发票和约 2000+ 物品复测 `MapSellerInvoices` / `SyncAutomaticSales`，确认约 965.6ms / 985ms 的阻塞显著下降；在 `After` 返回 nil 的真实环境连续触发登录、邮箱与关闭 AH 事件，确认只有最后一个 `NewTimer` 回调同步且旧回调不写库；核对 seller 名称解析结果、计数和持久化不变。本 worker 未执行游戏 load/reload 或实机计时。
-7. 退款/冲正、跨服务器/跨阵营历史、重复合法同键邮件、归档记录加载路径尚不能用合成测试替代真实验收。
+7. 0.19.2 需由 coordinator/玩家在真实客户端复验渲染预算：热加载后首次打开 `/zzlr 销售`、`/zzlr 今日`、`/zzlr 复盘`、`/zzlr 库存`，以及完整重启后的 `ns.ToggleWindow(true)`，确认不再出现 `script ran too long` 且冷整窗 Render 接近 100ms、热 Render 接近 50ms 的目标；浏览行情触发 `InvalidatePrices()` 后重复上述页面，确认状态栏不再重建产业链、库存页数值与 0.19.1 一致；抽查含环/多替代路线/共享原料的物品悬停卡与 `WB:Expose("chain")`、`WB:Expose("inventory")` 的字段与数值。本 worker 未执行游戏 load/reload 或实机计时。
+8. 退款/冲正、跨服务器/跨阵营历史、重复合法同键邮件、归档记录加载路径尚不能用合成测试替代真实验收。
 
 未修改已安装的游戏 AddOns 目录，未执行 sync/load/reload，也未由工具打开面板、点击按钮或发起任何买卖、交易、制作、聊天或邮件动作。
