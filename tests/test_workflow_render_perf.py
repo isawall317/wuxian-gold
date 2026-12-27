@@ -98,14 +98,23 @@ class RenderReportReuseTests(unittest.TestCase):
                 self.assertEqual(self.calls("inventoryReadOnly"), 0)
                 self.assertEqual(self.calls("inventory"), 0)
 
-    def test_inventory_mode_still_builds_the_complete_report_with_chain_fields(self):
+    def test_inventory_mode_uses_the_light_report_without_building_the_chain(self):
         self.command("备料")
         self.reset_calls()
         self.ns.Render(True)
-        self.assertEqual(self.calls("inventory"), 1)
-        self.assertEqual(self.calls("inventoryLight"), 0)
+        self.assertEqual(self.calls("inventory"), 0)
+        self.assertEqual(self.calls("inventoryLight"), 1)
         self.assertEqual(self.calls("inventoryReadOnly"), 0)
-        self.assertGreaterEqual(self.calls("chain"), 1)
+        self.assertEqual(self.calls("chain"), 0)
+
+    def test_direct_inventory_render_without_a_shared_report_is_also_light(self):
+        self.command("今日")
+        self.reset_calls()
+        self.ns.RenderInventory(self.ns.window)
+        self.assertEqual(self.calls("inventory"), 0)
+        self.assertEqual(self.calls("inventoryLight"), 1)
+        self.assertEqual(self.calls("inventoryReadOnly"), 0)
+        self.assertEqual(self.calls("chain"), 0)
 
     def test_light_inventory_summary_keeps_the_fields_the_status_bar_reads(self):
         self.command("今日")
@@ -123,7 +132,7 @@ class RenderReportReuseTests(unittest.TestCase):
 
     def test_inventory_and_business_status_reuse_their_page_reports(self):
         cases = (
-            ("备料", "inventory", "inventoryReadOnly"),
+            ("备料", "inventory", "inventoryLight"),
             ("销售", "business", "businessReadOnly"),
         )
         for command, page_key, read_only_key in cases:
@@ -131,13 +140,15 @@ class RenderReportReuseTests(unittest.TestCase):
                 self.command(command)
                 self.reset_calls()
                 self.ns.Render(True)
-                self.assertEqual(self.calls(page_key), 1)
-                self.assertEqual(self.calls(read_only_key), 0)
                 if page_key == "inventory":
+                    self.assertEqual(self.calls("inventory"), 0)
+                    self.assertEqual(self.calls(read_only_key), 1)
                     self.assertEqual(self.calls("businessReadOnly"), 1)
                     self.assertEqual(self.calls("business"), 0)
-                    self.assertEqual(self.calls("inventoryLight"), 0)
+                    self.assertEqual(self.calls("chain"), 0)
                 else:
+                    self.assertEqual(self.calls(page_key), 1)
+                    self.assertEqual(self.calls(read_only_key), 0)
                     self.assertEqual(self.calls("inventoryLight"), 1)
                     self.assertEqual(self.calls("inventory"), 0)
                     self.assertEqual(self.calls("businessReadOnly"), 0)
@@ -161,7 +172,7 @@ class RenderReportReuseTests(unittest.TestCase):
             self.lua.execute(handle.read(), "WuxianCraft", self.ns)
         self.assertFalse(self.lua.eval("rawequalRef(...)", old_window, self.ns.window))
         self.assertFalse(old_window.IsShown(old_window))
-        self.assertEqual(self.ns.window._craftVer, "0.19.2")
+        self.assertEqual(self.ns.window._craftVer, "0.19.3")
         self.reset_calls()
         self.ns.Render(True)
         self.assertEqual(self.calls("businessReadOnly"), 1)
@@ -353,9 +364,72 @@ class RealSnapshotRenderBudgetTests(unittest.TestCase):
                 for _ in pairs(chain.items) do count = count + 1 end
                 return count, chain.nodeCount
             end
+            function deepEqual(a, b)
+                if type(a) ~= type(b) then return false end
+                if type(a) ~= "table" then return a == b end
+                for key, value in pairs(a) do
+                    if not deepEqual(value, b[key]) then return false end
+                end
+                for key in pairs(b) do
+                    if a[key] == nil then return false end
+                end
+                return true
+            end
+            chainFields = { chainKind = true, downstreamCount = true, downstreamExamples = true,
+                listedQty = true, pureCraftCost = true, bestAcquisitionCost = true,
+                acquisitionChoice = true, acquisitionReason = true, alternatives = true, leafShares = true }
+            evalRecipeCalls, lastRecipeMetric = 0, nil
+            local evaluateRecipe = ns.Chain.EvaluateRecipe
+            ns.Chain.EvaluateRecipe = function(...)
+                evalRecipeCalls = evalRecipeCalls + 1
+                lastRecipeMetric = evaluateRecipe(...)
+                return lastRecipeMetric
+            end
+        """)
+        # 真实快照固定 28 关注：共享下游、多替代路线、未知环、缺失纯链成本与高频叶子/中间品。
+        self.lua.execute(r"""
+            local counts, produced = {}, {}
+            for _, row in ipairs(WuxianCraftData.rows) do
+                produced[row.item] = true
+                for _, pair in ipairs(row.reags or {}) do
+                    counts[pair[1]] = (counts[pair[1]] or 0) + 1
+                end
+            end
+            local leaves, intermediates = {}, {}
+            for id in pairs(WuxianCraftData.items) do
+                if counts[id] then
+                    local target = produced[id] and intermediates or leaves
+                    target[#target + 1] = { id = id, count = counts[id] }
+                end
+            end
+            local function byCount(a, b)
+                if a.count == b.count then return a.id < b.id end
+                return a.count > b.count
+            end
+            table.sort(leaves, byCount)
+            table.sort(intermediates, byCount)
+            local char = ns.GetInventoryChar()
+            char.watch, char.lots = {}, {}
+            local seen = {}
+            local function add(id)
+                if id and not seen[id] and #char.watch < 28 then
+                    seen[id] = true
+                    char.watch[#char.watch + 1] = {
+                        itemID = id, pinned = #char.watch == 0, addedAt = #char.watch,
+                    }
+                end
+            end
+            add(13468)
+            add(3577)
+            add(7076)
+            for _, entry in ipairs(leaves) do
+                if #char.watch < 15 then add(entry.id) end
+            end
+            for _, entry in ipairs(intermediates) do add(entry.id) end
         """)
         # 只同步关注列表，不渲染页面：由各个用例自己决定冷启动后的第一步。
         self.ns.SyncInventoryTracking()
+        self.assertEqual(len(self.ns.GetInventoryChar()["watch"]), 28)
 
     def test_cold_chain_build_materializes_nothing_before_a_query(self):
         self.assertEqual(self.lua.globals().chainCalls, 0)
@@ -366,12 +440,134 @@ class RealSnapshotRenderBudgetTests(unittest.TestCase):
 
     def test_full_inventory_report_only_materializes_queried_items(self):
         report = self.ns.GetInventoryReadOnlyReport()
-        self.assertGreater(report["total"], 0)
+        self.assertEqual(report["total"], 28)
         self.lua.execute("budgetCount, budgetNodes = materializedChainItems()")
         materialized, nodes = self.lua.globals().budgetCount, self.lua.globals().budgetNodes
-        self.assertGreater(materialized, 0, "完整报告仍需真实产业链字段")
-        self.assertLess(materialized * 10, nodes,
-                        "只应物化被关注物品与其叶子占比覆盖的产品，而不是全部节点")
+        self.assertGreater(materialized, 28, "28 关注的完整报告必须真实展开共享下游与叶子占比")
+        self.assertLess(materialized, nodes, "完整公开报告也不应物化全部 2699 个节点")
+        self.lua.execute(r"""
+            local full = ns.GetInventoryReadOnlyReport()
+            local byID = {}
+            for _, row in ipairs(full.items) do byID[row.itemID] = row end
+            fixtureLeaf = byID[13468]
+            fixtureAlternatives = byID[3577].alternatives
+            fixtureCycle = byID[7076]
+        """)
+        self.assertEqual(self.lua.globals().fixtureLeaf["chainKind"], "叶子")
+        self.assertGreaterEqual(self.lua.globals().fixtureLeaf["downstreamCount"], 20)
+        self.assertGreater(len(self.lua.globals().fixtureLeaf["leafShares"]), 1,
+                           "共享原料的完整报告应包含多个下游叶子占比")
+        self.assertIsNotNone(self.lua.globals().fixtureAlternatives)
+        kinds = {row["chainKind"] for row in report["items"].values()}
+        self.assertIn("中间品", kinds)
+        self.assertIsNone(self.lua.globals().fixtureCycle["pureCraftCost"])
+        self.assertIn("环", self.lua.globals().fixtureCycle["acquisitionReason"])
+
+    def test_inventory_cold_and_invalidated_renders_never_build_the_chain(self):
+        self.lua.globals().chainCalls = 0
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("备料")
+        self.assertEqual(self.lua.globals().chainCalls, 0)
+        self.assertEqual(self.ns.window["inventoryFrame"]["rows"][1]["report"]["itemID"], 13468)
+        self.assertIsNone(self.ns.window["inventoryFrame"]["rows"][1]["report"]["chainKind"])
+        self.ns.SelectAuctionHouse("horde", "test_invalidate")
+        self.lua.globals().chainCalls = 0
+        self.ns.Render(True)
+        self.assertEqual(self.lua.globals().chainCalls, 0,
+                         "库存页在价格失效后的下一次 Render 也不得建链")
+
+    def test_real_light_and_full_inventory_rows_match_every_non_chain_field(self):
+        self.lua.globals().fullReport = self.ns.GetInventoryReadOnlyReport()
+        self.lua.globals().lightReport = self.ns.GetInventoryReadOnlyReport(
+            self.lua.table(skipChain=True))
+        self.lua.execute(r"""
+            local fullByID = {}
+            for _, row in ipairs(fullReport.items) do fullByID[row.itemID] = row end
+            nonChainMismatches = {}
+            for _, light in ipairs(lightReport.items) do
+                local full = fullByID[light.itemID]
+                for key, value in pairs(full) do
+                    if not chainFields[key] and not deepEqual(value, light[key]) then
+                        nonChainMismatches[#nonChainMismatches + 1] = tostring(light.itemID) .. ":" .. tostring(key)
+                    end
+                end
+            end
+        """)
+        self.assertEqual(list(self.lua.globals().nonChainMismatches.values()), [])
+
+    def test_real_inventory_hover_hydrates_exact_chain_fields_and_caches_by_price_map(self):
+        self.lua.execute(r"""
+            local full = ns.GetInventoryReport()
+            expectedHover = full.items[1]
+            local light = ns.GetInventoryReadOnlyReport({ skipChain = true })
+            ns.MakeInventoryUI(ns.window)
+            hoverRow = ns.window.inventoryFrame.rows[1]
+            hoverRow.report = light.items[1]
+            chainGetCalls, leafShareCalls = 0, 0
+            local chainGet, leafShares = ns.Chain.Get, ns.Chain.LeafShares
+            ns.Chain.Get = function(...)
+                chainGetCalls = chainGetCalls + 1
+                return chainGet(...)
+            end
+            ns.Chain.LeafShares = function(...)
+                leafShareCalls = leafShareCalls + 1
+                return leafShares(...)
+            end
+            chainCalls = 0
+            local enter = hoverRow:GetScript("OnEnter")
+            enter(hoverRow)
+            enter(hoverRow)
+            hoverMismatches = {}
+            for key in pairs(chainFields) do
+                if not deepEqual(expectedHover[key], hoverRow.report[key]) then
+                    hoverMismatches[#hoverMismatches + 1] = key
+                end
+            end
+            cachedGetCalls, cachedLeafCalls = chainGetCalls, leafShareCalls
+            ns.SelectAuctionHouse("horde", "hover_invalidate")
+            enter(hoverRow)
+            invalidatedGetCalls, invalidatedLeafCalls = chainGetCalls, leafShareCalls
+        """)
+        self.assertEqual(list(self.lua.globals().hoverMismatches.values()), [],
+                         "轻量行悬停后必须与完整报告的全部产业链字段完全相同")
+        self.assertEqual(self.lua.globals().cachedGetCalls, 1, "同一价格表的重复悬停应复用补水结果")
+        self.assertEqual(self.lua.globals().cachedLeafCalls, 1)
+        self.assertEqual(self.lua.globals().chainCalls, 2)
+        self.assertGreater(self.lua.globals().invalidatedGetCalls, self.lua.globals().cachedGetCalls,
+                           "价格失效后悬停必须按新价格表重算而不是使用旧行缓存")
+        self.assertEqual(self.lua.globals().invalidatedLeafCalls, 2)
+
+    def test_real_inventory_hover_matches_leaf_alternative_and_cycle_rows(self):
+        self.lua.execute(r"""
+            local full = ns.GetInventoryReport()
+            local light = ns.GetInventoryReadOnlyReport({ skipChain = true })
+            local expected, lightweight = {}, {}
+            for _, item in ipairs(full.items) do expected[item.itemID] = item end
+            for _, item in ipairs(light.items) do lightweight[item.itemID] = item end
+            ns.MakeInventoryUI(ns.window)
+            hoverRow = ns.window.inventoryFrame.rows[1]
+            representativeMismatches = {}
+            for _, id in ipairs({ 13468, 3577, 7076 }) do
+                hoverRow.report = lightweight[id]
+                ns.ShowRowTooltip(hoverRow, hoverRow.report, nil)
+                for key in pairs(chainFields) do
+                    if not deepEqual(expected[id][key], hoverRow.report[key]) then
+                        representativeMismatches[#representativeMismatches + 1] = tostring(id) .. ":" .. key
+                    end
+                end
+                if id == 7076 then
+                    cycleTexts = { ns.card.title:GetText(ns.card.title) }
+                    for index = 1, ns.card._ti do
+                        cycleTexts[#cycleTexts + 1] = ns.card.texts[index].fs:GetText(ns.card.texts[index].fs)
+                    end
+                    cycleCardText = table.concat(cycleTexts, "\n")
+                end
+            end
+        """)
+        self.assertEqual(list(self.lua.globals().representativeMismatches.values()), [])
+        self.assertIn("中间品", self.lua.globals().cycleCardText)
+        self.assertIn("纯自制 —", self.lua.globals().cycleCardText,
+                      "未知纯链成本必须保持 —，不能显示为 0")
+        self.assertIn("环", self.lua.globals().cycleCardText)
 
     def test_non_inventory_render_never_builds_the_chain_even_after_price_invalidation(self):
         for command in ("今日", "复盘", "销售", "produce"):
@@ -387,13 +583,78 @@ class RealSnapshotRenderBudgetTests(unittest.TestCase):
                 self.assertEqual(self.lua.globals().chainCalls, 0,
                                  "InvalidatePrices 后的状态栏渲染也不得重建产业链")
 
-    def test_exposed_inventory_report_stays_complete(self):
-        report = self.lua.globals().exposes["inventory"](self.lua.table())
+    def test_evalall_does_not_build_or_evaluate_recipe_chains(self):
+        with io.open(os.path.join(ADDON, "WuxianCraft.lua"), encoding="utf-8") as handle:
+            source = handle.read()
+        body = source.split("local function EvalAll(pm, ah)", 1)[1].split("ns.EvalAll = EvalAll", 1)[0]
+        self.assertNotIn("GetChain(", body)
+        self.assertNotIn("Chain.EvaluateRecipe", body)
+        self.lua.globals().evalRecipeCalls = 0
+        evaluations = self.ns.EvalAll(self.ns.GetPriceMap("horde"), "horde")
+        self.assertEqual(len(evaluations), 2301)
+        self.assertEqual(self.lua.globals().evalRecipeCalls, 0)
+        self.assertTrue(all(row["chain"] is None for row in evaluations.values()),
+                        "EvalAll 只生成基础行；制造链指标留到悬停按需计算")
+
+    def test_craft_cold_and_invalidated_renders_do_not_evaluate_all_recipe_chains(self):
+        self.lua.globals().evalRecipeCalls = 0
+        self.lua.globals().SlashCmdList["WUXIANCRAFT"]("制造")
+        self.assertEqual(self.lua.globals().evalRecipeCalls, 0)
+        self.ns.SelectAuctionHouse("horde", "craft_invalidate")
+        self.lua.globals().evalRecipeCalls = 0
+        self.ns.Render(True)
+        self.assertEqual(self.lua.globals().evalRecipeCalls, 0)
+
+    def test_public_eval_exposes_are_chain_free_after_every_invalidation(self):
+        for name in ("report", "live", "active", "conservative"):
+            with self.subTest(expose=name):
+                self.ns.SelectAuctionHouse("horde", "expose_invalidate_" + name)
+                self.lua.globals().evalRecipeCalls = 0
+                result = self.lua.globals().exposes[name](self.lua.table())
+                self.assertTrue(result["data"])
+                self.assertEqual(self.lua.globals().evalRecipeCalls, 0)
+
+    def test_real_craft_hover_computes_the_identical_metric_on_demand(self):
+        self.lua.execute(r"""
+            local pm = ns.GetPriceMap("horde")
+            local evaluations = ns.EvalAll(pm, "horde")
+            for _, e in ipairs(evaluations) do
+                if e.r.item == 3577 then hoverEval = e; break end
+            end
+            expectedRecipeMetric = ns.Chain.EvaluateRecipe(ns.GetChain(pm, "horde"), hoverEval.r, pm)
+            evalRecipeCalls, lastRecipeMetric = 0, nil
+            ns.ShowRowTooltip(ns.window.rows[1], hoverEval, pm)
+            recipeMetricMatches = deepEqual(expectedRecipeMetric, lastRecipeMetric)
+        """)
+        self.assertTrue(self.lua.globals().recipeMetricMatches,
+                        "制造悬停必须现场得到与完整 EvaluateRecipe 相同的全部字段")
+        self.assertEqual(self.lua.globals().evalRecipeCalls, 1,
+                         "只有被悬停配方需要 EvaluateRecipe，不能复用 EvalAll 的 2301 行预计算")
+
+    def test_exposed_inventory_report_stays_complete_and_ignores_skip_chain(self):
+        report = self.lua.globals().exposes["inventory"](self.lua.table(skipChain=True))
         row = report["items"][1]
+        self.assertEqual(report["total"], 28)
         self.assertEqual(row["chainKind"], "叶子")
         self.assertGreater(row["downstreamCount"], 0)
         self.assertGreater(len(row["leafShares"]), 0)
         self.assertIsNotNone(row["bestAcquisitionCost"])
+        self.lua.globals().exposedFull = report
+        self.lua.globals().publicFull = self.ns.GetInventoryReadOnlyReport()
+        self.lua.execute(r"""
+            local publicByID = {}
+            for _, item in ipairs(publicFull.items) do publicByID[item.itemID] = item end
+            exposedChainMismatches = {}
+            for _, exposed in ipairs(exposedFull.items) do
+                local public = publicByID[exposed.itemID]
+                for key in pairs(chainFields) do
+                    if not deepEqual(public[key], exposed[key]) then
+                        exposedChainMismatches[#exposedChainMismatches + 1] = tostring(exposed.itemID) .. ":" .. key
+                    end
+                end
+            end
+        """)
+        self.assertEqual(list(self.lua.globals().exposedChainMismatches.values()), [])
 
 
 if __name__ == "__main__":

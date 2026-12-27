@@ -219,7 +219,7 @@ class WorkflowCockpitTests(unittest.TestCase):
                 self.assertFalse(old_status.IsShown(old_status))
                 for button in self.values(old_tabs):
                     self.assertFalse(button.IsShown(button))
-                self.assertEqual(window._workflowVer, "0.19.2")
+                self.assertEqual(window._workflowVer, "0.19.3")
 
     def test_status_and_workflow_pages_never_initialize_saved_variables(self):
         for command in ("今日", "生产", "复盘"):
