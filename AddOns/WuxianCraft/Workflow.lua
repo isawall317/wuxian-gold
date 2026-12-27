@@ -1,7 +1,7 @@
--- 无限千金（WuxianCraft）0.18.1：六阶段流程编排、今日经营、生产骨架与只读复盘
--- 只读取现有经营/库存报告；不生成生产计划，不写存档，不触发交易或制作。
+-- 无限千金（WuxianCraft）0.19.0：六阶段流程编排、今日经营、生产骨架与只读复盘
+-- 自动销售同步只写销售/库存流水；流程页仍只读取现有经营/库存报告，不生成生产计划，不触发交易或制作。
 local addonName, ns = ...
-local UI_VER = "0.18.1"
+local UI_VER = "0.19.0"
 local TARGET_COPPER = 10000000
 local STAGE = {
 	today = { "todayFrame", "今日经营 · 从现有账目看下一步" },
@@ -95,7 +95,7 @@ local function MakeToday()
 	local specs = {
 		{ "stock", "待备料", "inventory", "实盘未知或账实不一致的关注原料；没有计划缺口就不生成采购数。", "去备料" },
 		{ "produce", "待生产", "produce", "当前没有生产计划/MRP 数据；待生产 —，不会伪造生产单。", "去生产" },
-		{ "sales", "待记销售", "business", "没有可核对的未记成交队列；待记销售 —，可手动核对后记录。", "去记销售" },
+		{ "sales", "待记销售", "business", "Journalator/TSM 自动同步已接入；没有可核对的未记成交队列时保持 —，手工入口仍可兜底。", "去记销售" },
 		{ "review", "待复盘", "review", "未知成本、无销售数据或周转样本不足时提示复盘。", "去复盘" },
 	}
 	f.todoButtons = {}
@@ -148,7 +148,7 @@ local function MakeReview()
 	f.lots = {}
 	for index = 1, 3 do f.lots[index] = Label(f, nil, "—", 24, -322 - (index - 1) * 22, 966) end
 	f.quality = Label(f, "quality", "数据质量 · —", 20, -398, 970, { 1, 0.75, 0.3 })
-	f.note = Label(f, "note", "实现利润=净回款-已匹配FIFO成本；未知成本不按 0；押金/上架费未计。", 20, -426, 970)
+	f.note = Label(f, "note", "实现利润=净回款-已匹配FIFO成本；未知成本不按 0；押金/上架费未计；TSM 手续费与 AH 为推导值。", 20, -426, 970)
 	f.status = Label(f, "status", "周转至少需要跨 3 个自然日的样本；无数据或未知字段显示 —。", 20, -452, 970)
 	return f
 end
@@ -271,11 +271,11 @@ local function RenderToday(f, business, inventory)
 	local texts = {
 		("待备料 %d 项 · 实盘未知或账实不一致的关注原料；没有生产计划缺口，不生成采购建议。"):format(stock.stockTodos),
 		"待生产 — · 暂无生产计划/MRP 数据，不编造生产单；可去选品查看配方。",
-		"待记销售 — · 暂无可推导的待记销售队列；只记录玩家核对后的真实成交。",
+		"待记销售 — · 暂无可推导的待记销售队列；Journalator/TSM 自动同步已接入，手工入口兜底。",
 		("待复盘 %d 项 · 未知成本、无数据或周转样本不足；进入只读复盘检查。"):format(quality),
 	}
 	for index, text in ipairs(texts) do Fit(f.todos[index], text, 850) end
-	Fit(f.empty, "最近成交 · 只显示已有流水；无成交时请先选品或手动记一笔。", 970)
+	Fit(f.empty, "最近成交 · 只显示已有流水；无成交时等待自动同步，或用销售页手工入口兜底。", 970)
 	local sales = {}
 	for _, sale in ipairs(type(business.sales) == "table" and business.sales or {}) do sales[#sales + 1] = sale end
 	table.sort(sales, function(a, b) return (a.time or 0) > (b.time or 0) end)

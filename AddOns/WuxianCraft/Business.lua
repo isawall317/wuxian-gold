@@ -1,5 +1,5 @@
--- 无限千金（WuxianCraft）0.18.1：销售回款账本、FIFO 成本匹配与经营复盘
--- 只有玩家显式点击按钮才记成交/导入；不买卖、不挂单、不修改 Journalator。
+-- 无限千金（WuxianCraft）0.19.0：自动同步 Journalator/TSM 销售、FIFO 成本匹配与经营复盘
+-- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
 local Inventory = ns.Inventory
@@ -9,6 +9,8 @@ ns.Business = Business
 local BUSINESS_VERSION = 1
 local STALE_DAYS = 30
 local MAX_MONEY = 1e15
+local CROSS_SOURCE_TIME_WINDOW = 350
+local CROSS_SOURCE_NET_TOLERANCE_PER_ITEM = 1
 
 local function Trim(value)
 	return tostring(value or ""):match("^%s*(.-)%s*$")
@@ -142,9 +144,75 @@ local function ValidPlan(allocation, quantity)
 		and allocation.knownCost >= 0 and allocation.knownCost <= MAX_MONEY
 end
 
+local function ConfiguredFeeRate(value)
+	value = value ~= nil and Finite(value) or nil
+	if value == nil then
+		local data = rawget(_G, "WuxianCraftData")
+		value = data and Finite(data.feeRate) or 0.05
+	end
+	return value and value >= 0 and value < 1 and value or nil
+end
+
+-- TSM 只给每件净收入。优先找满足账本四舍五入手续费公式的整数；若该费率下无精确解，
+-- 选择公式误差最小的 gross，再强制 fee=gross-net，保证净额始终与 TSM 一致。
+function Business.InferTSMGross(net, feeRate)
+	net, feeRate = Copper(net, true), ConfiguredFeeRate(feeRate)
+	if not net or not Integer(net) or not feeRate then return nil end
+	local estimate = net / (1 - feeRate)
+	if not Finite(estimate) or estimate > MAX_MONEY * 2 then return nil end
+	local center = math.floor(estimate + 0.5)
+	local bestGross, bestFee, bestScore, bestExact
+	for offset = -2, 2 do
+		local gross = center + offset
+		if gross >= net and gross <= MAX_MONEY then
+			local fee = gross - net
+			local roundedFee = math.floor(gross * feeRate + 0.5)
+			local score = math.abs(fee - roundedFee)
+			if not bestScore or score < bestScore or (score == bestScore and gross < bestGross) then
+				bestGross, bestFee, bestScore, bestExact = gross, fee, score, score == 0
+			end
+		end
+	end
+	return bestGross, bestFee, bestExact
+end
+
 local function ValidateSale(input)
 	if type(input) ~= "table" then return nil, "invalid_input" end
 	local itemID = Inventory.ParseItemID(input.itemID)
+	if input.source == "tsm" or input.feeSource == "tsm_inferred" then
+		local quantity = Inventory.ParseQuantity(input.quantity)
+		local unitNet = Copper(input.tsmUnitNet, true)
+		local ah = FactionAH(input.ah)
+		local feeRate = ConfiguredFeeRate(input.feeRate)
+		local gross = Copper(input.gross, true)
+		local fee = Copper(input.fee, false)
+		local at = Finite(input.time)
+		local note = type(input.note) == "string" and Trim(input.note) or ""
+		if input.source ~= "tsm" or input.feeSource ~= "tsm_inferred" or input.feeEstimated ~= true
+			or input.ahSource ~= "character_faction" or input.ahInferred ~= true
+			or not OperationID(input.dedupeKey) or input.dedupeKey ~= input.operationID
+			or not tostring(input.dedupeKey):match("^tsm:.+:.+:%d+:%d+:%d+:%d+:%d+:") then
+			return nil, "invalid_import_key"
+		end
+		if not itemID or not quantity or not unitNet or not ah or not feeRate or #note > 240
+			or not gross or not fee or not at or not Integer(at) or at <= 0 then
+			return nil, "invalid_import"
+		end
+		local net = unitNet * quantity
+		if not Finite(net) or not Integer(net) or net <= 0 or net > MAX_MONEY or gross - fee ~= net then
+			return nil, "invalid_tsm_net"
+		end
+		local expectedGross, expectedFee, exact = Business.InferTSMGross(net, feeRate)
+		if not expectedGross or gross ~= expectedGross or fee ~= expectedFee then
+			return nil, "invalid_tsm_inference"
+		end
+		return { operationID = input.operationID, dedupeKey = input.dedupeKey, itemID = itemID,
+			quantity = quantity, gross = gross, fee = fee, feeRate = feeRate, net = net,
+			ah = ah, ahSource = "character_faction", ahInferred = true,
+			source = "tsm", note = note, time = at, timeSource = "tsm_transaction",
+			feeSource = "tsm_inferred", feeEstimated = true, tsmUnitNet = unitNet,
+			evidence = Copy(input.evidence) }
+	end
 	if input.source == "journalator" and input.feeSource == "journalator_consignment" then
 		local quantity = Inventory.ParseQuantity(input.quantity)
 		local ah = AH(input.ah)
@@ -320,6 +388,125 @@ local function ResolveSellerItemID(invoice)
 	return nil, "unresolved_item_name"
 end
 
+local function SortedCandidates(candidates)
+	local out = {}
+	for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do out[#out + 1] = candidate end
+	table.sort(out, function(a, b)
+		local at, bt = Finite(a.time) or 0, Finite(b.time) or 0
+		if at == bt then return tostring(a.dedupeKey) < tostring(b.dedupeKey) end
+		return at < bt
+	end)
+	return out
+end
+
+local function SalePart(sale)
+	if type(sale) ~= "table" then return nil end
+	local itemID = Inventory.ParseItemID(sale.itemID)
+	local quantity = Inventory.ParseQuantity(sale.quantity)
+	local net = Copper(sale.net, true)
+	local at = Finite(sale.time)
+	if not itemID or not quantity or not net or not at or not Integer(at) or at <= 0 then return nil end
+	return itemID, quantity, net, at
+end
+
+local function NearCandidateNet(net, quantity, candidateNet, candidateQuantity)
+	local expected = candidateNet * quantity / candidateQuantity
+	return math.abs(net - expected) <= quantity * CROSS_SOURCE_NET_TOLERANCE_PER_ITEM + 1e-7
+end
+
+local function MatchTSMCandidates(candidates, sales)
+	local duplicates, used = { count = 0 }, {}
+	local existing = {}
+	for index, sale in ipairs(type(sales) == "table" and sales or {}) do
+		local itemID, quantity, net, at = SalePart(sale)
+		if itemID and sale.source ~= "tsm" then
+			existing[#existing + 1] = { index = index, itemID = itemID, quantity = quantity, net = net, time = at }
+		end
+	end
+	table.sort(existing, function(a, b)
+		if a.time == b.time then return a.index < b.index end
+		return a.time < b.time
+	end)
+	for _, candidate in ipairs(SortedCandidates(candidates)) do
+		local itemID, targetQuantity, targetNet, at = SalePart(candidate)
+		if itemID then
+			local states = { [0] = { net = 0, parts = {} } }
+			for _, sale in ipairs(existing) do
+				if not used[sale.index] and sale.itemID == itemID and sale.quantity <= targetQuantity
+					and math.abs(sale.time - at) <= CROSS_SOURCE_TIME_WINDOW then
+					local previous = states
+					local nextStates = {}
+					for quantity, state in pairs(previous) do nextStates[quantity] = state end
+					for quantity, state in pairs(previous) do
+						local combinedQuantity = quantity + sale.quantity
+						if combinedQuantity <= targetQuantity then
+							local combinedNet = state.net + sale.net
+							local old = nextStates[combinedQuantity]
+							local score = math.abs(combinedNet - targetNet * combinedQuantity / targetQuantity)
+							local oldScore = old and math.abs(old.net - targetNet * combinedQuantity / targetQuantity) or nil
+							if not old or score < oldScore then
+								local parts = {}
+								for _, index in ipairs(state.parts) do parts[#parts + 1] = index end
+								parts[#parts + 1] = sale.index
+								nextStates[combinedQuantity] = { net = combinedNet, parts = parts }
+							end
+						end
+					end
+					states = nextStates
+				end
+			end
+			local matched = states[targetQuantity]
+			if matched and math.abs(matched.net - targetNet)
+				<= targetQuantity * CROSS_SOURCE_NET_TOLERANCE_PER_ITEM + 1e-7 then
+				duplicates[candidate.dedupeKey] = true
+				duplicates.count = duplicates.count + 1
+				for _, index in ipairs(matched.parts) do used[index] = true end
+			end
+		end
+	end
+	return duplicates
+end
+
+local function MatchJournalatorCandidates(candidates, sales)
+	local duplicates, aggregates = { count = 0 }, {}
+	for _, sale in ipairs(type(sales) == "table" and sales or {}) do
+		local itemID, quantity, net, at = SalePart(sale)
+		if itemID and sale.source == "tsm" then
+			aggregates[#aggregates + 1] = { sale = sale, itemID = itemID, quantity = quantity,
+				net = net, time = at, usedQuantity = 0 }
+		end
+	end
+	for _, candidate in ipairs(SortedCandidates(candidates)) do
+		local itemID, quantity, net, at = SalePart(candidate)
+		local best, bestDelta
+		if itemID then
+			for _, aggregate in ipairs(aggregates) do
+				local delta = math.abs(aggregate.time - at)
+				if aggregate.itemID == itemID and delta <= CROSS_SOURCE_TIME_WINDOW
+					and aggregate.usedQuantity + quantity <= aggregate.quantity
+					and NearCandidateNet(net, quantity, aggregate.net, aggregate.quantity) then
+					if not best or delta < bestDelta or (delta == bestDelta
+						and tostring(aggregate.sale.id) < tostring(best.sale.id)) then
+						best, bestDelta = aggregate, delta
+					end
+				end
+			end
+		end
+		if best then
+			best.usedQuantity = best.usedQuantity + quantity
+			duplicates[candidate.dedupeKey] = true
+			duplicates.count = duplicates.count + 1
+		end
+	end
+	return duplicates
+end
+
+-- 两个方向都只读既有流水并返回本次候选的去重集合，绝不改写已入账成交。
+function Business.CrossSourceDuplicates(candidates, sales, incomingSource)
+	if incomingSource == "tsm" then return MatchTSMCandidates(candidates, sales) end
+	return MatchJournalatorCandidates(candidates, sales)
+end
+
 function Business.MapSellerInvoices(invoices, existing, context)
 	context = type(context) == "table" and context or {}
 	existing = type(existing) == "table" and existing or {}
@@ -361,7 +548,7 @@ function Business.MapSellerInvoices(invoices, existing, context)
 					tostring(quantity), tostring(gross), tostring(fee),
 					invoice.deposit ~= nil and tostring(deposit) or "unknown" }, ":")
 				local candidate = { operationID = key, dedupeKey = key, itemID = itemID, quantity = quantity,
-					gross = gross, fee = fee, feeSource = "journalator_consignment", ah = actualAH,
+					gross = gross, fee = fee, net = gross - fee, feeSource = "journalator_consignment", ah = actualAH,
 					source = "journalator", time = at, timeSource = "mail_processed", deposit = deposit,
 					note = "Journalator 卖家邮件；押金未计入",
 					evidence = { type = "journalator_seller_invoice", itemIDSource = itemIDSource } }
@@ -388,10 +575,10 @@ local function ReadSellerInvoices()
 	return nil, "invoices_unavailable"
 end
 
-function ns.ImportJournalatorSales()
+function ns.ImportJournalatorSales(trigger)
 	local invoices, source = ReadSellerInvoices()
-	if not invoices then return { ok = false, reason = source, added = 0, duplicates = 0, skipped = 0 } end
-	if #invoices == 0 then return { ok = false, reason = "no_records", added = 0, duplicates = 0, skipped = 0 } end
+	if not invoices then return { ok = false, reason = source, added = 0, duplicates = 0, skipped = 0, crossSourceDuplicates = 0 } end
+	if #invoices == 0 then return { ok = false, reason = "no_records", added = 0, duplicates = 0, skipped = 0, crossSourceDuplicates = 0 } end
 	local char = ns.GetBusinessChar()
 	local identity = char.identity
 	local journalator = rawget(_G, "Journalator")
@@ -401,18 +588,252 @@ function ns.ImportJournalatorSales()
 		context.realm = Trim(current.realm)
 	end
 	local mapped = Business.MapSellerInvoices(invoices, char.imported, context)
+	local cross = Business.CrossSourceDuplicates(mapped.candidates, char.sales, "journalator")
 	local added, failed = 0, 0
 	for _, candidate in ipairs(mapped.candidates) do
-		local result = Business.CommitSale(char, ns.GetInventoryChar(), candidate)
-		if result.ok then added = added + 1
+		if cross[candidate.dedupeKey] then
+			mapped.duplicates = mapped.duplicates + 1
 		else
-			failed = failed + 1
-			mapped.skipped[#mapped.skipped + 1] = { reason = result.reason, itemID = candidate.itemID }
+			candidate.evidence.trigger = trigger or "manual_button"
+			local result = Business.CommitSale(char, ns.GetInventoryChar(), candidate)
+			if result.ok then added = added + 1
+			else
+				failed = failed + 1
+				mapped.skipped[#mapped.skipped + 1] = { reason = result.reason, itemID = candidate.itemID }
+			end
 		end
 	end
 	return { ok = true, source = source, scanned = mapped.total, added = added,
-		duplicates = mapped.duplicates, ignored = mapped.ignored, skipped = #mapped.skipped,
+		duplicates = mapped.duplicates, crossSourceDuplicates = cross.count,
+		ignored = mapped.ignored, skipped = #mapped.skipped,
 		failed = failed, skippedReasons = mapped.skipped }
+end
+
+-- ============================ TSM Auction 只读同步 ============================
+local TSM_COLUMNS = { "itemString", "stackSize", "quantity", "price", "otherPlayer", "player", "time", "source" }
+local TSM_HEADER = table.concat(TSM_COLUMNS, ",")
+
+local function SplitCSVLine(line)
+	local fields, position = {}, 1
+	while true do
+		local nextPosition = line:find(",", position, true)
+		if not nextPosition then
+			fields[#fields + 1] = line:sub(position)
+			break
+		end
+		fields[#fields + 1] = line:sub(position, nextPosition - 1)
+		position = nextPosition + 1
+	end
+	return fields
+end
+
+function Business.ParseTSMCSV(csv)
+	if type(csv) ~= "string" then return nil, "invalid_csv" end
+	local out = { records = {}, skipped = {}, total = 0, ignored = 0 }
+	local normalized = csv:gsub("\r\n", "\n"):gsub("\r", "\n")
+	for line in (normalized .. "\n"):gmatch("(.-)\n") do
+		if Trim(line) ~= "" then
+			local fields = SplitCSVLine(line)
+			local record = {}
+			for index, column in ipairs(TSM_COLUMNS) do record[column] = fields[index] end
+			if table.concat(fields, ",") == TSM_HEADER then
+				-- 表头是格式证据，不是交易记录。
+			elseif #fields ~= #TSM_COLUMNS then
+				out.total = out.total + 1
+				out.skipped[#out.skipped + 1] = { line = out.total, reason = "invalid_columns" }
+			else
+				out.total = out.total + 1
+				record.line = out.total
+				out.records[#out.records + 1] = record
+			end
+		end
+	end
+	return out
+end
+
+local function CSVPositiveInteger(value, maximum)
+	local text = Trim(value)
+	if not text:match("^%d+$") then return nil end
+	local number = Finite(text)
+	return number and Integer(number) and number > 0 and number <= maximum and number or nil
+end
+
+function Business.MapTSMSales(csv, existing, context)
+	context = type(context) == "table" and context or {}
+	existing = type(existing) == "table" and existing or {}
+	local parsed, reason = Business.ParseTSMCSV(csv)
+	local out = { candidates = {}, duplicates = 0, crossSourceDuplicates = 0, skipped = {}, ignored = 0,
+		total = 0, reason = reason }
+	if not parsed then return out end
+	out.total, out.ignored = parsed.total, parsed.ignored
+	for _, skipped in ipairs(parsed.skipped) do out.skipped[#out.skipped + 1] = skipped end
+	local seen = {}
+	for _, record in ipairs(parsed.records) do
+		local itemString = Trim(record.itemString)
+		local source = Trim(record.source)
+		local player = Trim(record.player)
+		local otherPlayer = Trim(record.otherPlayer)
+		local idText = itemString:match("^i:(%d+):") or itemString:match("^i:(%d+)$")
+		local itemID = idText and Inventory.ParseItemID(idText) or nil
+		local stackSize = CSVPositiveInteger(record.stackSize, 1e12)
+		local quantity = CSVPositiveInteger(record.quantity, 1e12)
+		local price = CSVPositiveInteger(record.price, MAX_MONEY)
+		local at = CSVPositiveInteger(record.time, MAX_MONEY)
+		local ah = FactionAH(context.ah)
+		local feeRate = ConfiguredFeeRate(context.feeRate)
+		local why
+		if source ~= "Auction" then why = "non_auction"
+		elseif not context.character or player == "" or NormalizeName(player) ~= NormalizeName(context.character) then why = "other_character"
+		elseif not itemID then why = "invalid_item"
+		elseif not stackSize then why = "invalid_stack_size"
+		elseif not quantity then why = "invalid_quantity"
+		elseif not price then why = "invalid_price"
+		elseif not at then why = "invalid_time"
+		elseif not ah then why = "ah_unverifiable"
+		elseif not feeRate then why = "invalid_fee_rate"
+		else
+			local net = price * quantity
+			local gross, fee, exact = Business.InferTSMGross(net, feeRate)
+			if not Finite(net) or not Integer(net) or net <= 0 or net > MAX_MONEY or not gross then
+				why = "invalid_net"
+			else
+				local key = table.concat({ "tsm", Trim(context.character), Trim(context.realm), tostring(at),
+					tostring(itemID), tostring(quantity), tostring(price), tostring(stackSize),
+					otherPlayer ~= "" and otherPlayer or "unknown" }, ":")
+				if #key > 128 then
+					why = "invalid_import_key"
+				elseif existing[key] or seen[key] then
+					out.duplicates = out.duplicates + 1
+				else
+					seen[key] = true
+					out.candidates[#out.candidates + 1] = {
+						operationID = key, dedupeKey = key, itemID = itemID, quantity = quantity,
+						gross = gross, fee = fee, net = net, feeRate = feeRate,
+						feeSource = "tsm_inferred", feeEstimated = true, tsmUnitNet = price,
+						ah = ah, ahSource = "character_faction", ahInferred = true,
+						source = "tsm", time = at, timeSource = "tsm_transaction",
+						note = "TSM Auction；手续费按费率反解，押金/上架费未计；AH按角色阵营推断",
+						evidence = { type = "tsm_csv_sale", itemString = itemString, stackSize = stackSize,
+							otherPlayer = otherPlayer ~= "" and otherPlayer or nil, source = source,
+							realm = Trim(context.realm), feeRate = feeRate, feeFormulaExact = exact },
+					}
+				end
+			end
+		end
+		if why then
+			if why == "non_auction" then out.ignored = out.ignored + 1 end
+			out.skipped[#out.skipped + 1] = { line = record.line, reason = why, itemID = itemID }
+		end
+	end
+	return out
+end
+
+local function SafeRealm(fn)
+	if type(fn) ~= "function" then return nil end
+	local ok, value = pcall(fn)
+	return ok and type(value) == "string" and Trim(value) ~= "" and Trim(value) or nil
+end
+
+local function TSMRealmCandidates()
+	local out, seen = {}, {}
+	local function add(realm)
+		if realm and not seen[realm] then seen[realm] = true; out[#out + 1] = realm end
+	end
+	local inventoryChar = ns.PeekInventoryChar and ns.PeekInventoryChar() or nil
+	if type(inventoryChar) == "table" and type(inventoryChar.identity) == "table" then
+		add(type(inventoryChar.identity.realm) == "string" and Trim(inventoryChar.identity.realm) or nil)
+	end
+	add(SafeRealm(rawget(_G, "GetRealmName")))
+	add(SafeRealm(rawget(_G, "GetNormalizedRealmName")))
+	local journalator = rawget(_G, "Journalator")
+	local current = journalator and journalator.State and journalator.State.Source or nil
+	add(type(current) == "table" and type(current.realm) == "string" and Trim(current.realm) or nil)
+	return out
+end
+
+local function ReadTSMCSV()
+	local db = rawget(_G, "TradeSkillMasterDB")
+	if type(db) ~= "table" then return nil, "not_loaded" end
+	local realms = TSMRealmCandidates()
+	if #realms == 0 then return nil, "realm_unverifiable" end
+	for _, realm in ipairs(realms) do
+		local csv = db["r@" .. realm .. "@internalData@csvSales"]
+		if csv ~= nil then
+			if type(csv) ~= "string" then return nil, "invalid_csv" end
+			return csv, realm
+		end
+	end
+	return nil, "no_records"
+end
+
+local function CharacterFactionAH()
+	local factionGroup = rawget(_G, "UnitFactionGroup")
+	if type(factionGroup) ~= "function" then return nil end
+	local ok, faction = pcall(factionGroup, "player")
+	return ok and FactionAH(faction) or nil
+end
+
+function ns.ImportTSMSales(trigger)
+	local csv, reason = ReadTSMCSV()
+	if not csv then
+		return { ok = false, reason = reason, scanned = 0, added = 0, duplicates = 0,
+			crossSourceDuplicates = 0, ignored = 0, skipped = 0, failed = 0 }
+	end
+	local peek = ns.PeekInventoryChar and ns.PeekInventoryChar() or nil
+	local identity = type(peek) == "table" and type(peek.identity) == "table" and peek.identity or nil
+	if not identity or type(identity.character) ~= "string" or identity.character == ""
+		or identity.character == "unknown-character" then
+		return { ok = false, reason = "character_unverifiable", scanned = 0, added = 0, duplicates = 0,
+			crossSourceDuplicates = 0, ignored = 0, skipped = 0, failed = 0 }
+	end
+	local char = ns.GetBusinessChar()
+	local context = { character = identity.character, realm = reason, ah = CharacterFactionAH() }
+	local mapped = Business.MapTSMSales(csv, char.imported, context)
+	local cross = Business.CrossSourceDuplicates(mapped.candidates, char.sales, "tsm")
+	local added, failed = 0, 0
+	for _, candidate in ipairs(mapped.candidates) do
+		if cross[candidate.dedupeKey] then
+			mapped.duplicates = mapped.duplicates + 1
+		else
+			candidate.evidence.trigger = trigger or "manual_button"
+			local result = Business.CommitSale(char, ns.GetInventoryChar(), candidate)
+			if result.ok then added = added + 1
+			else
+				failed = failed + 1
+				mapped.skipped[#mapped.skipped + 1] = { reason = result.reason, itemID = candidate.itemID }
+			end
+		end
+	end
+	return { ok = true, source = "csvSales", realm = reason, scanned = mapped.total, added = added,
+		duplicates = mapped.duplicates, crossSourceDuplicates = cross.count,
+		ignored = mapped.ignored, skipped = #mapped.skipped, failed = failed,
+		skippedReasons = mapped.skipped }
+end
+
+-- 自动同步固定先 Journalator 后 TSM；二者都只读，失败只计数，不回滚或改写另一来源。
+function ns.SyncAutomaticSales(trigger)
+	trigger = trigger or "event"
+	local journalator = ns.ImportJournalatorSales(trigger)
+	local tsm = ns.ImportTSMSales(trigger)
+	local result = { ok = true, trigger = trigger, at = Now(), journalator = journalator, tsm = tsm,
+		added = (journalator.added or 0) + (tsm.added or 0),
+		duplicates = (journalator.duplicates or 0) + (tsm.duplicates or 0),
+		skipped = (journalator.skipped or 0) + (tsm.skipped or 0),
+		failed = (journalator.failed or 0) + (tsm.failed or 0) }
+	ns.businessAutoSync = result
+	local text = ("自动同步：Journalator +%d · TSM +%d · 重复 %d · 跳过 %d%s"):format(
+		journalator.added or 0, tsm.added or 0, result.duplicates, result.skipped,
+		result.failed > 0 and (" · 失败 " .. tostring(result.failed)) or "")
+	ns.businessStatus = text
+	if type(ns.SetBusinessStatus) == "function" then
+		ns.SetBusinessStatus(text, result.added > 0 and { 0.3, 0.95, 0.45 } or nil)
+	end
+	local window = ns.window
+	if window and type(window.IsShown) == "function" and window:IsShown()
+		and type(ns.ScheduleRender) == "function" then
+		ns.ScheduleRender(0.2)
+	end
+	return result
 end
 
 -- ============================ 只读实现利润与库存反馈 ============================

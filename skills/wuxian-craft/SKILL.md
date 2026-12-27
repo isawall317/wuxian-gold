@@ -2,7 +2,19 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 自动销售同步（0.19.0，Issue #45，基于 0.18.1）
+
+- **自动来源与触发**：复用 `Inventory.lua` 现有事件框和 `_journalatorSyncTimer`，在 `ADDON_LOADED`（WuxianCraft/Journalator）、`PLAYER_LOGIN`、`PLAYER_ENTERING_WORLD`、`MAIL_INBOX_UPDATE`、`MAIL_CLOSED`、`AUCTION_HOUSE_CLOSED` 后只保留一个 0.5 秒可取消尾随去抖。回调依次同步 Journalator buyer 入库、Journalator seller 成交、TSM Auction 成交，销售固定先 Journalator 后 TSM；手工「记成交」与「导入卖家成交」继续保留，手工导入与自动路径共用映射、`Business.CommitSale`、`business.imported` 去重。
+- **安全与状态**：只读 `Journalator` 和当前 realm 的 `TradeSkillMasterDB`，第三方未加载、无记录、读取失败、角色/realm/阵营不可验证均安全跳过；不写第三方表/文件，不新增轮询、第二个销售计时器、延时重试链、安全链 hook、受保护 API、SavedVariables 字段或自动交易动作。销售页显示 `自动同步：Journalator +N · TSM +M · 重复 D · 跳过 S`；窗口可见才调度一次已有渲染，隐藏时不渲染、不自动打开窗口，今日与复盘下次渲染读取新流水。
+- **TSM CSV 口径**：读取 `TradeSkillMasterDB["r@<realm>@internalData@csvSales"]`，字段为 `itemString,stackSize,quantity,price,otherPlayer,player,time,source`；有/无表头及 CRLF/LF/CR 均可。仅收当前角色、`source="Auction"`、合法 `i:<id>`、正整数 stackSize/quantity/price/time；其他 realm、角色、Vendor/Trade、坏行和非法字段逐条跳过。`price` 是每件净收入，`net=price×quantity`；聚合行的 `quantity` 是总件数，不用 `stackSize` 代替。
+- **推导而非实际收据**：TSM 不提供实际 gross/手续费/faction。按 `WuxianCraftData.feeRate`（缺省 0.05）从 net 反解整数 gross，优先满足 `fee=floor(gross×rate+0.5)`；取整边界无精确解时选误差最小值并强制 `fee=gross-net`，始终保住 TSM 净额。流水标 `source="tsm"`、`feeSource="tsm_inferred"`、`feeEstimated=true`，销售页显示 `TSM*`；AH 只在 `UnitFactionGroup("player")` 为 Horde/Alliance 时记为对应阵营，并标 `ahSource="character_faction"`、`ahInferred=true`，绝不标 actual 或按当前查看 AH 猜测。
+- **双向去重**：来源内使用稳定 `journalator:` / `tsm:` 键；跨来源按同角色、同 itemID、350 秒含边界窗口、总净额每件最多 1 铜容差及精确数量匹配。一个 TSM 五分钟聚合行可匹配多条 Journalator 流水；反向时 TSM 聚合行提供一次性数量容量，Journalator 可部分/全部匹配，不允许同一流水或数量重复挡住其他候选。两方向重复扫描均幂等，只跳过新候选，不改写、删除或把已有 TSM 推导流水升级为 actual。
+- **会计与未计项**：两来源都复用原子 FIFO、未知成本、不可变流水和失败回滚；未知库存成本不当作 0，完整利润仍保持 `nil`。押金/上架费仍不计；Vendor/Trade 不冒充 AH 销售；退款/冲正、跨服/跨阵营历史、无全局唯一交易 ID 导致的合法同键记录折叠仍未解决。推导 AH 是角色阵营证据，不等于实际成交位置证明。
+- **回归与未验证项**：`tests/test_business_auto_sync.py` 20 项真实 Lua 回归覆盖 CSV、推导数学、过滤、FIFO/回滚、聚合数量、双向顺序与容差边界、无点击事件触发、失败安全、状态/今日/复盘更新、可见渲染和静态安全；其余版本/几何测试同步更新。本轮未同步游戏 AddOns，未 load/reload/操作游戏；真实 realm 键、角色阵营、TSM 五分钟聚合、真实 Journalator/TSM 数据下的双来源去重、持久化、1010×546 布局及完整重启仍需 coordinator/玩家只读验收。完整字段与验证清单见 [docs/business-ledger.md](../../docs/business-ledger.md)。
+
 ## 渲染性能修复（0.18.1，Issue #43，基于 0.18.0）
+
+
 
 - **单次刷新只建一轮报告**：`ns.Render` 创建仅在本次调用内存活的本地报告上下文。`today/produce/review` 的全局状态栏与页面共享一次 `ns.GetBusinessReadOnlyReport()` / `ns.GetInventoryReadOnlyReport()`；`inventory/business` 阶段状态栏复用页面原 getter 的同一份报告。`SetMode`、`Render(true)`、版本重建各只执行一轮；下一次 Render 必定重建，不保存跨事件快照、不新增 SavedVariables。
 - **库存目标按配方索引**：完整库存报告只扫描 `WuxianCraftData.rows` 一次，建立“解析后的原料 ID → 相关配方”关系，每个配方材料只解析一次，不再由 28 个关注原料各自全表扫描 2301 条配方。索引仍按原料原始键查价格、按原顺序累加其他材料成本；目标买价、保本价、保守净值、可做次数、跳过数、产业链、未知 `nil`/`—` 与 FIFO 口径不变。
@@ -276,7 +288,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.18.0（`WINDOW_VER="0.18.0"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.18.0"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和新Lua文件要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.19.0（`WINDOW_VER="0.19.0"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.19.0"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
