@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.20.0：原料库存、采购/制作 FIFO 与经营销售联动
+-- 无限千金（WuxianCraft）0.21.0：备料页决策清单、渐进披露与原料 FIFO 台账
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator/TSM 是可选只读来源：登录/邮箱等事件经同一个去抖计时器自动同步；手工入口保留。
@@ -1098,24 +1098,213 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.20.0"
+local UI_VER = "0.21.0"
 local INV_COL = {
-	{ key = "name", title = "关注原料", x = 14, w = 140 },
-	{ key = "physical", title = "实盘(背/银/材/账)", x = 160, w = 132, align = "RIGHT" },
-	{ key = "ledger", title = "台账", x = 296, w = 56, align = "RIGHT" },
-	{ key = "average", title = "加权均价", x = 358, w = 80, align = "RIGHT" },
-	{ key = "holding", title = "持仓成本", x = 444, w = 100, align = "RIGHT" },
-	{ key = "current", title = "当前价·源", x = 550, w = 90, align = "RIGHT" },
-	{ key = "value", title = "保守估值/浮盈", x = 646, w = 102, align = "RIGHT" },
-	{ key = "target", title = "目标买价", x = 752, w = 100, align = "RIGHT" },
-	{ key = "craft", title = "可做", x = 858, w = 44, align = "RIGHT" },
-	{ key = "status", title = "状态", x = 908, w = 88 },
+	{ key = "name", title = "原料", x = 14, w = 196 },
+	{ key = "physical", title = "实盘/台账", x = 218, w = 118, align = "RIGHT" },
+	{ key = "status", title = "状态", x = 344, w = 118 },
+	{ key = "price", title = "当前价→目标买价", x = 470, w = 236, align = "RIGHT" },
+	{ key = "craft", title = "可做(次)", x = 714, w = 60, align = "RIGHT", compactHide = true },
+	{ key = "holding", title = "持仓成本", x = 782, w = 214, align = "RIGHT", compactHide = true },
 }
-local INV_ROWS = 15
+INV_COL[4].compactHide = true
+local INV_ROWS = 12
+local TABLE_WIDTH, COMPACT_WIDTH = 994, 690
 
 local function Money(value)
 	if value == nil then return "—" end
 	return ns.MoneyStr and ns.MoneyStr(value) or tostring(value)
+end
+
+-- 决策清单只派生展示模型；报告、FIFO、价格与未知值口径仍由上方原实现唯一维护。
+local function CellMoney(value)
+	value = FiniteNumber(value)
+	if value == nil then return "—" end
+	local gold = value / 10000
+	if math.abs(gold) >= 1e8 then return ("%.1f亿金"):format(gold / 1e8) end
+	if math.abs(gold) >= 1e4 then return ("%.1f万金"):format(gold / 1e4) end
+	return Money(value)
+end
+
+local function CellQuantity(value)
+	value = FiniteNumber(value)
+	if value == nil then return "—" end
+	if math.abs(value) >= 1e8 then return ("%.1f亿"):format(value / 1e8) end
+	if math.abs(value) >= 1e4 then return ("%.1f万"):format(value / 1e4) end
+	return tostring(value)
+end
+
+function Inventory.IsStockTodo(row)
+	return type(row) == "table" and (row.physical == nil or row.difference == nil or row.difference ~= 0)
+end
+
+function Inventory.IsBuy(row)
+	return type(row) == "table" and row.status == "可买/偏低"
+end
+
+function Inventory.IsCostUnknown(row)
+	return type(row) == "table" and (row.costComplete ~= true or row.holdingCost == nil
+		or (FiniteNumber(row.unknownCostQuantity) or 0) > 0)
+end
+
+local function IsPriceUnknown(row)
+	return row.currentPrice == nil or row.target == nil
+end
+
+local function PriceSpace(row)
+	local current, target = FiniteNumber(row.currentPrice), FiniteNumber(row.target)
+	if current == nil or target == nil or target <= 0 then return nil, nil end
+	if current <= target then return (target - current) / target * 100, "buy" end
+	return (current - target) / target * 100, "high"
+end
+Inventory.PriceSpace = PriceSpace
+
+function Inventory.RowConclusion(row)
+	row = type(row) == "table" and row or {}
+	if row.physical == nil or row.difference == nil then
+		return { text = "待核对 · 实盘未观测", tone = "warning" }
+	end
+	if row.difference ~= 0 then
+		return { text = ("待核对 · 差异 %+d"):format(row.difference), tone = "warning" }
+	end
+	if Inventory.IsCostUnknown(row) then
+		return { text = "成本未知 · 不按 0 计", tone = "warning" }
+	end
+	if IsPriceUnknown(row) then return { text = "缺价 · 当前价或目标未知", tone = "warning" } end
+	local pct, direction = PriceSpace(row)
+	if Inventory.IsBuy(row) then
+		return { text = pct and pct > 0.05 and ("可买 · 当前价低于目标 %.0f%%"):format(pct)
+			or "可买 · 当前价不高于目标", tone = "good" }
+	end
+	return { text = pct and direction == "high" and ("不建议追价 · 当前价高于目标 %.0f%%"):format(pct)
+		or "不建议追价 · 目标空间未知", tone = "critical" }
+end
+
+function Inventory.DecisionCells(row)
+	local cells = { name = (row.pinned and "★" or "") .. tostring(row.name or ("物品 #" .. tostring(row.itemID))) }
+	local physical, ledger = CellQuantity(row.physical), CellQuantity(row.ledger)
+	if row.physical == nil then cells.physical = physical .. "/" .. ledger .. " 未盘"
+	elseif row.difference == 0 then cells.physical = physical .. "/" .. ledger .. " 平"
+	else cells.physical = physical .. "/" .. ledger .. " " .. ("%+d"):format(FiniteNumber(row.difference) or 0) end
+	if Inventory.IsStockTodo(row) then cells.status = "●待核对"
+	elseif Inventory.IsCostUnknown(row) then cells.status = "●成本未知"
+	elseif IsPriceUnknown(row) then cells.status = "●缺价"
+	elseif Inventory.IsBuy(row) then cells.status = "●可买"
+	else cells.status = "●观望" end
+	local pct, direction = PriceSpace(row)
+	cells.spacePct, cells.spaceDirection = pct, direction
+	cells.price = CellMoney(row.currentPrice) .. " → " .. CellMoney(row.target)
+	if pct then cells.price = cells.price .. (direction == "buy" and (" ▲%.0f%%"):format(pct) or (" 高%.0f%%"):format(pct)) end
+	cells.craft = row.craftCount == nil and "—" or (CellQuantity(row.craftCount) .. " 次")
+	cells.holding = row.holdingCost == nil and "未知" or (CellMoney(row.holdingCost)
+		.. ((row.costComplete ~= true or (FiniteNumber(row.unknownCostQuantity) or 0) > 0) and " *" or ""))
+	return cells
+end
+
+local function AttentionRank(row)
+	if Inventory.IsStockTodo(row) then return 1 end
+	if Inventory.IsBuy(row) then return 2 end
+	if Inventory.IsCostUnknown(row) or IsPriceUnknown(row) then return 3 end
+	return 4
+end
+
+local SORT_KEYS = { name = true, physical = true, status = true, price = true, craft = true, holding = true }
+local function SortValue(row, key)
+	if key == "name" then return tostring(row.name or ""), nil end
+	if key == "physical" then return FiniteNumber(row.physical), FiniteNumber(row.ledger) end
+	if key == "status" then return AttentionRank(row), tostring(row.status or "") end
+	if key == "price" then return FiniteNumber(row.currentPrice), FiniteNumber(row.target) end
+	if key == "craft" then return FiniteNumber(row.craftCount), nil end
+	if key == "holding" then return FiniteNumber(row.holdingCost), FiniteNumber(row.knownCost) end
+end
+
+local function CompareSorted(a, b, key, desc)
+	local av, bv = SortValue(a.row, key), SortValue(b.row, key)
+	if av == nil and bv ~= nil then return false end
+	if av ~= nil and bv == nil then return true end
+	if av ~= nil and av ~= bv then
+		if desc then return av > bv else return av < bv end
+	end
+	local a2, b2 = select(2, SortValue(a.row, key)), select(2, SortValue(b.row, key))
+	if a2 == nil and b2 ~= nil then return false end
+	if a2 ~= nil and b2 == nil then return true end
+	if a2 ~= nil and a2 ~= b2 then
+		if desc then return a2 > b2 else return a2 < b2 end
+	end
+	return a.index < b.index
+end
+
+function Inventory.DecisionView(report, view, perPage)
+	report, view = type(report) == "table" and report or {}, type(view) == "table" and view or {}
+	local source = type(report.items) == "table" and report.items or {}
+	local filter = view.filter or "all"
+	if filter ~= "all" and filter ~= "todo" and filter ~= "buy" and filter ~= "unknown" then filter = "all" end
+	local sort = view.sort or "attention"
+	if sort ~= "attention" and not SORT_KEYS[sort] then sort = "attention" end
+	local counts = { all = #source, todo = 0, buy = 0, unknown = 0 }
+	local rows = {}
+	for index, row in ipairs(source) do
+		local todo, buy, unknown = Inventory.IsStockTodo(row), Inventory.IsBuy(row), Inventory.IsCostUnknown(row)
+		if todo then counts.todo = counts.todo + 1 end
+		if buy then counts.buy = counts.buy + 1 end
+		if unknown then counts.unknown = counts.unknown + 1 end
+		if filter == "all" or (filter == "todo" and todo) or (filter == "buy" and buy)
+			or (filter == "unknown" and unknown) then rows[#rows + 1] = { row = row, index = index } end
+	end
+	if sort == "attention" then
+		table.sort(rows, function(a, b)
+			local ap, bp = a.row.pinned == true, b.row.pinned == true
+			if ap ~= bp then return ap end
+			local ar, br = AttentionRank(a.row), AttentionRank(b.row)
+			if ar ~= br then return ar < br end
+			return a.index < b.index
+		end)
+	else
+		table.sort(rows, function(a, b) return CompareSorted(a, b, sort, view.desc == true) end)
+	end
+	local resultRows = {}
+	for _, entry in ipairs(rows) do resultRows[#resultRows + 1] = entry.row end
+	perPage = math.max(1, math.floor(FiniteNumber(perPage) or INV_ROWS))
+	local pages = math.max(1, math.ceil(#resultRows / perPage))
+	local page = math.max(1, math.min(pages, math.floor(FiniteNumber(view.page) or 1)))
+	local selected = Inventory.ParseItemID(view.selected)
+	local found = false
+	for _, row in ipairs(resultRows) do if row.itemID == selected then found = true; break end end
+	if not found then selected = resultRows[1] and resultRows[1].itemID or nil end
+	return { rows = resultRows, counts = counts, page = page, pages = pages, selected = selected,
+		filter = filter, sort = sort, perPage = perPage }
+end
+
+local function CoverageText(health)
+	return health.costCoveragePct ~= nil and ("%.1f%%"):format(health.costCoveragePct) or "—"
+end
+
+function Inventory.PageConclusion(report, health)
+	local items = type(report.items) == "table" and report.items or {}
+	if health.total == 0 then
+		return { title = "尚无关注原料", detail = "用添加原料输入框，或「更多 → 填入光标物品」添加", tone = "net", kind = "empty" }
+	end
+	if health.stockTodos > 0 then
+		local first = "首个待核对项"
+		for _, row in ipairs(items) do if Inventory.IsStockTodo(row) then first = "首个：" .. tostring(row.name or row.itemID); break end end
+		return { title = ("库存健康 · 建议先核对 %d 种实盘"):format(health.stockTodos),
+			detail = ("已知占用 %s · 成本覆盖 %s · %s"):format(Money(health.knownCost), CoverageText(health), first),
+			tone = "warning", kind = "todo" }
+	end
+	if health.incomplete or health.valueIncomplete or health.completeItems < health.total
+		or (health.costCoveragePct ~= nil and health.costCoveragePct < 100 - 1e-9) then
+		return { title = "库存健康 · 成本未完整", detail = "已知占用/估值不代表完整；未知成本不按 0，浮盈保持 —",
+			tone = "warning", kind = "incomplete" }
+	end
+	local buys = 0
+	for _, row in ipairs(items) do if Inventory.IsBuy(row) then buys = buys + 1 end end
+	if buys > 0 then
+		return { title = ("库存健康 · %d 种低于目标买价"):format(buys),
+			detail = "可补料前仍先核对实盘与成本；本页不会自动购买", tone = "good", kind = "buy" }
+	end
+	return { title = "实盘与台账一致 · 暂无待核对",
+		detail = ("已知占用 %s · 成本覆盖 %s"):format(Money(health.knownCost), CoverageText(health)),
+		tone = "good", kind = "healthy" }
 end
 
 local function Fit(fs, text, maxWidth)
@@ -1146,7 +1335,7 @@ local function SetStatus(text, color)
 	ns.inventoryStatus = text
 	if not w or not w.inventoryStatus then return end
 	local c = color or { 0.82, 0.82, 0.82 }
-	w.inventoryStatus:SetText(Fit(w.inventoryStatus, text or "", 610))
+	w.inventoryStatus:SetText(Fit(w.inventoryStatus, text or "", 982))
 	w.inventoryStatus:SetTextColor(c[1], c[2], c[3])
 end
 
@@ -1236,64 +1425,56 @@ local function FillInventoryRow(row, e)
 		fs:ClearAllPoints()
 		fs:SetPoint("LEFT", row, "LEFT", column.x - 8, 0)
 		fs:SetWidth(column.w)
+		fs:SetJustifyH(column.align or "LEFT")
 		fs:SetText(Fit(fs, text, column.w))
 		local c = color or { 0.86, 0.86, 0.86 }
 		fs:SetTextColor(c[1], c[2], c[3])
 	end
+	local cells = Inventory.DecisionCells(e)
 	local nameColor = e.quality == 2 and { 0.12, 1, 0 } or { 1, 1, 1 }
-	put("name", (e.pinned and "★ " or "") .. e.name, nameColor)
-	put("physical", e.physical == nil and ComponentText(e.components, false) or
-		(tostring(e.physical) .. " " .. ComponentText(e.components, true)), e.physical == nil and { 1, 0.75, 0.3 } or nil)
-	put("ledger", tostring(e.ledger))
-	put("average", e.weightedAverage == nil and "—" or Money(e.weightedAverage) .. (e.costComplete and "" or "*"))
-	put("holding", e.holdingCost == nil and "未知" or Money(e.holdingCost), e.holdingCost == nil and { 1, 0.55, 0.4 } or nil)
-	put("current", Money(e.currentPrice) .. "·" .. (e.currentPriceSource or "缺价"),
-		e.currentPrice == nil and { 1, 0.55, 0.4 } or nil)
-	local profit = e.valuation.profit
-	put("value", Money(e.valuation.conservativeValue) .. "/" .. Money(profit),
-		profit == nil and { 0.75, 0.75, 0.75 } or (profit >= 0 and { 0.3, 0.95, 0.45 } or { 0.95, 0.4, 0.4 }))
-	put("target", Money(e.target) .. (e.targetSource == "craft" and "·成品" or e.targetSource == "resale" and "·转卖" or ""))
-	put("craft", e.craftCount == nil and "—" or tostring(e.craftCount))
-	local statusColor = e.status == "可买/偏低" and { 0.3, 0.95, 0.45 }
-		or e.status == "不建议追价" and { 0.95, 0.4, 0.4 } or { 1, 0.75, 0.3 }
-	put("status", e.status, statusColor)
+	local statusColor = cells.status == "●可买" and { 0.3, 0.95, 0.45 }
+		or cells.status == "●观望" and { 0.95, 0.55, 0.4 } or { 1, 0.75, 0.3 }
+	put("name", cells.name, nameColor)
+	put("physical", cells.physical, e.physical == nil and { 1, 0.75, 0.3 }
+		or e.difference ~= 0 and { 1, 0.65, 0.3 } or { 0.72, 0.82, 0.72 })
+	put("status", cells.status, statusColor)
+	put("price", cells.price, cells.spaceDirection == "buy" and { 0.3, 0.95, 0.45 }
+		or cells.spaceDirection == "high" and { 0.95, 0.55, 0.4 } or { 1, 0.75, 0.3 })
+	put("craft", cells.craft, Inventory.IsBuy(e) and { 0.3, 0.95, 0.45 } or nil)
+	put("holding", cells.holding, e.holdingCost == nil and { 1, 0.55, 0.4 } or nil)
+end
+
+local function NeedsInventoryUI(w)
+	return not w.inventoryFrame or w._inventoryVer ~= UI_VER
+		or (ns.DashboardUI ~= nil and w.inventoryFrame._dashboardComponents ~= true)
 end
 
 function ns.MakeInventoryUI(w)
 	if not w then return end
-	if w.inventoryFrame and w._inventoryVer == UI_VER then return end
+	if not NeedsInventoryUI(w) then return end
 	if w.inventoryFrame and w.inventoryFrame.Hide then w.inventoryFrame:Hide() end
 	local f = CreateFrame("Frame", nil, w)
 	f:SetAllPoints(w)
 	f:Hide()
 	w.inventoryFrame, w._inventoryVer = f, UI_VER
+	f._dashboardComponents = ns.DashboardUI ~= nil
+	w.inventoryInputs, f.rows, f.headers, f.chips = {}, {}, {}, {}
+	f.compact = false
 
-	local function Label(text, x, y, width)
-		local fs = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		fs:SetPoint("TOPLEFT", f, "TOPLEFT", x, y)
+	local function Label(parent, text, x, y, width)
+		local fs = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		fs:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
 		fs:SetWidth(width)
 		fs:SetJustifyH("LEFT")
+		fs:SetWordWrap(false)
 		fs:SetTextColor(0.82, 0.82, 0.82)
 		fs:SetText(Fit(fs, text, width))
 		return fs
 	end
-	local function Input(key, x, y, width)
-		local box = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
-		box:SetSize(width, 20)
-		box:SetPoint("TOPLEFT", f, "TOPLEFT", x, y)
-		box:SetAutoFocus(false)
-		box:SetJustifyH("LEFT")
-		if box.SetMaxLetters then box:SetMaxLetters(96) end
-		box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
-		box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-		box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-		w.inventoryInputs[key] = box
-		return box
-	end
-	local function Button(text, x, y, width, onClick, tooltip)
-		local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-		b:SetSize(width, 20)
-		b:SetPoint("TOPLEFT", f, "TOPLEFT", x, y)
+	local function Button(parent, text, x, y, width, onClick, tooltip, height)
+		local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+		b:SetSize(width, height or 22)
+		b:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
 		b:SetText(text)
 		b:SetScript("OnClick", onClick)
 		if tooltip then
@@ -1306,46 +1487,163 @@ function ns.MakeInventoryUI(w)
 		end
 		return b
 	end
-
-	w.inventoryInputs = {}
-	-- 两条操作带与独立状态带：控件位置沿用，视觉层级和纵向留白与制造页一致。
-	for _, y in ipairs({ -56, -84 }) do
+	local function Band(y, height)
 		local band = f:CreateTexture(nil, "BACKGROUND")
 		band:SetPoint("TOPLEFT", f, "TOPLEFT", 8, y)
-		band:SetSize(994, 27)
+		band:SetSize(994, height)
 		band:SetColorTexture(1, 1, 1, 0.025)
 	end
-	local statusRule = f:CreateTexture(nil, "BACKGROUND")
-	statusRule:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -110)
-	statusRule:SetSize(982, 1)
-	statusRule:SetColorTexture(1, 1, 1, 0.08)
-	Label("物品ID/链接", 14, -62, 86)
-	Input("watch", 100, -59, 120)
-	w.inventoryCursorButton = Button("填入光标物品", 226, -59, 100, function()
-		FillWatchFromCursor(w.inventoryInputs.watch)
-	end, "手动拿起背包物品后点此，只读取物品ID，不会使用/移动物品，也不会清空光标或写入库存")
-	Button("添加", 328, -59, 50, function()
+
+	-- Inventory 在 Workflow 前加载；正式路径延后到 DashboardUI 可用后构建。
+	-- 仅加载主文件与库存模块的离线/兼容入口使用同接口的轻量组件。
+	local function FallbackConclusion(parent, x, y, width)
+		local c = CreateFrame("Frame", nil, parent)
+		c:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y); c:SetSize(width, 34); c.dashboard = true
+		c.title = Label(c, "—", 12, -3, width - 20)
+		c.detail = Label(c, "—", 12, -18, width - 20)
+		function c:Render(model) Fit(self.title, model.title or "—", width - 20); Fit(self.detail, model.detail or "—", width - 20) end
+		return c
+	end
+	local function FallbackMetric(parent, x, y, width, height)
+		local m = CreateFrame("Frame", nil, parent)
+		m:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y); m:SetSize(width, height); m.dashboard = true
+		m.title = Label(m, "—", 10, -5, width - 18)
+		m.value = Label(m, "—", 10, -20, width - 18)
+		m.sub = Label(m, "—", 10, -39, width - 18)
+		function m:Render(model)
+			Fit(self.title, model.title or "—", width - 18); Fit(self.value, model.value or "—", width - 18)
+			Fit(self.sub, model.sub or "—", width - 18)
+		end
+		return m
+	end
+	local conclusionFactory = ns.DashboardUI and ns.DashboardUI.Conclusion or FallbackConclusion
+	local metricFactory = ns.DashboardUI and ns.DashboardUI.Metric or FallbackMetric
+	f.conclusion = conclusionFactory(f, 16, -56, 840)
+	f.reviewNext = Button(f, "核对下一项", 864, -62, 130, function()
+		if f.reviewNext:IsEnabled() then ns.ReviewNextInventory() end
+	end, "按当前排序循环定位下一个待核对原料；只选中并翻页，不搜索、不写账、不打开抽屉")
+	f.kpis = {}
+	for index = 1, 4 do f.kpis[index] = metricFactory(f, 16 + (index - 1) * 246, -96, 238, 50) end
+
+	Band(-152, 26)
+	Label(f, "添加原料", 14, -158, 64)
+	local watch = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+	watch:SetSize(150, 20); watch:SetPoint("TOPLEFT", f, "TOPLEFT", 84, -154)
+	watch:SetAutoFocus(false); watch:SetJustifyH("LEFT")
+	if watch.SetMaxLetters then watch:SetMaxLetters(96) end
+	watch:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+	watch:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+	w.inventoryInputs.watch = watch
+	f.addButton = Button(f, "添加", 240, -154, 54, function()
 		local lot, reason = ns.AddInventoryWatch(w.inventoryInputs.watch:GetText())
 		if lot then
 			ns.inventoryView.selected = lot.itemID
 			w.inventoryInputs.watch:SetText("")
 			SetStatus("已加入关注：" .. tostring(lot.itemID), { 0.3, 0.95, 0.45 })
-		else
-			SetStatus("添加失败：" .. tostring(reason), { 0.95, 0.4, 0.4 })
-		end
+		else SetStatus("添加失败：" .. tostring(reason), { 0.95, 0.4, 0.4 }) end
 		ns.Render()
 	end, "支持数字 ID、物品链接及含 item:ID 的自定义文本；非法输入不写库")
-	Button("移除", 384, -59, 50, function()
+	local chipSpecs = {
+		{ key = "all", title = "全部", x = 302, width = 70 },
+		{ key = "todo", title = "待核对", x = 378, width = 84 },
+		{ key = "buy", title = "可买", x = 468, width = 74 },
+		{ key = "unknown", title = "成本未知", x = 548, width = 104 },
+	}
+	for _, spec in ipairs(chipSpecs) do
+		f.chips[spec.key] = Button(f, spec.title, spec.x, -154, spec.width, function()
+			ns.inventoryView.filter = spec.key
+			ns.inventoryView.page = 1
+			ns.CloseInventoryMenu()
+			ns.Render()
+		end, "只筛选当前只读报告并重置到第一页；不搜索、不建产业链")
+		f.chips[spec.key].fitWidth = spec.width - 6
+	end
+	f.moreButton = Button(f, "更多 ▾", 918, -154, 78, function() ns.ToggleInventoryMenu() end,
+		"低频操作：只读填入光标物品；显式导入 Journalator")
+
+	Band(-180, 26)
+	f.selectionSummary = Label(f, "未选中原料", 14, -186, 350)
+	f.purchaseButton = Button(f, "记采购…", 372, -182, 84, function() ns.OpenInventoryDrawer("purchase") end,
+		"打开右侧抽屉；单价/总价二选一，确认后才调用原手工采购入账")
+	f.stocktakeButton = Button(f, "期初/盘点…", 462, -182, 96, function() ns.OpenInventoryDrawer("stocktake") end,
+		"数量填写当前实盘目标；增加建期初批次，减少按 FIFO；成本可空并标未知")
+	f.pinButton = Button(f, "置顶", 564, -182, 60, function()
+		local ok, reason = ns.ToggleInventoryPin(ns.inventoryView.selected)
+		SetStatus(ok and "已切换置顶" or ("置顶失败：" .. tostring(reason)), ok and nil or { 0.95, 0.4, 0.4 })
+		ns.Render()
+	end, "切换当前选中原料的置顶状态")
+	f.removeButton = Button(f, "移除", 630, -182, 60, function()
 		local ok, reason = ns.RemoveInventoryWatch(ns.inventoryView.selected)
 		SetStatus(ok and "已从关注移除（历史批次保留）" or ("移除失败：" .. tostring(reason)), ok and nil or { 0.95, 0.4, 0.4 })
 		ns.Render()
 	end, "只移除关注，不删除历史批次")
-	Button("置顶", 440, -59, 50, function()
-		local ok, reason = ns.ToggleInventoryPin(ns.inventoryView.selected)
-		SetStatus(ok and "已切换置顶" or ("置顶失败：" .. tostring(reason)), ok and nil or { 0.95, 0.4, 0.4 })
+	f.sortReset = Button(f, "注意力排序", 810, -182, 184, function()
+		ns.inventoryView.sort, ns.inventoryView.desc, ns.inventoryView.page = "attention", false, 1
 		ns.Render()
-	end)
-	Button("导入 Journalator", 496, -59, 130, function()
+	end, "默认顺序：置顶 → 待核对 → 可买 → 成本未知/缺价 → 其他；同级保持报告顺序")
+
+	for _, spec in ipairs(INV_COL) do
+		local header = CreateFrame("Button", nil, f)
+		header:SetSize(spec.w, 18); header:SetPoint("TOPLEFT", f, "TOPLEFT", spec.x, -210)
+		header.spec = spec
+		header.fs = header:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		header.fs:SetPoint("LEFT", header, "LEFT", 0, 0); header.fs:SetWidth(spec.w)
+		header.fs:SetJustifyH(spec.align or "LEFT"); header.fs:SetWordWrap(false)
+		header.fs:SetTextColor(0.8, 0.8, 0.8); Fit(header.fs, spec.title, spec.w)
+		header:SetScript("OnClick", function()
+			local view = ns.inventoryView
+			if view.sort == spec.key then view.desc = not (view.desc == true)
+			else view.sort, view.desc = spec.key, false end
+			view.page = 1
+			ns.Render()
+		end)
+		header:SetScript("OnEnter", function()
+			GameTooltip:SetOwner(header, "ANCHOR_BOTTOM")
+			GameTooltip:AddLine("点击切换升/降序；右侧「回到注意力排序」恢复默认", 0.85, 0.85, 0.85, true)
+			GameTooltip:Show()
+		end)
+		header:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		f.headers[spec.key] = header
+	end
+	for index = 1, INV_ROWS do
+		local row = CreateFrame("Button", nil, f)
+		row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -228 - (index - 1) * 19)
+		row:SetSize(TABLE_WIDTH, 18)
+		row.bg = row:CreateTexture(nil, "BACKGROUND"); row.bg:SetAllPoints()
+		row.bg:SetColorTexture(1, 1, 1, 0.08); row.bg:Hide()
+		row.fs = {}
+		for _, spec in ipairs(INV_COL) do
+			local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			fs:SetPoint("LEFT", row, "LEFT", spec.x - 8, 0); fs:SetWidth(spec.w)
+			fs:SetJustifyH(spec.align or "LEFT"); fs:SetWordWrap(false); fs:SetText("")
+			row.fs[spec.key] = fs
+		end
+		row:SetScript("OnClick", function(self) if self.report then ns.ClickInventoryRow(self, self.report) end end)
+		row:SetScript("OnEnter", function(self) self.bg:Show(); RowTooltip(self) end)
+		row:SetScript("OnLeave", function(self)
+			if self.report and self.report.itemID == ns.inventoryView.selected then self.bg:Show() else self.bg:Hide() end
+			GameTooltip:Hide(); if ns.HideRowCard then ns.HideRowCard() end
+		end)
+		f.rows[index] = row
+	end
+	f.empty = Label(f, "没有符合当前筛选的原料；可切换「全部」或添加关注。", 14, -232, 650)
+	f.empty:SetTextColor(1, 0.75, 0.3); f.empty:Hide()
+	w.inventoryStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	w.inventoryStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -460); w.inventoryStatus:SetWidth(982)
+	w.inventoryStatus:SetJustifyH("LEFT"); w.inventoryStatus:SetWordWrap(false)
+	SetStatus("采购自动同步与制作自动归档已启用；手工台账可用")
+
+	-- 低频菜单只在显式点击时开关；没有 OnUpdate、轮询或光标写动作。
+	f.moreMenu = CreateFrame("Frame", nil, f)
+	f.moreMenu:SetPoint("TOPLEFT", f, "TOPLEFT", 800, -180); f.moreMenu:SetSize(196, 58)
+	f.moreMenu:SetFrameLevel(40)
+	f.moreMenu.bg = f.moreMenu:CreateTexture(nil, "BACKGROUND"); f.moreMenu.bg:SetAllPoints()
+	f.moreMenu.bg:SetColorTexture(0.02, 0.02, 0.03, 0.97)
+	w.inventoryCursorButton = Button(f.moreMenu, "填入光标物品", 6, -6, 184, function()
+		ns.CloseInventoryMenu(); FillWatchFromCursor(w.inventoryInputs.watch)
+	end, "手动拿起背包物品后点此，只读取物品ID，不会使用/移动物品，也不会清空光标或写入库存")
+	f.importButton = Button(f.moreMenu, "导入 Journalator", 6, -32, 184, function()
+		ns.CloseInventoryMenu()
 		local result = ns.ImportJournalator()
 		if not result.ok then
 			local reasons = { not_loaded = "Journalator 未加载（手工台账不受影响）", read_failed = "读取失败",
@@ -1358,150 +1656,293 @@ function ns.MakeInventoryUI(w)
 		end
 		ns.Render()
 	end, "点击即确认本次导入；只读 buyer 发票、只写关注物品、重复不新增。不修改 Journalator。")
-	w.inventoryStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	w.inventoryStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -114)
-	w.inventoryStatus:SetWidth(610)
-	w.inventoryStatus:SetJustifyH("LEFT")
-	w.inventoryStatus:SetTextColor(0.82, 0.82, 0.82)
-	SetStatus("采购自动同步与制作自动归档已启用；手工台账可用")
-	Label("数量", 14, -90, 34)
-	Input("quantity", 50, -87, 48)
-	Label("单价", 102, -90, 34)
-	Input("unit", 138, -87, 70)
-	Label("总价", 212, -90, 34)
-	Input("total", 248, -87, 84)
-	Label("AH来源", 336, -90, 54)
-	Input("ah", 392, -87, 64)
-	Button("记采购", 462, -87, 72, function()
-		local input = w.inventoryInputs
-		local lot, reason = ns.RecordManualPurchase(ns.inventoryView.selected, input.quantity:GetText(),
-			input.unit:GetText() ~= "" and input.unit:GetText() or nil,
-			input.total:GetText() ~= "" and input.total:GetText() or nil, input.ah:GetText())
-		if lot then
-			SetStatus(("已记采购：%d × %s，总成本 %s，来源 %s")
-				:format(lot.quantity, Money(lot.unitCost), Money(lot.totalCost), AH_LABEL[lot.ah]), { 0.3, 0.95, 0.45 })
-		else
-			SetStatus("未写库：" .. tostring(reason), { 0.95, 0.4, 0.4 })
-		end
-		ns.Render()
-	end, "单价/总价二选一；铜可带「铜/c」，金可带「金/g」；AH 可留空或填 部落/联盟/中立")
-	Button("期初/盘点", 540, -87, 92, function()
-		local input = w.inventoryInputs
-		local result = ns.StocktakeInventory(ns.inventoryView.selected, input.quantity:GetText(),
-			input.unit:GetText() ~= "" and input.unit:GetText() or nil,
-			input.total:GetText() ~= "" and input.total:GetText() or nil, input.ah:GetText())
-		if result.ok then
-			SetStatus(("盘点完成：台账 %d → %d（差额 %+d；未知成本不会按 0 入账）")
-				:format(result.before or 0, (result.before or 0) + (result.difference or 0), result.difference or 0), { 0.3, 0.95, 0.45 })
-		else
-			SetStatus("盘点未写库：" .. tostring(result.reason), { 0.95, 0.4, 0.4 })
-		end
-		ns.Render()
-	end, "数量填写当前实盘目标；增加部分建期初批次，减少部分按 FIFO 调整；成本可空并标未知")
-	Label("选中行操作 · 数量=实盘目标 · 成本可空(未知)", 640, -114, 356)
-	f.healthTitle = Label("库存健康 · —", 640, -61, 356)
-	f.healthDetail = Label("成本覆盖 — · 风险 —", 640, -89, 356)
-	f.healthTrack = f:CreateTexture(nil, "BACKGROUND")
-	f.healthTrack:SetPoint("TOPLEFT", f, "TOPLEFT", 640, -79)
-	f.healthTrack:SetSize(356, 3)
-	f.healthTrack:SetColorTexture(0.22, 0.22, 0.21, 1)
-	f.healthFill = f:CreateTexture(nil, "BACKGROUND")
-	f.healthFill:SetPoint("TOPLEFT", f, "TOPLEFT", 640, -79)
-	f.healthFill:SetSize(0, 3)
-	f.healthFill:SetColorTexture(0.224, 0.529, 0.898, 1)
+	f.moreMenu:Hide()
 
+	-- 右侧抽屉复用销售页的 compact 主表模式；提交只委托给原会计入口。
+	f.inventoryDrawer = CreateFrame("Frame", nil, f)
+	f.inventoryDrawer:SetPoint("TOPLEFT", f, "TOPLEFT", 704, -210); f.inventoryDrawer:SetSize(292, 250)
+	f.inventoryDrawer:SetFrameLevel(30)
+	f.inventoryDrawer.bg = f.inventoryDrawer:CreateTexture(nil, "BACKGROUND")
+	f.inventoryDrawer.bg:SetAllPoints(); f.inventoryDrawer.bg:SetColorTexture(0.02, 0.02, 0.03, 0.97)
+	f.drawerTitle = Label(f.inventoryDrawer, "记采购", 12, -10, 268); f.drawerTitle:SetTextColor(0.98, 0.9, 0.65)
+	f.drawerSummary = Label(f.inventoryDrawer, "实盘 — / 台账 —", 12, -30, 268)
+	f.drawerInputLabels = {}
+	local inputSpecs = {
+		{ key = "quantity", text = "数量" }, { key = "unit", text = "单价" },
+		{ key = "total", text = "总价" }, { key = "ah", text = "AH来源" },
+	}
+	for index, spec in ipairs(inputSpecs) do
+		local y = -58 - (index - 1) * 24
+		f.drawerInputLabels[spec.key] = Label(f.inventoryDrawer, spec.text, 12, y - 4, 56)
+		local box = CreateFrame("EditBox", nil, f.inventoryDrawer, "InputBoxTemplate")
+		box:SetSize(206, 20); box:SetPoint("TOPLEFT", f.inventoryDrawer, "TOPLEFT", 74, y)
+		box:SetAutoFocus(false); box:SetJustifyH("LEFT")
+		if box.SetMaxLetters then box:SetMaxLetters(96) end
+		box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+		box:SetScript("OnEscapePressed", function(self) self:ClearFocus(); ns.CloseInventoryDrawer() end)
+		w.inventoryInputs[spec.key] = box
+	end
+	f.drawerHint = Label(f.inventoryDrawer, "单价/总价二选一；支持 金/g、铜/c", 12, -158, 268)
+	f.drawerHint2 = Label(f.inventoryDrawer, "盘点成本可空=未知；AH 可留空", 12, -176, 268)
+	f.confirmDrawerButton = Button(f.inventoryDrawer, "确认", 12, -204, 126, function() ns.SubmitInventoryDrawer() end,
+		"单价/总价二选一；铜可带「铜/c」，金可带「金/g」；AH 可留空或填 部落/联盟/中立")
+	f.cancelDrawerButton = Button(f.inventoryDrawer, "取消", 146, -204, 134, function() ns.CloseInventoryDrawer() end,
+		"关闭抽屉，不写库；输入框聚焦时 Esc 等价于取消")
+	f.drawerStatus = Label(f.inventoryDrawer, "确认后才写库；失败保留输入", 12, -230, 268)
+	f.inventoryDrawer:Hide()
+	f:SetScript("OnHide", function() ns.CloseInventoryTransient() end)
+end
+
+local function SetInventoryButtonEnabled(button, enabled)
+	if enabled then
+		if button.Enable then button:Enable() end
+	else
+		if button.Disable then button:Disable() end
+	end
+end
+
+local function SetInventoryCompact(f, compact)
+	compact = compact == true
+	f.compact = compact
 	for _, spec in ipairs(INV_COL) do
-		local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		header:SetPoint("TOPLEFT", f, "TOPLEFT", spec.x, -135)
-		header:SetWidth(spec.w)
-		header:SetJustifyH(spec.align or "LEFT")
-		header:SetTextColor(0.8, 0.8, 0.8)
-		header:SetText(Fit(header, spec.title, spec.w))
+		local header = f.headers[spec.key]
+		if compact and spec.compactHide then header:Hide() else header:Show() end
 	end
-	f.rows = {}
-	for index = 1, INV_ROWS do
-		local row = CreateFrame("Button", nil, f)
-		row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -155 - (index - 1) * 21)
-		row:SetSize(994, 20)
-		row.bg = row:CreateTexture(nil, "BACKGROUND")
-		row.bg:SetAllPoints()
-		row.bg:SetColorTexture(1, 1, 1, 0.08)
-		row.bg:Hide()
-		row.fs = {}
+	for _, row in ipairs(f.rows) do
+		row:SetWidth(compact and COMPACT_WIDTH or TABLE_WIDTH)
 		for _, spec in ipairs(INV_COL) do
-			local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-			fs:SetPoint("LEFT", row, "LEFT", spec.x - 8, 0)
-			fs:SetWidth(spec.w)
-			fs:SetJustifyH(spec.align or "LEFT")
-			fs:SetWordWrap(false)
-			fs:SetText("")
-			row.fs[spec.key] = fs
+			if compact and spec.compactHide then row.fs[spec.key]:Hide() else row.fs[spec.key]:Show() end
 		end
-		row:SetScript("OnClick", function(self)
-			if self.report then ns.ClickInventoryRow(self, self.report) end
-		end)
-		row:SetScript("OnEnter", function(self)
-			self.bg:Show()
-			RowTooltip(self)
-		end)
-		row:SetScript("OnLeave", function(self)
-			self.bg:Hide()
-			GameTooltip:Hide()
-			if ns.HideRowCard then ns.HideRowCard() end
-		end)
-		f.rows[index] = row
 	end
+	f.empty:SetWidth(compact and 680 or 978)
+	Fit(f.empty, f.empty:GetText(), compact and 680 or 978)
+end
+
+function ns.CloseInventoryMenu()
+	local w = ns.window
+	if w and w.inventoryFrame and w.inventoryFrame.moreMenu then w.inventoryFrame.moreMenu:Hide() end
+	return true
+end
+
+function ns.ToggleInventoryMenu()
+	local w, f = ns.window, ns.window and ns.window.inventoryFrame
+	if not f or w._inventoryVer ~= UI_VER then return false end
+	if f.moreMenu:IsShown() then return ns.CloseInventoryMenu() end
+	ns.CloseInventoryDrawer()
+	f.moreMenu:Show()
+	return true
+end
+
+function ns.CloseInventoryDrawer()
+	local w, f = ns.window, ns.window and ns.window.inventoryFrame
+	ns.inventoryView.drawer = nil
+	if not f or w._inventoryVer ~= UI_VER then return false end
+	f.inventoryDrawer:Hide()
+	SetInventoryCompact(f, false)
+	return true
+end
+
+function ns.CloseInventoryTransient()
+	ns.inventoryView.drawer = nil
+	local w, f = ns.window, ns.window and ns.window.inventoryFrame
+	if not f then return true end
+	if f.inventoryDrawer then f.inventoryDrawer:Hide() end
+	if f.moreMenu then f.moreMenu:Hide() end
+	if f.rows then SetInventoryCompact(f, false) end
+	for _, box in pairs(w.inventoryInputs or {}) do if box.ClearFocus then box:ClearFocus() end end
+	return true
+end
+
+function ns.OpenInventoryDrawer(kind)
+	if kind ~= "purchase" and kind ~= "stocktake" then return false, "invalid_drawer" end
+	local w, f = ns.window, ns.window and ns.window.inventoryFrame
+	if not f or w._inventoryVer ~= UI_VER then return false, "ui_unavailable" end
+	local itemID = Inventory.ParseItemID(ns.inventoryView.selected)
+	if not itemID then SetStatus("请先选中要记账的原料", { 1, 0.75, 0.3 }); return false, "no_item" end
+	local report = ns.GetInventoryReadOnlyReport({ skipChain = true })
+	local selected
+	for _, row in ipairs(report.items or {}) do if row.itemID == itemID then selected = row; break end end
+	if not selected then SetStatus("选中原料已不在当前关注列表", { 1, 0.75, 0.3 }); return false, "not_watched" end
+	ns.CloseInventoryMenu()
+	ns.inventoryView.drawer = { kind = kind, itemID = itemID }
+	Fit(f.drawerTitle, (kind == "purchase" and "记采购 · " or "期初/盘点 · ") .. tostring(selected.name or itemID), 268)
+	Fit(f.drawerSummary, ("实盘 %s / 台账 %s · 差额 %s"):format(CellQuantity(selected.physical),
+		CellQuantity(selected.ledger), selected.difference == nil and "—" or ("%+d"):format(selected.difference)), 268)
+	Fit(f.drawerHint, kind == "purchase" and "采购：单价/总价二选一；支持 金/g、铜/c"
+		or "盘点：数量=当前实盘目标；成本可空=未知", 268)
+	Fit(f.drawerHint2, kind == "purchase" and "AH 可留空或填 部落/联盟/中立"
+		or "增加建期初批次，减少按 FIFO；不按 0 成本", 268)
+	Fit(f.drawerStatus, "确认后才写库；失败保留抽屉与输入", 268)
+	f.drawerStatus:SetTextColor(0.82, 0.82, 0.82)
+	for _, key in ipairs({ "quantity", "unit", "total" }) do w.inventoryInputs[key]:SetText("") end
+	w.inventoryInputs.ah:SetText(AH_LABEL[ns.GetSelectedAH and ns.GetSelectedAH() or ""] or "中立")
+	f.inventoryDrawer:Show()
+	SetInventoryCompact(f, true)
+	return true
+end
+
+function ns.SubmitInventoryDrawer()
+	local w, f = ns.window, ns.window and ns.window.inventoryFrame
+	local drawer = ns.inventoryView.drawer
+	if not w or not f or not drawer then return false, "no_drawer" end
+	local input = w.inventoryInputs
+	local unit = input.unit:GetText() ~= "" and input.unit:GetText() or nil
+	local total = input.total:GetText() ~= "" and input.total:GetText() or nil
+	if drawer.kind == "purchase" then
+		local lot, reason = ns.RecordManualPurchase(drawer.itemID, input.quantity:GetText(), unit, total, input.ah:GetText())
+		if not lot then
+			SetStatus("未写库：" .. tostring(reason), { 0.95, 0.4, 0.4 })
+			Fit(f.drawerStatus, "未写库：" .. tostring(reason), 268); f.drawerStatus:SetTextColor(0.95, 0.4, 0.4)
+			return false, reason
+		end
+		ns.CloseInventoryDrawer()
+		SetStatus(("已记采购：%d × %s，总成本 %s，来源 %s")
+			:format(lot.quantity, Money(lot.unitCost), Money(lot.totalCost), AH_LABEL[lot.ah]), { 0.3, 0.95, 0.45 })
+		ns.Render()
+		return true, lot
+	end
+	local result = ns.StocktakeInventory(drawer.itemID, input.quantity:GetText(), unit, total, input.ah:GetText())
+	if not result.ok then
+		SetStatus("盘点未写库：" .. tostring(result.reason), { 0.95, 0.4, 0.4 })
+		Fit(f.drawerStatus, "盘点未写库：" .. tostring(result.reason), 268); f.drawerStatus:SetTextColor(0.95, 0.4, 0.4)
+		return false, result.reason
+	end
+	ns.CloseInventoryDrawer()
+	SetStatus(("盘点完成：台账 %d → %d（差额 %+d；未知成本不会按 0 入账）")
+		:format(result.before or 0, (result.before or 0) + (result.difference or 0), result.difference or 0), { 0.3, 0.95, 0.45 })
+	ns.Render()
+	return true, result
+end
+
+function ns.ReviewNextInventory()
+	local w = ns.window
+	if not w then return false, "ui_unavailable" end
+	local report = ns.GetInventoryReadOnlyReport({ skipChain = true })
+	local model = Inventory.DecisionView(report, ns.inventoryView, INV_ROWS)
+	local current, firstTodo = nil, nil
+	for index, row in ipairs(model.rows) do
+		if row.itemID == model.selected then current = index end
+		if not firstTodo and Inventory.IsStockTodo(row) then firstTodo = index end
+	end
+	if not firstTodo then return false, "all_reconciled" end
+	local target
+	for index = (current or 0) + 1, #model.rows do
+		if Inventory.IsStockTodo(model.rows[index]) then target = index; break end
+	end
+	target = target or firstTodo
+	ns.inventoryView.selected = model.rows[target].itemID
+	ns.inventoryView.page = math.floor((target - 1) / INV_ROWS) + 1
+	ns.Render()
+	return true, ns.inventoryView.selected
 end
 
 function ns.ApplyInventoryMode(w, shown)
 	if not w then return end
-	if not w.inventoryFrame or w._inventoryVer ~= UI_VER then ns.MakeInventoryUI(w) end
+	if NeedsInventoryUI(w) then ns.MakeInventoryUI(w) end
 	if w.inventoryFrame then
 		if shown then w.inventoryFrame:Show() else w.inventoryFrame:Hide() end
 	end
-	if not shown and ns.HideRowCard then ns.HideRowCard() end
+	if not shown then
+		ns.CloseInventoryTransient()
+		if ns.HideRowCard then ns.HideRowCard() end
+	end
+end
+
+local function FallbackInventoryHealth(report)
+	local health = { knownCost = 0, incomplete = false, stockTodos = 0, conservativeValue = 0,
+		valueIncomplete = false, total = 0, completeItems = 0, unknownCostQuantity = 0, ledgerQuantity = 0,
+		costCoveragePct = nil }
+	for _, row in ipairs(report.items or {}) do
+		health.total = health.total + 1
+		if row.holdingCost ~= nil then health.knownCost = health.knownCost + row.holdingCost
+		elseif row.knownCost ~= nil then health.knownCost, health.incomplete = health.knownCost + row.knownCost, true
+		else health.incomplete = true end
+		if row.costComplete == true and row.holdingCost ~= nil then health.completeItems = health.completeItems + 1 end
+		health.ledgerQuantity = health.ledgerQuantity + (FiniteNumber(row.ledger) or 0)
+		health.unknownCostQuantity = health.unknownCostQuantity + (FiniteNumber(row.unknownCostQuantity) or 0)
+		if row.conservativeValue ~= nil then health.conservativeValue = health.conservativeValue + row.conservativeValue
+		else health.valueIncomplete = true end
+		if Inventory.IsStockTodo(row) then health.stockTodos = health.stockTodos + 1 end
+	end
+	if health.ledgerQuantity > 0 then health.costCoveragePct =
+		math.max(0, health.ledgerQuantity - health.unknownCostQuantity) / health.ledgerQuantity * 100 end
+	return health
 end
 
 function ns.RenderInventory(w, reports)
-	if not w.inventoryFrame or w._inventoryVer ~= UI_VER then ns.MakeInventoryUI(w) end
+	if NeedsInventoryUI(w) then ns.MakeInventoryUI(w) end
+	local f, view = w.inventoryFrame, ns.inventoryView
 	local report = reports and reports.inventory or ns.GetInventoryReadOnlyReport({ skipChain = true })
-	local view = ns.inventoryView
-	if ns.Dashboard and ns.Dashboard.InventoryHealth then
-		local health = ns.Dashboard.InventoryHealth(report)
-		local estimate = health.valueIncomplete and (health.conservativeValue > 0 and "部分" .. Money(health.conservativeValue) or "—")
-			or Money(health.conservativeValue)
-		Fit(w.inventoryFrame.healthTitle, ("已知占用 %s · 保守估值 %s"):format(Money(health.knownCost), estimate), 356)
-		Fit(w.inventoryFrame.healthDetail, ("成本覆盖 %s · 成本未知 %d · 实盘风险 %d")
-			:format(health.costCoveragePct and ("%.1f%%"):format(health.costCoveragePct) or "—",
-				health.total - health.completeItems, health.stockTodos), 356)
-		w.inventoryFrame.healthFill:SetWidth(356 * math.max(0, math.min(1, (health.costCoveragePct or 0) / 100)))
+	report = type(report) == "table" and report or { items = {} }
+	local health = ns.Dashboard and ns.Dashboard.InventoryHealth and ns.Dashboard.InventoryHealth(report)
+		or FallbackInventoryHealth(report)
+	f.conclusion:Render(Inventory.PageConclusion(report, health))
+	local costIncomplete = health.incomplete or health.completeItems < health.total
+	f.kpis[1]:Render({ title = "已知占用", value = Money(health.knownCost),
+		sub = costIncomplete and ("部分 · %d 种成本未完整"):format(health.total - health.completeItems) or "台账成本完整",
+		tone = costIncomplete and "warning" or "net" })
+	local estimate = health.valueIncomplete and "—" or Money(health.conservativeValue)
+	local estimateNote = health.valueIncomplete and health.conservativeValue > 0 and ("部分" .. Money(health.conservativeValue)) or "—"
+	local profit = not costIncomplete and not health.valueIncomplete
+		and Money(health.conservativeValue - health.knownCost) or "—"
+	f.kpis[2]:Render({ title = "保守估值/浮盈", value = estimate,
+		sub = ("估值 %s · 浮盈 %s"):format(health.valueIncomplete and estimateNote or "完整", profit),
+		tone = health.valueIncomplete and "warning" or "profit" })
+	f.kpis[3]:Render({ title = "成本覆盖", value = CoverageText(health),
+		sub = health.ledgerQuantity > 0 and ("未知 %s / 台账 %s 件"):format(CellQuantity(health.unknownCostQuantity), CellQuantity(health.ledgerQuantity))
+			or "台账为 0 · 不按 0% 覆盖",
+		tone = health.costCoveragePct and health.costCoveragePct >= 100 and "good" or "warning",
+		ratio = health.costCoveragePct and health.costCoveragePct / 100 or nil })
+	f.kpis[4]:Render({ title = "待核对", value = tostring(health.stockTodos),
+		sub = health.stockTodos > 0 and "实盘未观测或台账有差异" or "实盘与台账一致",
+		tone = health.stockTodos > 0 and "warning" or "good" })
+
+	local model = Inventory.DecisionView(report, view, INV_ROWS)
+	view.filter, view.sort, view.page, view.pages, view.selected = model.filter, model.sort, model.page, model.pages, model.selected
+	local chipTitles = { all = "全部", todo = "待核对", buy = "可买", unknown = "成本未知" }
+	for key, chip in pairs(f.chips) do
+		Fit(chip:GetFontString(), ("%s %d%s"):format(chipTitles[key], model.counts[key], view.filter == key and " ●" or ""), chip.fitWidth)
 	end
-	local rows = report.items
-	view.pages = math.max(1, math.ceil(#rows / INV_ROWS))
-	view.page = math.max(1, math.min(view.pages, view.page or 1))
-	local selected = Inventory.ParseItemID(view.selected)
-	local selectedFound = false
-	for _, row in ipairs(rows) do if row.itemID == selected then selectedFound = true end end
-	if not selectedFound then view.selected = rows[1] and rows[1].itemID or nil end
+	for key, header in pairs(f.headers) do
+		local suffix = view.sort == key and (view.desc and " ↓" or " ↑") or ""
+		Fit(header.fs, header.spec.title .. suffix, header.spec.w)
+	end
+	Fit(f.sortReset:GetFontString(), view.sort == "attention" and "注意力排序 ●" or "回到注意力排序", 178)
+	local selectedRow
+	for _, row in ipairs(model.rows) do if row.itemID == view.selected then selectedRow = row; break end end
+	if selectedRow then
+		Fit(f.selectionSummary, ("已选：%s · %s/%s · %s"):format(tostring(selectedRow.name or selectedRow.itemID),
+			CellQuantity(selectedRow.physical), CellQuantity(selectedRow.ledger), Inventory.DecisionCells(selectedRow).status), 350)
+	else
+		Fit(f.selectionSummary, model.counts.all > 0 and "没有符合当前筛选的原料；可切换「全部」。" or "尚未选中原料；请先添加关注。", 350)
+	end
+	for _, button in ipairs({ f.purchaseButton, f.stocktakeButton, f.pinButton, f.removeButton }) do
+		SetInventoryButtonEnabled(button, selectedRow ~= nil)
+	end
+	if health.stockTodos == 0 then
+		SetInventoryButtonEnabled(f.reviewNext, false); f.reviewNext:SetText("已全部核对")
+	elseif model.counts.todo == 0 or (view.filter ~= "all" and view.filter ~= "todo" and model.counts.todo > 0 and #model.rows == 0) then
+		SetInventoryButtonEnabled(f.reviewNext, false); f.reviewNext:SetText("本筛选无待核对")
+	else
+		local hasTodo = false
+		for _, row in ipairs(model.rows) do if Inventory.IsStockTodo(row) then hasTodo = true; break end end
+		if hasTodo then SetInventoryButtonEnabled(f.reviewNext, true); f.reviewNext:SetText("核对下一项")
+		else SetInventoryButtonEnabled(f.reviewNext, false); f.reviewNext:SetText("本筛选无待核对") end
+	end
 	Fit(w.sub, (ns.IdentityText and ns.IdentityText() or "") .. " · 原料库存 · 实盘与台账分开显示 · 目标价只取当前拍卖行", 700)
 	local first = (view.page - 1) * INV_ROWS
 	for index = 1, INV_ROWS do
-		local row = w.inventoryFrame.rows[index]
-		local e = rows[first + index]
+		local row, e = f.rows[index], model.rows[first + index]
 		row.report = e
 		if e then
-			row:Show()
-			FillInventoryRow(row, e)
+			row:Show(); FillInventoryRow(row, e)
 			if e.itemID == view.selected then row.bg:Show() else row.bg:Hide() end
-		else
-			row:Hide()
-			row.report = nil
-		end
+		else row:Hide(); row.report = nil end
 	end
-	if w.note then
-		Fit(w.note, "实盘不含在途邮件/在售挂单；台账差额不做静默 0 成本调整；Journalator 时间为邮件处理时间。", 990)
-	end
-	if w.pageText then w.pageText:SetText(("第 %d / %d 页 · 关注 %d 种"):format(view.page, view.pages, #rows)) end
+	if #model.rows == 0 then f.empty:Show() else f.empty:Hide() end
+	SetInventoryCompact(f, f.compact)
+	if w.note then Fit(w.note, "实盘不含在途邮件/在售挂单；台账差额不做静默 0 成本调整；Journalator 时间为邮件处理时间。", 990) end
+	if w.pageText then w.pageText:SetText(("第 %d / %d 页 · 筛选 %d / 关注 %d 种"):format(view.page, view.pages, #model.rows, model.counts.all)) end
 end
 
 -- ============================ 拍卖行/专业面板显式关注 ============================

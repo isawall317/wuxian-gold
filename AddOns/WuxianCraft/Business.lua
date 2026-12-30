@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.20.0：自动同步 Journalator/TSM 销售、FIFO 成本匹配与图表复盘派生
+-- 无限千金（WuxianCraft）0.21.0：自动同步 Journalator/TSM 销售、FIFO 成本匹配与图表复盘派生
 -- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }

@@ -160,7 +160,7 @@ class WorkflowCockpitTests(unittest.TestCase):
         self.assertTrue(window.tabBar.IsShown(window.tabBar))
         self.command("备料")
         self.assertTrue(window.inventoryFrame.IsShown(window.inventoryFrame))
-        self.assertEqual(window.inventoryInputs["watch"]._points[1].y, -59)
+        self.assertEqual(window.inventoryInputs["watch"]._points[1].y, -154)
 
     def test_empty_today_and_production_do_not_invent_counts(self):
         self.command("today")
@@ -219,7 +219,7 @@ class WorkflowCockpitTests(unittest.TestCase):
                 self.assertFalse(old_status.IsShown(old_status))
                 for button in self.values(old_tabs):
                     self.assertFalse(button.IsShown(button))
-                self.assertEqual(window._workflowVer, "0.20.0")
+                self.assertEqual(window._workflowVer, "0.21.0")
 
     def test_status_and_workflow_pages_never_initialize_saved_variables(self):
         for command in ("今日", "生产", "复盘"):

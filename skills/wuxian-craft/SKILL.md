@@ -2,6 +2,15 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 备料页四层渐进披露（0.21.0，Issue #55，基于 0.20.0）
+
+- **只改备料与库存悬停**：今日经营、选品、生产、销售、复盘不变；复用 `DashboardUI` 和 `Dashboard.InventoryHealth`，不改账本、FIFO、定价、未知成本、报告或 `WB:Expose("inventory")`，不新增 DB 字段。
+- **L0 行动**：结论按「空库存 → 待核对 → 成本/估值不完整 → 可买 → 健康」；4 KPI 是已知占用、保守估值/浮盈、成本覆盖、待核对。「核对下一项」仅在当前筛选/排序中循环选中并翻页，不搜索、不写库、不开抽屉、不建链；无可核对项时禁用。
+- **L1 决策表**：10 列压为原料、实盘/台账、状态、当前价→目标买价、可做、持仓成本 6 列，每页 12 行。全部/待核对/可买/成本未知 chips 只筛只读报告并重置页码；默认「置顶 → 待核对 → 可买 → 成本未知/缺价 → 其他」，同级按报告原顺序稳定排序。六列均可排序，nil 始终放后，可显式回注意力排序。可买/高价空间分别以 target 为分母，缺价/未知不按 0。
+- **L2 悬停结论**：库存卡标题下首行显示待核对、成本未知、缺价、可买或不建议追价；原指标、批次、价源、估值、产业链和脚注保留。首屏/筛选/排序/翻页/核对不建链，仅单行悬停继续走 `Inventory.EnsureChainFields`；制造和商人卡不变。
+- **L3 抽屉与菜单**：选中条提供记采购、期初/盘点、置顶、移除。右侧抽屉打开时主表 compact 至 690，确认直接调用 `RecordManualPurchase` / `StocktakeInventory`，参数和错误原因与直接调用一致；成功关闭刷新，失败保留且不写库，取消/Esc/切阶段/关窗清瞬态。光标填入与 Journalator 导入收进「更多 ▾」，只在显式点击执行；光标操作只读，不使用、移动或清空物品。
+- **验证与实机边界**：专项真实 Lua 回归覆盖筛选排序、分页核对、直接写库逐字段等价和固定对象复用；真实字体桩检查 1010×546、六列、长名称/大数值、抽屉和菜单。真实 2699 节点/2301 配方/28 关注快照的 Lupa 离线中位数为冷开 28.267ms、热 Render 25.612ms、失效后 25.002ms，动作组无建链/搜索且 UI 对象数不变；这不是客户端看门狗实测。未同步 AddOns、未 load/reload 或操作游戏；coordinator/玩家需完整重启后验收真实字体、遮挡、AH 行点击、采购/盘点持久化、光标只读行为与看门狗。
+
 ## 图表化经营驾驶舱（0.20.0，Issue #53，基于 0.19.3）
 
 - **信息层级**：今日与复盘统一为「结论 → 4 KPI → 图表证据 → 行动/风险」；选品、备料、生产、销售增加紧凑摘要，但原表格、筛选、排序、分页、悬停、点击搜索/选品、记成交、抽屉和跳转全部保留，窗口仍为 1010×546。
@@ -327,7 +336,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.20.0（`WINDOW_VER="0.20.0"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.20.0"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.21.0（`WINDOW_VER="0.21.0"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.21.0"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
