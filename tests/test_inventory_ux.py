@@ -426,7 +426,7 @@ class InventoryUXTests(unittest.TestCase):
 
     def assert_rebuilt_inventory_frame(self, window, old_frame):
         self.assertFalse(self.lua.eval("rawequalRef(...)", window.inventoryFrame, old_frame))
-        self.assertEqual(window._inventoryVer, "0.21.0")
+        self.assertEqual(window._inventoryVer, "0.21.1")
         self.assertFalse(old_frame.IsShown(old_frame))
         self.assertEqual(len(window.inventoryFrame.rows), 12)
 
@@ -500,10 +500,10 @@ class InventoryUXStaticTests(unittest.TestCase):
             main = handle.read()
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.21.0"', inventory)
-        self.assertIn('WINDOW_VER = "0.21.0"', main)
-        self.assertIn("## Version: 0.21.0", toc)
-        self.assertIn("0.21.0", toc.split("\n", 4)[2])
+        self.assertIn('UI_VER = "0.21.1"', inventory)
+        self.assertIn('WINDOW_VER = "0.21.1"', main)
+        self.assertIn("## Version: 0.21.1", toc)
+        self.assertIn("0.21.1", toc.split("\n", 4)[2])
         self.assertIn("function ns.ClickInventoryRow", inventory)
         click_source = inventory.split("function ns.ClickInventoryRow", 1)[1].split("\nfunction ", 1)[0]
         for forbidden in ("C_Timer", "OpenRecipe", "OpenTradeSkill", "CraftRecipe", "RecraftRecipe",

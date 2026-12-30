@@ -1,5 +1,5 @@
--- 无限千金（WuxianCraft）0.21.0：备料页四层渐进披露与共享库存悬停结论
--- 0.21.0：仅重组备料页及库存悬停首行；其他五页、账本、FIFO、定价与报告口径保持不变。
+-- 无限千金（WuxianCraft）0.21.1：备料页四层渐进披露与共享库存悬停结论
+-- 0.21.1：仅修正备料筛选 chips、可做排序列头及抽屉 hint 的实机字体截断；其他布局、账本、FIFO、定价与报告口径保持不变。
 -- 0.19.3：库存首屏不再建链，悬停按需补齐单行；EvalAll 不再同步计算逐配方产业链。
 -- 0.19.1：seller 名称解析按物品表引用建立一次只读索引；同步去抖优先使用可取消的 C_Timer.NewTimer。
 -- 0.19.0：现有登录/邮箱/AH 事件去抖链自动同步 Journalator seller 与 TSM Auction；先 Journalator 后 TSM，双来源去重，只读第三方数据。
@@ -3379,7 +3379,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.21.0"
+local WINDOW_VER = "0.21.1"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then

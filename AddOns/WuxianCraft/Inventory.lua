@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.21.0：备料页决策清单、渐进披露与原料 FIFO 台账
+-- 无限千金（WuxianCraft）0.21.1：备料页决策清单、渐进披露与原料 FIFO 台账
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator/TSM 是可选只读来源：登录/邮箱等事件经同一个去抖计时器自动同步；手工入口保留。
@@ -1098,13 +1098,13 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.21.0"
+local UI_VER = "0.21.1"
 local INV_COL = {
 	{ key = "name", title = "原料", x = 14, w = 196 },
 	{ key = "physical", title = "实盘/台账", x = 218, w = 118, align = "RIGHT" },
 	{ key = "status", title = "状态", x = 344, w = 118 },
 	{ key = "price", title = "当前价→目标买价", x = 470, w = 236, align = "RIGHT" },
-	{ key = "craft", title = "可做(次)", x = 714, w = 60, align = "RIGHT", compactHide = true },
+	{ key = "craft", title = "可做", x = 714, w = 60, align = "RIGHT", compactHide = true },
 	{ key = "holding", title = "持仓成本", x = 782, w = 214, align = "RIGHT", compactHide = true },
 }
 INV_COL[4].compactHide = true
@@ -1544,10 +1544,10 @@ function ns.MakeInventoryUI(w)
 		ns.Render()
 	end, "支持数字 ID、物品链接及含 item:ID 的自定义文本；非法输入不写库")
 	local chipSpecs = {
-		{ key = "all", title = "全部", x = 302, width = 70 },
-		{ key = "todo", title = "待核对", x = 378, width = 84 },
-		{ key = "buy", title = "可买", x = 468, width = 74 },
-		{ key = "unknown", title = "成本未知", x = 548, width = 104 },
+		{ key = "all", title = "全部", x = 302, width = 96 },
+		{ key = "todo", title = "待核对", x = 404, width = 112 },
+		{ key = "buy", title = "可买", x = 522, width = 94 },
+		{ key = "unknown", title = "成本未知", x = 624, width = 124 },
 	}
 	for _, spec in ipairs(chipSpecs) do
 		f.chips[spec.key] = Button(f, spec.title, spec.x, -154, spec.width, function()
@@ -1768,10 +1768,10 @@ function ns.OpenInventoryDrawer(kind)
 	Fit(f.drawerTitle, (kind == "purchase" and "记采购 · " or "期初/盘点 · ") .. tostring(selected.name or itemID), 268)
 	Fit(f.drawerSummary, ("实盘 %s / 台账 %s · 差额 %s"):format(CellQuantity(selected.physical),
 		CellQuantity(selected.ledger), selected.difference == nil and "—" or ("%+d"):format(selected.difference)), 268)
-	Fit(f.drawerHint, kind == "purchase" and "采购：单价/总价二选一；支持 金/g、铜/c"
-		or "盘点：数量=当前实盘目标；成本可空=未知", 268)
+	Fit(f.drawerHint, kind == "purchase" and "单价/总价二选一；金/g、铜/c"
+		or "数量=实盘目标；成本可空=未知", 268)
 	Fit(f.drawerHint2, kind == "purchase" and "AH 可留空或填 部落/联盟/中立"
-		or "增加建期初批次，减少按 FIFO；不按 0 成本", 268)
+		or "增减按 FIFO；未知成本不按 0", 268)
 	Fit(f.drawerStatus, "确认后才写库；失败保留抽屉与输入", 268)
 	f.drawerStatus:SetTextColor(0.82, 0.82, 0.82)
 	for _, key in ipairs({ "quantity", "unit", "total" }) do w.inventoryInputs[key]:SetText("") end
