@@ -172,7 +172,7 @@ class RenderReportReuseTests(unittest.TestCase):
             self.lua.execute(handle.read(), "WuxianCraft", self.ns)
         self.assertFalse(self.lua.eval("rawequalRef(...)", old_window, self.ns.window))
         self.assertFalse(old_window.IsShown(old_window))
-        self.assertEqual(self.ns.window._craftVer, "0.21.0")
+        self.assertEqual(self.ns.window._craftVer, "0.21.1")
         self.reset_calls()
         self.ns.Render(True)
         self.assertEqual(self.calls("businessReadOnly"), 1)

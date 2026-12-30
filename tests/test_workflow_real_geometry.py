@@ -33,6 +33,21 @@ REAL_FONT_GEOMETRY_STUBS = ("uiFontStrings = {}\nuiTextures = {}\n" + GEOMETRY_S
             ["最低/贴边"] = 67.28, ["折扣"] = 30.36,
             ["选中行操作 · 数量=实盘目标 · 成本可空(未知)"] = 332.31,
             ["填入光标物品"] = 93.54,
+            -- 1.60.1.71619 / 2560×1440 / ARKai_T 15px 的实机测量。
+            ["全部 114 ●"] = 76, ["待核对 114 ●"] = 92,
+            ["可买 0 ●"] = 62, ["成本未知 114 ●"] = 107,
+            ["全部 9999 ●"] = 83, ["待核对 9999 ●"] = 99,
+            ["可买 9999 ●"] = 83, ["成本未知 9999 ●"] = 114,
+            ["可做(次)"] = 57, ["可做(次) ↑"] = 72, ["可做(次) ↓"] = 72,
+            ["可做 ↑"] = 47, ["可做 ↓"] = 47,
+            ["原料 ↑"] = 47, ["原料 ↓"] = 47,
+            ["实盘/台账 ↑"] = 84, ["实盘/台账 ↓"] = 84,
+            ["状态 ↑"] = 47, ["状态 ↓"] = 47,
+            ["当前价→目标买价 ↑"] = 140, ["当前价→目标买价 ↓"] = 140,
+            ["持仓成本 ↑"] = 78, ["持仓成本 ↓"] = 78,
+            ["采购：单价/总价二选一；支持 金/g、铜/c"] = 289,
+            ["盘点：数量=当前实盘目标；成本可空=未知"] = 299,
+            ["增加建期初批次，减少按 FIFO；不按 0 成本"] = 299,
         }
         if measured[self._text] then return measured[self._text] end
         local width, index = 0, 1
@@ -429,6 +444,75 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                             collisions.append((first_name, second_name))
                 self.assertEqual(collisions, [])
                 self.assert_inventory_table_cells(frame, outer)
+
+    def test_inventory_active_chips_fit_four_digit_counts_with_real_font(self):
+        self.command("备料")
+        self.lua.execute(r"""
+            function SetInventoryCountFixture(count)
+                local rows = {}
+                for itemID = 1, count do
+                    rows[itemID] = {
+                        itemID = itemID, name = "原料", physical = nil, ledger = 0, difference = nil,
+                        status = "可买/偏低", currentPrice = 90, target = 100, craftCount = 1,
+                        holdingCost = nil, knownCost = 0, costComplete = false,
+                    }
+                end
+                inventoryCountFixture = {items = rows}
+            end
+            ns.GetInventoryReadOnlyReport = function() return inventoryCountFixture end
+        """)
+        frame = self.ns.window.inventoryFrame
+        specs = {
+            "all": ("全部", 302, 96), "todo": ("待核对", 404, 112),
+            "buy": ("可买", 522, 94), "unknown": ("成本未知", 624, 124),
+        }
+        self.assertEqual(frame.moreButton._points[1].x, 918)
+        for count in (114, 9999):
+            self.lua.globals().SetInventoryCountFixture(count)
+            self.ns.Render(True)
+            for key, (title, x, width) in specs.items():
+                with self.subTest(count=count, chip=key):
+                    chip = frame.chips[key]
+                    chip.GetScript(chip, "OnClick")(chip)
+                    text = chip.GetFontString(chip)
+                    self.assertEqual(text.GetText(text), "%s %d ●" % (title, count))
+                    self.assertNotIn("…", text.GetText(text))
+                    self.assertLessEqual(float(text.GetStringWidth(text)), float(chip.fitWidth))
+                    self.assertEqual(chip._points[1].x, x)
+                    self.assertEqual(chip._w, width)
+
+    def test_inventory_sort_headers_fit_arrows_with_real_font(self):
+        self.command("备料")
+        frame = self.ns.window.inventoryFrame
+        craft = frame.headers["craft"]
+        for suffix in (" ↑", " ↓"):
+            with self.subTest(header="craft", suffix=suffix):
+                craft.GetScript(craft, "OnClick")(craft)
+                self.assertEqual(craft.fs.GetText(craft.fs), "可做" + suffix)
+                self.assertLessEqual(float(craft.fs.GetStringWidth(craft.fs)), 60)
+        for key, header in frame.headers.items():
+            with self.subTest(header=key):
+                header.GetScript(header, "OnClick")(header)
+                self.assertNotIn("…", header.fs.GetText(header.fs))
+                self.assertLessEqual(float(header.fs.GetStringWidth(header.fs)), float(header._w))
+
+    def test_inventory_drawer_hints_fit_with_real_font_margin(self):
+        self.command("备料")
+        frame = self.ns.window.inventoryFrame
+        expected = {
+            "purchase": ("单价/总价二选一；金/g、铜/c", "AH 可留空或填 部落/联盟/中立"),
+            "stocktake": ("数量=实盘目标；成本可空=未知", "增减按 FIFO；未知成本不按 0"),
+        }
+        for kind, hints in expected.items():
+            self.assertTrue(self.ns.OpenInventoryDrawer(kind))
+            for field, hint in zip((frame.drawerHint, frame.drawerHint2), hints):
+                with self.subTest(drawer=kind, hint=hint):
+                    self.assertEqual(field.GetText(field), hint)
+                    self.assertNotIn("…", field.GetText(field))
+                    width = float(field.GetStringWidth(field))
+                    self.assertLessEqual(width, 250)
+                    self.assertLessEqual(width, float(field._w) - 18)
+            self.ns.CloseInventoryDrawer()
 
     def test_populated_dashboard_has_no_real_font_overlap_or_overflow(self):
         self.lua.execute(r"""
