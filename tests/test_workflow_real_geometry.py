@@ -226,11 +226,16 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
             for obj in self.values(self.lua.globals().uiObjects) + self.values(self.lua.globals().uiFontStrings):
                 if self.same(obj._parent, frame) and obj._kind in ("Button", "EditBox", "FontString"):
                     add(mode + "Child", obj)
-            drawer = frame.saleDrawer if mode == "business" else None
+            drawer = frame.saleDrawer if mode == "business" else frame.inventoryDrawer
             if drawer is not None and drawer.IsShown(drawer):
                 for obj in self.values(self.lua.globals().uiObjects) + self.values(self.lua.globals().uiFontStrings):
                     if self.same(obj._parent, drawer) and obj._kind in ("Button", "EditBox", "FontString"):
-                        add("drawerChild", obj)
+                        add(mode + "DrawerChild", obj)
+            menu = frame.moreMenu if mode == "inventory" else None
+            if menu is not None and menu.IsShown(menu):
+                for obj in self.values(self.lua.globals().uiObjects):
+                    if self.same(obj._parent, menu) and obj._kind in ("Button", "EditBox", "FontString"):
+                        add("inventoryMenuChild", obj)
         else:
             frame = window[{"today": "todayFrame", "produce": "produceFrame", "review": "reviewFrame"}[mode]]
             for index, text in frame.texts.items():
@@ -278,6 +283,33 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                                                           [(p.point, p.x, p.y) for p in self.values(text._points)])
                 self.assertNotIn("…", text.GetText(text), detail)
 
+    def assert_inventory_table_cells(self, frame, outer):
+        rectangles = []
+        for row in self.values(frame.rows):
+            for key, text in row.fs.items():
+                if not self.effectively_visible(text):
+                    continue
+                rect = self.rect(text)
+                self.assertGreaterEqual(rect[0], outer[0] - .01, "inventory cell left")
+                self.assertGreaterEqual(rect[1], outer[1] - .01, "inventory cell top")
+                self.assertLessEqual(rect[2], outer[2] + .01, "inventory cell right")
+                self.assertLessEqual(rect[3], outer[3] + .01, "inventory cell bottom")
+                self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) + .01,
+                                     "inventory %s cell: %s" % (key, text.GetText(text)))
+                rectangles.append((key, rect))
+        for header in self.values(frame.headers):
+            if not self.effectively_visible(header):
+                continue
+            text = header.fs
+            rect = self.rect(text)
+            self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) + .01,
+                                 "inventory header: " + text.GetText(text))
+            rectangles.append(("header", rect))
+        for index, (first_name, first) in enumerate(rectangles):
+            for second_name, second in rectangles[index + 1:]:
+                self.assertFalse(self.overlap(first, second),
+                                 "inventory text overlap: %s / %s" % (first_name, second_name))
+
     def test_real_client_font_metrics_have_no_overlap_or_overflow_on_any_stage(self):
         for command, mode in (("今日", "today"), ("制造", "craft"), ("商人", "vendor"),
                               ("备料", "inventory"), ("生产", "produce"), ("销售", "business"), ("复盘", "review")):
@@ -313,9 +345,10 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                             text = obj.GetText(obj)
                         except UnicodeDecodeError:
                             self.fail("button text is not valid UTF-8: " + name)
-                        self.assertNotIn("…", text, name)
                         if text:
                             self.assertLessEqual(float(obj.GetStringWidth(obj)), float(obj._w) + .01, name)
+                        if text not in ("记采购…", "期初/盘点…"):
+                            self.assertNotIn("…", text, name)
                     rectangles.append((name, rect))
                 collisions = []
                 for index, (first_name, first) in enumerate(rectangles):
@@ -325,22 +358,77 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                 self.assertEqual(collisions, [])
                 self.assert_complete_static_text(mode)
                 if mode == "inventory":
-                    self.assertEqual(window.inventoryInputs["ah"]._points[1].x, 392)
-                    self.assertEqual(window.inventoryInputs["ah"]._w, 64)
-                    self.assertEqual(window.inventoryCursorButton._w, 100)
+                    frame = window.inventoryFrame
+                    self.assertEqual(window.inventoryInputs["ah"]._points[1].x, 74)
+                    self.assertEqual(window.inventoryInputs["ah"]._w, 206)
+                    self.assertEqual(window.inventoryCursorButton._w, 184)
+                    self.assertEqual(len(frame.rows), 12)
+                    self.assertFalse(frame.inventoryDrawer.IsShown(frame.inventoryDrawer))
                     widths = {text.GetText(text): text._w for text in self.values(self.lua.globals().uiFontStrings)
-                              if self.same(text._parent, window.inventoryFrame)}
-                    self.assertEqual(widths["AH来源"], 54)
-                    self.assertEqual(widths["数量"], 34)
-                    self.assertEqual(widths["单价"], 34)
-                    self.assertEqual(widths["总价"], 34)
-                    self.assertEqual(widths["保守估值/浮盈"], 102)
+                              if self.same(text._parent, frame)}
+                    self.assertEqual(widths["添加原料"], 64)
+                    self.assertEqual(frame.kpis[2].title.GetText(frame.kpis[2].title), "保守估值/浮盈")
+                    self.assertEqual(frame.kpis[2].title._w, 220)
+                    self.assert_inventory_table_cells(frame, outer)
                 elif mode == "vendor":
                     self.assertEqual(window.vendorHeaders["batch"]._w, 68)
                     widths = {text.GetText(text): text._w for text in self.values(self.lua.globals().uiFontStrings)
                               if self.same(text._parent, self.ns.window)}
                     self.assertEqual(widths["手续费固定5%"], 100)
                     self.assertEqual(widths["本金(G)"], 56)
+
+    def test_inventory_drawer_menu_and_large_cells_real_font_geometry(self):
+        self.command("备料")
+        self.lua.execute(r"""
+            local original = ns.GetInventoryReadOnlyReport
+            ns.GetInventoryReadOnlyReport = function(options)
+                local report = original(options)
+                local row = report.items[1]
+                row.name = "黑莲花·非常长的原料名称用于验证备料抽屉标题和六列单元格安全截断"
+                row.physical, row.ledger, row.difference = 123456789, 123456788, 1
+                row.holdingCost, row.knownCost = 1234567890123, 1234567890123
+                row.currentPrice, row.target = 1234567890, 1234567891
+                row.craftCount = 123456789
+                return report
+            end
+        """)
+        self.ns.Render(True)
+        frame = self.ns.window.inventoryFrame
+        self.assertTrue(self.ns.OpenInventoryDrawer("purchase"))
+        self.assertTrue(frame.compact)
+        for key in ("price", "craft", "holding"):
+            self.assertFalse(frame.headers[key].IsShown(frame.headers[key]))
+
+        for overlay in ("drawer", "menu"):
+            with self.subTest(overlay=overlay):
+                if overlay == "menu":
+                    self.ns.CloseInventoryDrawer()
+                    click = frame.moreButton.GetScript(frame.moreButton, "OnClick")
+                    click(frame.moreButton)
+                    self.assertTrue(frame.moreMenu.IsShown(frame.moreMenu))
+                outer = self.rect(self.ns.window)
+                controls = self.controls("inventory")
+                rectangles = []
+                for name, obj in controls:
+                    rect = self.rect(obj)
+                    self.assertGreaterEqual(rect[0], outer[0] - .01, name)
+                    self.assertGreaterEqual(rect[1], outer[1] - .01, name)
+                    self.assertLessEqual(rect[2], outer[2] + .01, name)
+                    self.assertLessEqual(rect[3], outer[3] + .01, name)
+                    if obj._kind == "FontString" and obj._w:
+                        self.assertLessEqual(float(obj.GetStringWidth(obj)), float(obj._w) + .01, name)
+                    rectangles.append((name, rect))
+                collisions = []
+                for index, (first_name, first) in enumerate(rectangles):
+                    for second_name, second in rectangles[index + 1:]:
+                        first_overlay = "DrawerChild" in first_name or "MenuChild" in first_name
+                        second_overlay = "DrawerChild" in second_name or "MenuChild" in second_name
+                        if first_overlay != second_overlay:
+                            continue  # 菜单/抽屉是有意覆盖层；其内部及非遮挡控件仍做完整碰撞检查。
+                        if self.overlap(first, second):
+                            collisions.append((first_name, second_name))
+                self.assertEqual(collisions, [])
+                self.assert_inventory_table_cells(frame, outer)
 
     def test_populated_dashboard_has_no_real_font_overlap_or_overflow(self):
         self.lua.execute(r"""
@@ -440,7 +528,7 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         frame.openSaleButton.GetScript(frame.openSaleButton, "OnClick")(frame.openSaleButton)
         outer = self.rect(self.ns.window)
         controls = self.controls("business")
-        self.assertTrue(any(name == "drawerChild" for name, _ in controls))
+        self.assertTrue(any(name == "businessDrawerChild" for name, _ in controls))
         rectangles = []
         for name, obj in controls:
             rect = self.rect(obj)

@@ -1,8 +1,8 @@
--- 无限千金（WuxianCraft）0.20.0：自动同步摘要、销售主表与按需右侧「记成交」抽屉
+-- 无限千金（WuxianCraft）0.21.0：自动同步摘要、销售主表与按需右侧「记成交」抽屉
 -- 自动同步只更新状态并调度已有渲染；不搜索、不制作、不买卖、不挂单、不发送邮件。
 local addonName, ns = ...
 local Inventory = ns.Inventory
-local UI_VER = "0.20.0"
+local UI_VER = "0.21.0"
 local BUSINESS_ROWS = 12
 local TABLE_WIDTH = 994
 local COMPACT_WIDTH = 690

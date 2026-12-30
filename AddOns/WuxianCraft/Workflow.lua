@@ -1,7 +1,7 @@
--- 无限千金（WuxianCraft）0.20.0：结论先行的图表驾驶舱、今日经营、真实生产批次与只读复盘
+-- 无限千金（WuxianCraft）0.21.0：共享 DashboardUI/InventoryHealth 与五页经营驾驶舱
 -- 自动销售同步只写销售/库存流水；流程页仍只读取现有经营/库存报告，不生成生产计划，不触发交易或制作。
 local addonName, ns = ...
-local UI_VER = "0.20.0"
+local UI_VER = "0.21.0"
 local TARGET_COPPER = 10000000
 local STAGE = {
 	today = { "todayFrame", "今日经营 · 从现有账目看下一步" },

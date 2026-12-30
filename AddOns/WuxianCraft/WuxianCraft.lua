@@ -1,5 +1,5 @@
--- 无限千金（WuxianCraft）0.20.0：图表化经营驾驶舱 + 原制造/商人/库存/销售功能
--- 0.20.0：复用只读报告和现有评估生成结论/KPI/图表，保留账本口径与全部原交互。
+-- 无限千金（WuxianCraft）0.21.0：备料页四层渐进披露与共享库存悬停结论
+-- 0.21.0：仅重组备料页及库存悬停首行；其他五页、账本、FIFO、定价与报告口径保持不变。
 -- 0.19.3：库存首屏不再建链，悬停按需补齐单行；EvalAll 不再同步计算逐配方产业链。
 -- 0.19.1：seller 名称解析按物品表引用建立一次只读索引；同步去抖优先使用可取消的 C_Timer.NewTimer。
 -- 0.19.0：现有登录/邮箱/AH 事件去抖链自动同步 Journalator seller 与 TSM Auction；先 Journalator 后 TSM，双来源去重，只读第三方数据。
@@ -2459,6 +2459,12 @@ function ns.ShowRowTooltip(row, e, pm)
 			("%s#%s %s"):format(e.pinned and "★ " or "", tostring(e.itemID or "—"), e.name or "?"), titleWidth))
 		local qr, qg, qb = QualityColor(e.quality or 1)
 		c.title:SetTextColor(qr, qg, qb)
+		local rowConclusion = ns.Inventory and ns.Inventory.RowConclusion and ns.Inventory.RowConclusion(e)
+			or { text = e.status or "待核对", tone = "warning" }
+		local conclusionColor = rowConclusion.tone == "good" and GREEN
+			or rowConclusion.tone == "critical" and RED or ORANGE
+		T(CARD_PAD, y, CARD_INNER, fonts.body, conclusionColor, rowConclusion.text)
+		y = y - 18
 
 		local difference = num(e.difference)
 		local differenceText = difference and ("%+.0f"):format(difference) or "—"
@@ -2476,7 +2482,7 @@ function ns.ShowRowTooltip(row, e, pm)
 			"当前 " .. shortMoney(e.currentPrice), GOLD)
 		metric(CARD_PAD + 2 * (tileW + gap), CARD_INNER - 2 * (tileW + gap), "可做次数",
 			qty(e.craftCount), e.status or "待核对", statusColor)
-		y = y - 74
+		y = y - 68
 
 		section("账实对照 / 成本完整性")
 		local matchRatio
@@ -2509,7 +2515,7 @@ function ns.ShowRowTooltip(row, e, pm)
 				:format(tostring(e.physicalReason), componentText, tostring(e.physicalObservedAt or "—"))
 		end
 		T(CARD_PAD, y, CARD_INNER, fonts.small, e.physicalReason and ORANGE or C_DIM, physicalDetail)
-		y = y - 17
+		y = y - 15
 
 		section("价格 / 估值 / 目标")
 		local function grid(leftLabel, leftValue, rightLabel, rightValue, rightColor)
@@ -2528,24 +2534,24 @@ function ns.ShowRowTooltip(row, e, pm)
 		T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
 			("当前 %s · %s · 重置成本 %s"):format(money(e.currentPrice),
 				e.priceSourceLabel or "缺价", money(valuation.replacementCost)))
-		y = y - 17
+		y = y - 15
 		T(CARD_PAD, y, CARD_INNER, fonts.small, GOLD,
 			("目标=max(成品 %s, 转卖 %s) · 净利率 %s · 已知成本 %s")
 				:format(money(t.craftTarget), money(t.resaleTarget),
 					num(t.targetRate) and ("%g%%"):format(num(t.targetRate) * 100) or "—", money(e.knownCost)))
-		y = y - 18
+		y = y - 16
 		local bestRecipe = t.recipes and t.recipes[1]
 		if bestRecipe then
 			T(CARD_PAD, y, CARD_INNER, fonts.small, C_TEXT,
 				("最优成品：%s · 本原料用量 %s · 其他材料 %s · 其余可行配方 %s")
 					:format(bestRecipe.name or bestRecipe.recipe or tostring(bestRecipe.item or "?"),
 						qty(bestRecipe.use), money(bestRecipe.otherCost), qty(math.max(0, #t.recipes - 1))))
-			y = y - 17
+			y = y - 15
 		end
 		if (t.skipped or 0) > 0 then
 			T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE,
 				("另有 %d 条关联配方因缺价跳过；未知不按 0"):format(t.skipped))
-			y = y - 17
+			y = y - 15
 		end
 
 		section("批次结构")
@@ -2591,7 +2597,7 @@ function ns.ShowRowTooltip(row, e, pm)
 		T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
 			("%d 个有效批次 · 已知成本 %s · 未知成本数量 %s")
 				:format(#active, money(e.knownCost), qty(e.unknownCostQuantity)))
-		y = y - 17
+		y = y - 15
 		T(CARD_PAD, y, 120, fonts.small, C_DIM, "来源 / 批次")
 		T(140, y, 50, fonts.small, C_DIM, "剩余", "RIGHT")
 		T(194, y, 130, fonts.small, C_DIM, "单价", "RIGHT")
@@ -3373,7 +3379,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.20.0"
+local WINDOW_VER = "0.21.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -4118,6 +4124,7 @@ local function ToggleWindow(show)
 	else
 		GameTooltip:Hide()
 		if ns.HideRowCard then ns.HideRowCard() end
+		if ns.CloseInventoryTransient then ns.CloseInventoryTransient() end
 		w:Hide()
 	end
 end
