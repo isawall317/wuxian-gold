@@ -2,6 +2,17 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 生产页制作成本与历次记录（0.22.0，Issue #58，基于 0.21.1）
+
+- **全部历史只读归档**：生产页不再只列 remaining>0 的 crafted 批次和四个剩余 KPI，改为「结论 → 4 KPI → 成本图表 → 筛选/排序/7 行分页」。当前角色所有有效 crafted 批次都可查，含剩余为 0、旧无 evidence、成本未完整、暴击和多产记录；只读「去选品」，不生成计划或自动制作。
+- **独立数据路径**：`ns.GetProductionReadOnlyReport()` 只取 `ns.PeekInventoryChar()`，`Business.ProductionReport` 与后续派生均不改 lots/entries。生产记录本体不调用 `GetInventoryChar()`、库存报告、价格表或产业链；全局顶部状态栏仍使用原有轻量经营/库存摘要，不属于生产数据源。没有新增 SavedVariables 字段或 DB 初始化。
+- **投料关联**：优先按 `operationID + recipeID + outputItemID + outputQuantity` 匹配 `craft_consume`；双方缺 operationID 才回退同秒及相同配方/产物/数量。run 按 time/id、entry 按 id 贪心匹配，一条 consume 只归一次。未匹配 consume 仍计入全局近 7 日原料构成；材料明细合计与批次成本不一致只提示差额，以批次为准。
+- **未知与加权口径**：`costComplete = totalCost ~= nil and evidence.costComplete ~= false`，`knownCost = totalCost or knownConsumedCost or 0`。未完整 run 没有有效单件成本，不按 0，也不参加同产物上一条完整 run 的涨跌或单件趋势。近/前 7 自然日沿用 `CalendarReport.DayStart`，趋势只取完整 run，按 `ΣtotalCost/Σquantity`；样本不足或前期为 0 保持「—」。在库 KPI 只汇总 remaining>0 的 remainingCost，未知批次另计。
+- **图表与表格**：近 7 日 7 柱按 knownCost 汇总，未完整日标 warning 色；原料构成取窗口内全部 consume，按金额降序、ID 破并列，Top 5+其他，总额为 0 不伪造条。全部/近 7 日/未完整/在库计数不随筛选变化；时间、单件、总成本、剩余可排序，nil 永远最后，主值并列按 time desc、id desc。每页 7 行，切筛选/排序回首页，数据变少夹紧页码，空态仍显示 1/1。
+- **生产悬停卡**：复用 480 宽 `WuxianCraftCardV5` 和现有对象池，显示品质标题、完整/未完整与暴击/额外、首行结论、总/已知成本、单件、剩余/产出、剩余成本、匹配材料 Top 5+其他、缺明细与差额，以及时间、配方和批次脚注。翻页、切筛选/模式、离开行与关窗清旧卡；hover 不搜索、不写库、不发聊天或调用保护 API。
+- **固定控件与安全**：日柱、构成条和 7 行表均预建，Render 只改属性/显隐；不新增事件、轮询、`NewTicker`、`OnUpdate`、受保护调用、`.toc` 文件或自动动作。账本/FIFO/定价、其他页面及 `WB:Expose` 语义不变，版本统一为 0.22.0。
+- **验证与边界**：`tests/test_production_dashboard.py` 用真实 Lua 覆盖关联/旧回退、consume 唯一归属、全部历史、未知成本、日界、加权趋势、Top 5、筛选排序分页、结论/KPI、只读入口、卡片生命周期、静态安全，以及 300 runs + 900 consumes 报告加视图 `os.clock < 100ms`。真实字体夹具以 65 条合成 run 覆盖四位 chips、箭头、暴击/额外、各列、图表/KPI/脚注和卡片槽位，重复 Render 不增加 frame/font/texture。最终全套 292 项 unittest 通过（10.284s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check` 为 0 errors / 0 warnings / 0 notes；这些只是离线回归，不是客户端看门狗实测。本 worker 未同步 AddOns、未 load/reload 或操作游戏；真实 65 次制作/166 条投料、屏幕目视、交互和看门狗仍需 coordinator/玩家验收。完整口径见 [docs/business-ledger.md](../../docs/business-ledger.md)。
+
 ## 备料页四层渐进披露（0.21.0，Issue #55，基于 0.20.0）
 
 - **只改备料与库存悬停**：今日经营、选品、生产、销售、复盘不变；复用 `DashboardUI` 和 `Dashboard.InventoryHealth`，不改账本、FIFO、定价、未知成本、报告或 `WB:Expose("inventory")`，不新增 DB 字段。

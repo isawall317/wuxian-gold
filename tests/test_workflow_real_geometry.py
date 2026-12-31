@@ -36,8 +36,21 @@ REAL_FONT_GEOMETRY_STUBS = ("uiFontStrings = {}\nuiTextures = {}\n" + GEOMETRY_S
             -- 1.60.1.71619 / 2560×1440 / ARKai_T 15px 的实机测量。
             ["全部 114 ●"] = 76, ["待核对 114 ●"] = 92,
             ["可买 0 ●"] = 62, ["成本未知 114 ●"] = 107,
-            ["全部 9999 ●"] = 83, ["待核对 9999 ●"] = 99,
+            ["全部 9999"] = 70, ["近7日 9999"] = 78,
+            ["未完整 9999"] = 86, ["在库 9999"] = 70,
+            ["全部 9999 ●"] = 83, ["近7日 9999 ●"] = 91,
+            ["未完整 9999 ●"] = 99, ["在库 9999 ●"] = 83,
+            ["待核对 9999 ●"] = 99,
             ["可买 9999 ●"] = 83, ["成本未知 9999 ●"] = 114,
+            ["时间"] = 32, ["产物"] = 32, ["产出"] = 32,
+            ["单件成本"] = 62, ["总成本"] = 48, ["状态"] = 32, ["剩余/产出"] = 78,
+            ["时间 ↑"] = 47, ["时间 ↓"] = 47,
+            ["单件成本 ↑"] = 78, ["单件成本 ↓"] = 78,
+            ["总成本 ↑"] = 62, ["总成本 ↓"] = 62,
+            ["剩余/产出 ↑"] = 84, ["剩余/产出 ↓"] = 84,
+            ["01-25 12:34"] = 81, ["1金23银 ↓3.2%"] = 98,
+            ["已知 1金23银 · 未完整"] = 151, ["完整 · 暴击 · 额外"] = 137,
+            ["9999/9999"] = 62,
             ["可做(次)"] = 57, ["可做(次) ↑"] = 72, ["可做(次) ↓"] = 72,
             ["可做 ↑"] = 47, ["可做 ↓"] = 47,
             ["原料 ↑"] = 47, ["原料 ↓"] = 47,
@@ -605,6 +618,164 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                         for field in (metric.value, metric.sub):
                             self.assertNotIn("…", field.GetText(field), "KPI key values must not be truncated: " + field.GetText(field))
                     self.assertNotIn("…", frame.conclusion.title.GetText(frame.conclusion.title))
+
+    def install_production_geometry_fixture(self):
+        self.command("生产")
+        self.lua.execute(r"""
+            testNow = 2000000
+            date = function(fmt, value)
+                local day = math.floor(value/86400)+1
+                if fmt == "*t" then return {year=1970,month=1,day=day,hour=0,min=0,sec=0} end
+                if fmt == "%m-%d %H:%M" then return ("01-%02d 12:34"):format(day) end
+                return ("01-%02d"):format(day)
+            end
+            time = function(value)
+                if type(value) == "table" then return (value.day-1)*86400 end
+                return testNow
+            end
+            local lots, entries = {}, {}
+            for index = 1, 65 do
+                local complete = index % 9 ~= 0
+                local remaining = index % 3
+                local at = testNow - (index % 14) * 86400
+                lots[index] = {id=index,itemID=200,quantity=2,remaining=remaining,time=at,source="crafted",
+                    unitCost=complete and 100 or nil,totalCost=complete and 200 or nil,
+                    remainingCost=complete and remaining*100 or nil,
+                    evidence={type="craft_result",recipeID=500,operationID=index,costComplete=complete,
+                        knownConsumedCost=complete and 200 or 50,isCrit=index%14==0,multicraft=index%14==0 and 1 or 0}}
+                entries[index] = {id=index,type="craft_consume",itemID=13468+((index+4)%6),quantity=2,
+                    knownCost=complete and 200 or 50,costComplete=complete,time=at,craftOperationID=index,
+                    evidence={recipeID=500,operationID=index,outputItemID=200,outputQuantity=2}}
+            end
+            local char = ns.PeekInventoryChar()
+            char.lots, char.entries = lots, entries
+            ns.PeekInventoryChar = function() return char end
+        """)
+        self.ns.Render(True)
+
+    def test_production_labels_kpis_charts_rows_and_footnote_fit_real_font(self):
+        self.install_production_geometry_fixture()
+        frame = self.ns.window.produceFrame
+        outer = self.rect(self.ns.window)
+        texts = [frame.conclusion.title, frame.conclusion.detail, frame.daily.subtitle,
+                 frame.mix.subtitle, frame.note, frame.status]
+        for metric in self.values(frame.kpis):
+            texts += [metric.title, metric.value, metric.sub]
+        for text in texts:
+            with self.subTest(text=text.GetText(text)):
+                self.assertNotIn("…", text.GetText(text))
+                self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) - 2)
+        for chart in (frame.daily, frame.mix):
+            chart_rect = self.rect(chart)
+            subtitle_rect = self.rect(chart.subtitle)
+            daily = self.same(chart, frame.daily)
+            slots = chart.bars if daily else chart.rows
+            previous_texts = []
+            for slot in self.values(slots):
+                slot_texts = ((slot.value, slot.date) if daily
+                              else (slot.label, slot.value))
+                for text in slot_texts:
+                    if not text.IsShown(text):
+                        continue
+                    with self.subTest(chart=chart.title.GetText(chart.title), text=text.GetText(text)):
+                        self.assertNotIn("…", text.GetText(text))
+                        self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) - 2)
+                        rect = self.rect(text)
+                        self.assertGreaterEqual(rect[1], chart_rect[1])
+                        self.assertLessEqual(rect[3], chart_rect[3])
+                        self.assertFalse(self.overlap(rect, subtitle_rect),
+                                         "chart labels must not overlap the real-font subtitle")
+                        for previous in previous_texts:
+                            self.assertFalse(self.overlap(rect, previous),
+                                             "real-font chart rows must not overlap")
+                    previous_texts.append(rect)
+        for header in self.values(frame.headers):
+            for _ in range(2 if header.spec.sortable else 1):
+                if header.spec.sortable:
+                    header.GetScript(header, "OnClick")(header)
+                text = header.fs.GetText(header.fs)
+                with self.subTest(header=text):
+                    self.assertNotIn("…", text)
+                    self.assertLessEqual(float(header.fs.GetStringWidth(header.fs)), float(header.fs._w) - 2)
+        for row in self.values(frame.rows):
+            if not row.IsShown(row):
+                continue
+            rectangles = []
+            for key, text in row.fs.items():
+                with self.subTest(column=key, text=text.GetText(text)):
+                    self.assertNotIn("…", text.GetText(text))
+                    self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) - 2)
+                    rect = self.rect(text)
+                    self.assertGreaterEqual(rect[0], outer[0])
+                    self.assertLessEqual(rect[2], outer[2])
+                    rectangles.append(rect)
+            for index, first in enumerate(rectangles):
+                for second in rectangles[index+1:]:
+                    self.assertFalse(self.overlap(first, second), "production cells must not overlap")
+        frame.sortReset.GetScript(frame.sortReset, "OnClick")(frame.sortReset)
+        self.assertEqual(frame.rows[1].fs["status"].GetText(frame.rows[1].fs["status"]), "完整 · 暴击 · 额外")
+        self.assertEqual(frame.pageText.GetText(frame.pageText), "1/10")
+
+    def test_production_four_digit_chips_and_render_use_fixed_controls(self):
+        self.install_production_geometry_fixture()
+        frame = self.ns.window.produceFrame
+        self.lua.execute(r"""
+            local original = ns.Business.ProductionView
+            ns.Business.ProductionView = function(report, state)
+                local model = original(report, state)
+                model.counts = {all=9999,recent=9999,incomplete=9999,instock=9999}
+                return model
+            end
+        """)
+        expected = {"all": "全部", "recent": "近7日", "incomplete": "未完整", "instock": "在库"}
+        before = tuple(len(self.values(self.lua.globals()[name])) for name in ("uiObjects", "uiFontStrings", "uiTextures"))
+        for active, title in expected.items():
+            chip = frame.chips[active]
+            chip.GetScript(chip, "OnClick")(chip)
+            for key, label in expected.items():
+                button = frame.chips[key]
+                text = button.GetFontString(button)
+                value = text.GetText(text)
+                wanted = "%s 9999%s" % (label, " ●" if key == active else "")
+                with self.subTest(active=active, chip=key, text=value):
+                    self.assertEqual(value, wanted)
+                    self.assertNotIn("…", value)
+                    self.assertLessEqual(float(text.GetStringWidth(text)), float(frame.chips[key].fitWidth) - 2)
+        frame.sortReset.GetScript(frame.sortReset, "OnClick")(frame.sortReset)
+        for _ in range(4):
+            self.ns.Render(True)
+        after = tuple(len(self.values(self.lua.globals()[name])) for name in ("uiObjects", "uiFontStrings", "uiTextures"))
+        self.assertEqual(after, before, "Render must only mutate preallocated chart and row controls")
+        daily_hit = frame.daily.bars[1].hit
+        self.assertIn("已知成本", daily_hit.detail)
+        daily_hit.GetScript(daily_hit, "OnEnter")(daily_hit)
+        daily_hit.GetScript(daily_hit, "OnLeave")(daily_hit)
+        mix_hit = frame.mix.rows[1].hit
+        self.assertIn("占比", mix_hit.detail)
+        mix_hit.GetScript(mix_hit, "OnEnter")(mix_hit)
+        mix_hit.GetScript(mix_hit, "OnLeave")(mix_hit)
+
+    def test_production_hover_card_real_font_fields_stay_inside_their_slots(self):
+        self.install_production_geometry_fixture()
+        frame = self.ns.window.produceFrame
+        row = frame.rows[1]
+        row.GetScript(row, "OnEnter")(row)
+        card = self.ns.card
+        self.assertEqual(card._w, 480)
+        self.assertNotIn("…", card.title.GetText(card.title))
+        self.assertNotIn("…", card.badges.GetText(card.badges))
+        objects = [card.title, card.foot]
+        objects += [card.texts[index].fs for index in range(1, int(card._ti)+1)]
+        for index in range(1, int(card._bi)+1):
+            objects += [card.bars[index].lbl, card.bars[index].val]
+        for text in objects:
+            if text._w and text.IsShown(text):
+                self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) + .01,
+                                     text.GetText(text))
+        self.assertIn("黑莲花", card.bars[1].lbl.GetText(card.bars[1].lbl))
+        self.assertIn("制作完成自动归档", card.foot.GetText(card.foot))
+        row.GetScript(row, "OnLeave")(row)
+        self.assertFalse(card.IsShown(card))
 
     def test_open_sales_drawer_has_no_real_font_overlap_or_overflow(self):
         self.command("销售")

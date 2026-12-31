@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.21.1：备料页决策清单、渐进披露与原料 FIFO 台账
+-- 无限千金（WuxianCraft）0.22.0：备料页决策清单、渐进披露与原料 FIFO 台账
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator/TSM 是可选只读来源：登录/邮箱等事件经同一个去抖计时器自动同步；手工入口保留。
@@ -1098,7 +1098,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.21.1"
+local UI_VER = "0.22.0"
 local INV_COL = {
 	{ key = "name", title = "原料", x = 14, w = 196 },
 	{ key = "physical", title = "实盘/台账", x = 218, w = 118, align = "RIGHT" },

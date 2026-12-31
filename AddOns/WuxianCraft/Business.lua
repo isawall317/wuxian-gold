@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.21.1：自动同步 Journalator/TSM 销售、FIFO 成本匹配与图表复盘派生
+-- 无限千金（WuxianCraft）0.22.0：制作成本/历次记录纯派生与经营 FIFO 报告
 -- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
@@ -984,6 +984,452 @@ function Business.CalendarReport(sales, now, dayCount)
 		if summary.count == 0 then summary.profit, summary.marginPct = nil, nil end
 	end
 	return out
+end
+
+-- ============================ 制作成本与历次记录（只读纯派生） ============================
+local function ProductionMoney(value)
+	value = Finite(value)
+	if value == nil then return "—" end
+	return ns.MoneyStr and ns.MoneyStr(value) or tostring(value)
+end
+
+local function ProductionStamp(value)
+	value = Finite(value)
+	if not value then return "—" end
+	local ok, text = pcall(date, "%m-%d %H:%M", value)
+	return ok and text or "—"
+end
+
+local function ProductionDayLabel(value)
+	local ok, text = pcall(date, "%m-%d", value)
+	return ok and text or "—"
+end
+
+local function ProductionTrendText(direction, pct)
+	if pct == nil then return "—" end
+	local arrow = direction == "down" and "↓" or direction == "up" and "↑" or "→"
+	return ("%s%.1f%%"):format(arrow, math.abs(pct))
+end
+
+function Business.ProductionWindows(now)
+	now = Finite(now) or Now()
+	local todayStart = now and DayStart(now) or nil
+	local out = { now = now, todayStart = todayStart }
+	if todayStart then
+		out.recentStart, out.recentEnd = todayStart - 6 * 86400, todayStart + 86400
+		out.previousStart, out.previousEnd = todayStart - 13 * 86400, todayStart - 6 * 86400
+	end
+	return out
+end
+
+local function ProductionPeriod()
+	return { count = 0, quantity = 0, knownCost = 0, complete = 0, incomplete = 0 }
+end
+
+local function ProductionFillPeriod(period, run)
+	period.count = period.count + 1
+	period.quantity = period.quantity + run.quantity
+	period.knownCost = period.knownCost + run.knownCost
+	if run.costComplete then period.complete = period.complete + 1
+	else period.incomplete = period.incomplete + 1 end
+end
+
+function Business.ProductionMetric(report)
+	report = type(report) == "table" and report or {}
+	local out = { total = ProductionPeriod(), recent = ProductionPeriod(), previous = ProductionPeriod(),
+		instock = { count = 0, quantity = 0, knownCost = 0, unknownCount = 0 },
+		knownCost = 0, remainingCost = 0, incomplete = 0, latestTime = nil, counts = {} }
+	local windows = Business.ProductionWindows(report.generatedAt)
+	for _, run in ipairs(type(report.runs) == "table" and report.runs or {}) do
+		ProductionFillPeriod(out.total, run)
+		out.knownCost = out.knownCost + run.knownCost
+		if not out.latestTime or run.time > out.latestTime then out.latestTime = run.time end
+		if windows.recentStart and run.time >= windows.recentStart and run.time < windows.recentEnd then
+			ProductionFillPeriod(out.recent, run)
+		elseif windows.previousStart and run.time >= windows.previousStart and run.time < windows.previousEnd then
+			ProductionFillPeriod(out.previous, run)
+		end
+		if run.remaining > 0 then
+			out.instock.count = out.instock.count + 1
+			out.instock.quantity = out.instock.quantity + run.remaining
+			if run.remainingCost ~= nil then out.instock.knownCost = out.instock.knownCost + run.remainingCost
+			else out.instock.unknownCount = out.instock.unknownCount + 1 end
+		end
+	end
+	out.incomplete, out.remainingCost = out.total.incomplete, out.instock.knownCost
+	out.completeRatePct = out.total.count > 0 and out.total.complete / out.total.count * 100 or nil
+	out.counts = { all = out.total.count, recent = out.recent.count,
+		incomplete = out.total.incomplete, instock = out.instock.count }
+	return out
+end
+
+function Business.ProductionDaily(report, now)
+	report = type(report) == "table" and report or {}
+	local windows = Business.ProductionWindows(now or report.generatedAt)
+	local out = { days = {}, knownCost = 0, average = 0, highest = 0, complete = 0, incomplete = 0 }
+	if not windows.recentStart then return out end
+	for index = 1, 7 do
+		local start = windows.recentStart + (index - 1) * 86400
+		out.days[index] = { start = start, label = ProductionDayLabel(start), today = start == windows.todayStart,
+			count = 0, quantity = 0, knownCost = 0, complete = 0, incomplete = 0, costComplete = true }
+	end
+	for _, run in ipairs(type(report.runs) == "table" and report.runs or {}) do
+		local at = run.time
+		if at >= windows.recentStart and at < windows.recentEnd then
+			local index = math.floor((at - windows.recentStart) / 86400) + 1
+			local day = out.days[index]
+			if day then
+				day.count, day.quantity = day.count + 1, day.quantity + run.quantity
+				day.knownCost = day.knownCost + run.knownCost
+				if run.costComplete then day.complete = day.complete + 1
+				else day.incomplete, day.costComplete = day.incomplete + 1, false end
+			end
+		end
+	end
+	for _, day in ipairs(out.days) do
+		out.knownCost = out.knownCost + day.knownCost
+		out.complete, out.incomplete = out.complete + day.complete, out.incomplete + day.incomplete
+		out.highest = math.max(out.highest, day.knownCost)
+	end
+	out.average = out.knownCost / 7
+	out.week = { count = out.complete + out.incomplete, knownCost = out.knownCost,
+		complete = out.complete, incomplete = out.incomplete, costComplete = out.incomplete == 0 }
+	return out
+end
+
+local function ProductionSortedMaterials(rows)
+	table.sort(rows, function(a, b)
+		if a.knownCost == b.knownCost then return (a.itemID or 0) < (b.itemID or 0) end
+		return a.knownCost > b.knownCost
+	end)
+	return rows
+end
+
+local function ProductionTopRows(all, total, includeZero)
+	local rows = {}
+	ProductionSortedMaterials(all)
+	if total == 0 and not includeZero then return rows end
+	for index = 1, math.min(5, #all) do
+		local source = all[index]
+		if includeZero or source.knownCost > 0 then
+			local row = Copy(source)
+			row.sharePct = total > 0 and source.knownCost / total * 100 or nil
+			rows[#rows + 1] = row
+		end
+	end
+	if #all > 5 then
+		local other = { name = "其他", other = true, quantity = 0, knownCost = 0, costComplete = true }
+		for index = 6, #all do
+			local row = all[index]
+			other.quantity, other.knownCost = other.quantity + row.quantity, other.knownCost + row.knownCost
+			if row.costComplete == false then other.costComplete = false end
+		end
+		other.sharePct = total > 0 and other.knownCost / total * 100 or nil
+		if includeZero or other.knownCost > 0 then rows[#rows + 1] = other end
+	end
+	return rows
+end
+
+function Business.ProductionMix(report, now)
+	report = type(report) == "table" and report or {}
+	local windows = Business.ProductionWindows(now or report.generatedAt)
+	local byItem, all = {}, {}
+	local out = { rows = {}, knownCost = 0, count = 0, completeCount = 0, incompleteCount = 0 }
+	if not windows.recentStart then return out end
+	for _, entry in ipairs(type(report.consumes) == "table" and report.consumes or {}) do
+		local at = entry.time
+		if at >= windows.recentStart and at < windows.recentEnd then
+			out.count = out.count + 1
+			if entry.costComplete == false then out.incompleteCount = out.incompleteCount + 1
+			else out.completeCount = out.completeCount + 1 end
+			out.knownCost = out.knownCost + entry.knownCost
+			local row = byItem[entry.itemID]
+			if not row then
+				row = { itemID = entry.itemID, name = entry.name, quantity = 0, knownCost = 0, costComplete = true }
+				byItem[entry.itemID], all[#all + 1] = row, row
+			end
+			row.quantity, row.knownCost = row.quantity + entry.quantity, row.knownCost + entry.knownCost
+			if entry.costComplete == false then row.costComplete = false end
+		end
+	end
+	out.rows = ProductionTopRows(all, out.knownCost, false)
+	return out
+end
+
+function Business.ProductionTrend(report, now)
+	report = type(report) == "table" and report or {}
+	local windows = Business.ProductionWindows(now or report.generatedAt)
+	local out = { currentUnit = nil, previousUnit = nil, pct = nil, direction = nil, tone = "net", insufficient = true }
+	if not windows.recentStart then return out end
+	local currentCost, currentQuantity, previousCost, previousQuantity = 0, 0, 0, 0
+	for _, run in ipairs(type(report.runs) == "table" and report.runs or {}) do
+		if run.costComplete and run.totalCost ~= nil then
+			if run.time >= windows.recentStart and run.time < windows.recentEnd then
+				currentCost, currentQuantity = currentCost + run.totalCost, currentQuantity + run.quantity
+			elseif run.time >= windows.previousStart and run.time < windows.previousEnd then
+				previousCost, previousQuantity = previousCost + run.totalCost, previousQuantity + run.quantity
+			end
+		end
+	end
+	out.currentUnit = currentQuantity > 0 and currentCost / currentQuantity or nil
+	out.previousUnit = previousQuantity > 0 and previousCost / previousQuantity or nil
+	if out.currentUnit ~= nil and out.previousUnit ~= nil and out.previousUnit > 0 then
+		out.pct = (out.currentUnit - out.previousUnit) / out.previousUnit * 100
+		out.direction = out.pct < 0 and "down" or out.pct > 0 and "up" or "flat"
+		out.tone = out.direction == "down" and "good" or out.direction == "up" and "serious" or "net"
+		out.insufficient = false
+	end
+	return out
+end
+
+local PRODUCTION_EMPTY = {
+	all = "暂无制作记录 · 首次制作完成后自动归档",
+	recent = "近7日暂无制作记录 · 可切到全部查看历次记录",
+	incomplete = "暂无成本未完整批次 · 已知成本记录均已完整",
+	instock = "暂无剩余在库制作批次 · 卖光/消耗光记录仍可在全部查看",
+}
+
+function Business.ProductionView(report, view)
+	report, view = type(report) == "table" and report or {}, type(view) == "table" and view or {}
+	local filter = PRODUCTION_EMPTY[view.filter] and view.filter or "all"
+	local sort = ({ time = true, unitCost = true, totalCost = true, remaining = true })[view.sort] and view.sort or "time"
+	local desc = view.desc ~= false
+	local metric = Business.ProductionMetric(report)
+	local windows = Business.ProductionWindows(report.generatedAt)
+	local decorated = {}
+	for index, run in ipairs(type(report.runs) == "table" and report.runs or {}) do
+		local include = filter == "all"
+			or filter == "recent" and windows.recentStart and run.time >= windows.recentStart and run.time < windows.recentEnd
+			or filter == "incomplete" and not run.costComplete
+			or filter == "instock" and run.remaining > 0
+		if include then decorated[#decorated + 1] = { run = run, order = index } end
+	end
+	local function Tie(a, b)
+		local ar, br = a.run, b.run
+		if ar.time ~= br.time then return ar.time > br.time end
+		if ar.id ~= br.id then return ar.id > br.id end
+		return a.order < b.order
+	end
+	table.sort(decorated, function(a, b)
+		local ar, br = a.run, b.run
+		local av = sort == "totalCost" and ar.knownCost or ar[sort]
+		local bv = sort == "totalCost" and br.knownCost or br[sort]
+		if av == nil or bv == nil then
+			if av ~= nil or bv ~= nil then return av ~= nil end
+		elseif av ~= bv then
+			if desc then return av > bv else return av < bv end
+		end
+		return Tie(a, b)
+	end)
+	local total, pageSize = #decorated, 7
+	local pageCount = math.max(1, math.ceil(total / pageSize))
+	local page = math.max(1, math.floor(Finite(view.page) or 1))
+	page = math.min(page, pageCount)
+	local rows, from = {}, total > 0 and (page - 1) * pageSize + 1 or 0
+	local to = math.min(total, page * pageSize)
+	if total > 0 then
+		for index = from, to do
+			local row = Copy(decorated[index].run)
+			row.run = decorated[index].run
+			rows[#rows + 1] = row
+		end
+	end
+	return { filter = filter, sort = sort, desc = desc, page = page, pageSize = pageSize,
+		pageCount = pageCount, pages = pageCount, total = total, allTotal = metric.total.count,
+		counts = metric.counts, rows = rows, from = from, to = to,
+		emptyText = total == 0 and PRODUCTION_EMPTY[filter] or nil }
+end
+
+function Business.ProductionRowConclusion(run, previousRun)
+	run = type(run) == "table" and run or {}
+	if not run.costComplete then
+		return { text = ("成本未完整 · 已知消耗 %s，单件成本不计"):format(ProductionMoney(run.knownCost)), tone = "warning" }
+	end
+	local pct = run.changePct
+	if pct == nil and previousRun and run.unitCost ~= nil and previousRun.unitCost ~= nil and previousRun.unitCost > 0 then
+		pct = (run.unitCost - previousRun.unitCost) / previousRun.unitCost * 100
+	end
+	local direction = run.changeDirection or (pct and (pct < 0 and "down" or pct > 0 and "up" or "flat") or nil)
+	local text = "单件成本 " .. ProductionMoney(run.unitCost)
+	if pct ~= nil then text = text .. " · 较该产物上次 " .. ProductionTrendText(direction, pct) end
+	return { text = text, tone = direction == "down" and "good" or direction == "up" and "serious" or "net", pct = pct }
+end
+
+function Business.ProductionConclusion(report, now)
+	report = type(report) == "table" and report or {}
+	local metric = Business.ProductionMetric(report)
+	if metric.total.count == 0 then
+		return { title = "暂无制作记录", detail = "去选品查看配方，首次制作完成后自动归档；不生成计划、不自动制作", tone = "warning" }
+	end
+	if metric.recent.count == 0 then
+		return { title = ("近7日无制作 · 累计 %d 次 / 已知成本 %s · 最近 %s")
+			:format(metric.total.count, ProductionMoney(metric.knownCost), ProductionStamp(metric.latestTime)),
+			detail = "可切到全部查看历次记录；不生成生产计划", tone = "net" }
+	end
+	if metric.recent.incomplete > 0 then
+		return { title = ("近7日制作 %d 次 · 已知成本 %s · %d 次成本未完整")
+			:format(metric.recent.count, ProductionMoney(metric.recent.knownCost), metric.recent.incomplete),
+			detail = "未完整批次不计入单件趋势；先到备料核对材料成本", tone = "warning" }
+	end
+	local trend = Business.ProductionTrend(report, now or report.generatedAt)
+	if trend.insufficient then
+		return { title = ("近7日制作 %d 次 · 已知成本 %s · 单件成本趋势 —")
+			:format(metric.recent.count, ProductionMoney(metric.recent.knownCost)),
+			detail = "完整批次不足，无法比较单件成本", tone = "net" }
+	end
+	local mix = Business.ProductionMix(report, now or report.generatedAt)
+	local top = mix.rows[1]
+	local driver = top and ("原料成本最多 %s（%s）"):format(top.name, top.sharePct and ("%.1f%%"):format(top.sharePct) or "—")
+		or "近7日暂无已知原料成本"
+	return { title = ("近7日制作 %d 次 · 已知成本 %s · 单件成本较前7日 %s")
+		:format(metric.recent.count, ProductionMoney(metric.recent.knownCost), ProductionTrendText(trend.direction, trend.pct)),
+		detail = ("%s · 在库制作成本 %s"):format(driver, ProductionMoney(metric.instock.knownCost)), tone = trend.tone }
+end
+
+function Business.ProductionKPIs(report, now)
+	report = type(report) == "table" and report or {}
+	local metric = Business.ProductionMetric(report)
+	local trend = Business.ProductionTrend(report, now or report.generatedAt)
+	local firstValue = metric.total.count == 0 and "—" or ("%d 次 · %d 件"):format(metric.recent.count, metric.recent.quantity)
+	local firstSub = metric.total.count == 0 and "暂无记录"
+		or ("累计%d次 · %s"):format(metric.total.count, ProductionStamp(metric.latestTime))
+	return {
+		{ value = firstValue, sub = firstSub, tone = "net" },
+		{ value = ProductionMoney(metric.recent.knownCost),
+			sub = ("完整%d/未完整%d · 未知不按0"):format(metric.recent.complete, metric.recent.incomplete),
+			tone = metric.recent.incomplete > 0 and "warning" or "net" },
+		{ value = ProductionTrendText(trend.direction, trend.pct),
+			sub = not trend.insufficient and ("近7日%s/件·前7日%s/件")
+				:format(ProductionMoney(trend.currentUnit), ProductionMoney(trend.previousUnit)) or "完整批次不足", tone = trend.tone },
+		{ value = ProductionMoney(metric.instock.knownCost),
+			sub = ("剩余%d批·%d件·未知%d批"):format(metric.instock.count, metric.instock.quantity, metric.instock.unknownCount),
+			tone = metric.instock.unknownCount > 0 and "warning" or "net" },
+	}
+end
+
+local function ProductionOperation(value)
+	return Finite(value) or OperationID(value)
+end
+
+function Business.ProductionReport(char, now)
+	char = type(char) == "table" and char or {}
+	now = Finite(now) or Now()
+	local out = { generatedAt = now, readOnly = true, runs = {}, consumes = {}, unmatchedConsumeCount = 0 }
+	local metadata = {}
+	local function Meta(itemID)
+		if not metadata[itemID] then
+			local value = ns.GetInventoryItem and ns.GetInventoryItem(itemID) or {}
+			metadata[itemID] = { name = type(value.name) == "string" and value.name ~= "" and value.name
+				or ("物品 #" .. tostring(itemID)), quality = Finite(value.quality) }
+		end
+		return metadata[itemID]
+	end
+	for index, lot in ipairs(type(char.lots) == "table" and char.lots or {}) do
+		if type(lot) == "table" and lot.source == "crafted" then
+			local itemID, quantity = Inventory.ParseItemID(lot.itemID), Finite(lot.quantity)
+			if itemID and quantity and quantity > 0 then
+				local evidence = type(lot.evidence) == "table" and lot.evidence or {}
+				local totalCost, knownConsumed = Finite(lot.totalCost), Finite(evidence.knownConsumedCost)
+				local complete = totalCost ~= nil and evidence.costComplete ~= false
+				local meta = Meta(itemID)
+				out.runs[#out.runs + 1] = { id = Finite(lot.id) or 0, itemID = itemID, name = meta.name,
+					quality = meta.quality, quantity = quantity, remaining = math.max(0, Finite(lot.remaining) or 0),
+					time = Finite(lot.time) or 0, recipeID = Finite(evidence.recipeID),
+					operationID = ProductionOperation(evidence.operationID), itemGUID = evidence.itemGUID,
+					unitCost = complete and Finite(lot.unitCost) or nil, totalCost = totalCost,
+					knownConsumedCost = knownConsumed, knownCost = totalCost or knownConsumed or 0,
+					costComplete = complete, remainingCost = Finite(lot.remainingCost),
+					isCrit = evidence.isCrit == true,
+					bonus = evidence.bonusCraft == true or (Finite(evidence.multicraft) or 0) > 0,
+					materials = {}, materialsMatched = 0, materialsMissing = true,
+					materialsKnownComplete = false, materialsSum = nil, materialsCostDelta = nil,
+					materialsMismatch = false, _order = index, _materialByItem = {} }
+			end
+		end
+	end
+	for index, entry in ipairs(type(char.entries) == "table" and char.entries or {}) do
+		if type(entry) == "table" and entry.type == "craft_consume" then
+			local itemID, quantity = Inventory.ParseItemID(entry.itemID), Finite(entry.quantity)
+			if itemID and quantity and quantity > 0 then
+				local evidence = type(entry.evidence) == "table" and entry.evidence or {}
+				local meta = Meta(itemID)
+				out.consumes[#out.consumes + 1] = { id = Finite(entry.id) or 0, itemID = itemID,
+					name = meta.name, quantity = quantity, knownCost = Finite(entry.knownCost) or Finite(entry.totalCost) or 0,
+					costComplete = entry.costComplete, time = Finite(entry.time) or Finite(entry.recordedAt) or 0,
+					operationID = ProductionOperation(entry.craftOperationID ~= nil and entry.craftOperationID or evidence.operationID),
+					recipeID = Finite(evidence.recipeID), outputItemID = Inventory.ParseItemID(evidence.outputItemID),
+					outputQuantity = Finite(evidence.outputQuantity), _order = index }
+			end
+		end
+	end
+	table.sort(out.runs, function(a, b)
+		if a.time == b.time then
+			if a.id == b.id then return a._order < b._order end
+			return a.id < b.id
+		end
+		return a.time < b.time
+	end)
+	table.sort(out.consumes, function(a, b)
+		if a.id == b.id then return a._order < b._order end
+		return a.id < b.id
+	end)
+	local matched = {}
+	for _, run in ipairs(out.runs) do
+		for _, entry in ipairs(out.consumes) do
+			local operationMatch = run.operationID ~= nil and entry.operationID ~= nil
+				and run.operationID == entry.operationID and run.recipeID == entry.recipeID
+				and run.itemID == entry.outputItemID and run.quantity == entry.outputQuantity
+			local legacyMatch = run.operationID == nil and entry.operationID == nil
+				and run.time == entry.time and run.recipeID == entry.recipeID
+				and run.itemID == entry.outputItemID and run.quantity == entry.outputQuantity
+			if not matched[entry] and (operationMatch or legacyMatch) then
+				matched[entry] = run
+				entry.matchedRunID = run.id
+				run.materialsMatched = run.materialsMatched + 1
+				run.materialsMissing = false
+				run.materialsSum = (run.materialsSum or 0) + entry.knownCost
+				local material = run._materialByItem[entry.itemID]
+				if not material then
+					material = { itemID = entry.itemID, name = entry.name, quantity = 0, knownCost = 0, costComplete = true }
+					run._materialByItem[entry.itemID], run.materials[#run.materials + 1] = material, material
+				end
+				material.quantity, material.knownCost = material.quantity + entry.quantity, material.knownCost + entry.knownCost
+				if entry.costComplete == false then material.costComplete = false end
+			end
+		end
+	end
+	local previousComplete = {}
+	for _, run in ipairs(out.runs) do
+		run.materialsKnownComplete = run.materialsMatched > 0
+		for _, material in ipairs(run.materials) do
+			if material.costComplete == false then run.materialsKnownComplete = false end
+		end
+		ProductionSortedMaterials(run.materials)
+		run.materialRows = ProductionTopRows(run.materials, run.materialsSum or 0, true)
+		if run.materialsSum ~= nil then
+			run.materialsCostDelta = run.knownCost - run.materialsSum
+			run.materialsMismatch = run.materialsCostDelta ~= 0
+		end
+		run._materialByItem = nil
+		local previous = previousComplete[run.itemID]
+		run.previousRun = previous
+		if run.costComplete then
+			if previous and run.unitCost ~= nil and previous.unitCost ~= nil and previous.unitCost > 0 then
+				run.changePct = (run.unitCost - previous.unitCost) / previous.unitCost * 100
+				run.changeDirection = run.changePct < 0 and "down" or run.changePct > 0 and "up" or "flat"
+			end
+			previousComplete[run.itemID] = run
+		end
+	end
+	for _, entry in ipairs(out.consumes) do if not matched[entry] then out.unmatchedConsumeCount = out.unmatchedConsumeCount + 1 end end
+	out.windows = Business.ProductionWindows(now)
+	return out
+end
+
+-- 当前角色只读入口：不调用 GetInventoryChar，不创建/规范化库存角色存档。
+function ns.GetProductionReadOnlyReport(now)
+	local char = ns.PeekInventoryChar and ns.PeekInventoryChar() or { lots = {}, entries = {} }
+	return Business.ProductionReport(char, now)
 end
 
 function Business.GoalProgress(value, target)

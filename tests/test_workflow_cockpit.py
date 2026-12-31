@@ -171,7 +171,7 @@ class WorkflowCockpitTests(unittest.TestCase):
         self.assertNotIn("待记销售 0", today)
         self.command("produce")
         production = self.text(self.ns.window.produceFrame)
-        self.assertIn("暂无已归档制作批次", production)
+        self.assertIn("暂无制作记录", production)
         self.assertIn("去选品", self.ns.window.produceFrame.pickButton.GetText(self.ns.window.produceFrame.pickButton))
         self.click(self.ns.window.produceFrame.pickButton)
         self.assertEqual(self.ns.mode, "craft")
@@ -219,7 +219,7 @@ class WorkflowCockpitTests(unittest.TestCase):
                 self.assertFalse(old_status.IsShown(old_status))
                 for button in self.values(old_tabs):
                     self.assertFalse(button.IsShown(button))
-                self.assertEqual(window._workflowVer, "0.21.1")
+                self.assertEqual(window._workflowVer, "0.22.0")
 
     def test_status_and_workflow_pages_never_initialize_saved_variables(self):
         for command in ("今日", "生产", "复盘"):
@@ -275,13 +275,24 @@ class WorkflowCockpitTests(unittest.TestCase):
 
     def test_production_lists_only_real_crafted_lots(self):
         self.lua.execute("ns.GetBusinessReadOnlyReport = function() return { today={count=0,net=0,knownProfit=0,costComplete=true}, inventory={} } end")
-        self.lua.execute("ns.GetInventoryReadOnlyReport = function() return { items={ {itemID=200,name='成品甲',ledger=3,costComplete=false,knownCost=100,holdingCost=nil, lots={ {id=9,itemID=200,quantity=5,remaining=3,time=12345,totalCost=nil,remainingCost=nil,source='crafted'} } } } } end")
+        self.lua.execute(r"""
+            local char = ns.PeekInventoryChar()
+            char.lots = {
+                {id=9,itemID=200,quantity=5,remaining=3,time=12345,totalCost=nil,remainingCost=nil,source='crafted'},
+                {id=10,itemID=200,quantity=2,remaining=0,time=12344,totalCost=200,remainingCost=0,source='crafted'},
+                {id=11,itemID=200,quantity=1,remaining=1,time=12343,totalCost=100,remainingCost=100,source='manual'},
+            }
+            char.entries = {}
+            ns.PeekInventoryChar = function() return char end
+        """)
         self.command("produce")
-        text = self.text(self.ns.window.produceFrame)
-        self.assertIn("成品甲", text)
-        self.assertIn("3/5", text)
-        self.assertIn("成本未完整", text)
-        self.assertNotIn("计划生产", text)
+        frame = self.ns.window.produceFrame
+        self.assertIn("成品甲", frame.rows[1].fs["name"].GetText(frame.rows[1].fs["name"]))
+        self.assertIn("3/5", frame.rows[1].fs["remaining"].GetText(frame.rows[1].fs["remaining"]))
+        self.assertIn("未完整", frame.rows[1].fs["status"].GetText(frame.rows[1].fs["status"]))
+        self.assertEqual(frame.rows[2].productionRun["id"], 10, "sold-out crafted runs remain in history")
+        self.assertFalse(frame.rows[3].IsShown(frame.rows[3]), "manual lots are not production runs")
+        self.assertNotIn("计划生产", self.text(frame))
 
 
 class WorkflowStaticTests(unittest.TestCase):
