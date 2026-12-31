@@ -1,4 +1,5 @@
--- 无限千金（WuxianCraft）0.22.0：生产记录悬停卡与只读经营窗口
+-- 无限千金（WuxianCraft）0.22.1：生产记录悬停卡与只读经营窗口
+-- 0.22.1：修复生产投料把 operationID=0（含 <=0、空串与 "0"）当成有效操作键；一律视为缺失并回退同秒匹配。
 -- 0.22.0：生产页复用现有卡片池展示批次成本、投料构成与差异，不新增写库或自动动作。
 -- 0.21.1：仅修正备料筛选 chips、可做排序列头及抽屉 hint 的实机字体截断；其他布局、账本、FIFO、定价与报告口径保持不变。
 -- 0.19.3：库存首屏不再建链，悬停按需补齐单行；EvalAll 不再同步计算逐配方产业链。
@@ -3491,7 +3492,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.22.0"
+local WINDOW_VER = "0.22.1"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
