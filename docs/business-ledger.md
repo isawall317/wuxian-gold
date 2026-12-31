@@ -1,4 +1,29 @@
-# 经营账本：备料决策页、自动销售同步与会计口径（0.21.1；数据源核实于 2026-12-27，本版更新于 2026-12-30）
+# 经营账本：制作成本、历次生产与会计口径（0.22.0；数据源核实于 2026-12-27，本版更新于 2026-12-31）
+
+## 0.22.0 生产页：制作成本与历次制作记录（Issue #58）
+
+生产页由「仅剩余大于 0 的 crafted 批次与 4 个剩余 KPI」改为结论、KPI、图表、筛选排序和历次记录组成的只读驾驶舱。全部有效 crafted 批次都保留，包括已经卖光或消耗光的批次；本页不生成生产计划、不自动制作，也不读取价格来估算回款。
+
+### 数据口径与纯派生
+
+- `ns.GetProductionReadOnlyReport()` 只调用当前角色的 `ns.PeekInventoryChar()`，再交给 `Business.ProductionReport(char, now)`。生产记录本体不调用 `GetInventoryChar()`、库存报告、价格表或产业链，不创建/规范化角色库存存档；全局顶部状态栏仍沿用原有轻量经营/库存摘要。报告与 `ProductionMetric/Daily/Mix/Trend/Conclusion/KPIs/View/RowConclusion` 均只创建派生表，不改写 lots/entries。
+- run 取 `source=="crafted"` 且 itemID、quantity 有效的批次，保留旧无 evidence 批次。`costComplete = totalCost ~= nil and evidence.costComplete ~= false`；`knownCost = totalCost or knownConsumedCost or 0`。未完整批次的 unitCost 为 `nil`，不参与单件比较或加权趋势，未知成本不冒充 0。remaining、remainingCost、recipeID、operationID、itemGUID、暴击和多产标记均直接保留；在库成本只汇总 remaining>0 的 remainingCost，未知批次单独计数。
+- consume 取 `craft_consume`。优先用 `operationID + recipeID + outputItemID + outputQuantity` 匹配；双方缺 operationID 时才回退到同秒及相同配方、产物、产出数量。run 按 time/id、entry 按 id 顺序贪心分配，一条 consume 只归一个 run。无法匹配的 consume 仍进入近 7 日全局原料构成。
+- run 材料按试剂聚合 quantity/knownCost/costComplete；记录匹配笔数、旧记录缺明细、材料完整性和明细合计。`materialsSum` 与 run.knownCost 不同只提示差额，卡片和汇总仍以批次成本为准。
+- 日界与 `CalendarReport` 相同：近 7 自然日为 `[todayStart-6*86400, todayStart+86400)`，前 7 日为 `[todayStart-13*86400, todayStart-6*86400)`。单件趋势只取完整批次，按 `ΣtotalCost/Σquantity` 加权；任一期样本不足或前期基数为 0 都保持「—」。行涨跌只对比同一产物上一条完整 run，time 相同按 id 先后。
+
+### 页面、图表与悬停卡
+
+- 顶部结论覆盖空记录、近 7 日未完整、正常升/降/平、完整样本不足、近 7 日无制作但有历史。4 KPI 为近 7 日制作、近 7 日已知成本、加权单件趋势、在库制作成本；副文保留完整/未完整、最近时间、前后两期单件与未知在库批次数。
+- 左图 `DashboardUI.DailyCostBars` 固定 7 柱，按当日 knownCost 绘柱，含未完整批次用 warning 色并显示逐日完整/未完整数量。右图 `CostMixBars` 固定 6 行，对窗口内所有 consume（含未匹配）按试剂聚合，金额降序、itemID 处理并列，显示 Top 5 与其他；总额 0 保持空态。两图只修改预建控件，悬停用 GameTooltip。
+- 全部/近 7 日/未完整/在库 chips 的计数不随当前筛选变化。时间、单件成本、总成本（knownCost）、剩余支持升降排序，nil 始终最后，主值相同按 time desc、id desc，保证确定性。每页 7 行，切筛选/排序回第 1 页，数据变少夹紧页码，单页仍显示 1/1；另有「回到最新」。四类空筛选各有独立文案。
+- 480 宽 `WuxianCraftCardV5` 新增 productionRun 分支，复用现有对象池、文字截断、屏幕夹紧与隐藏路径。卡片包含品质标题、成本/暴击/额外徽标、首行结论、总成本或已知成本、单件、剩余/产出与剩余成本、Top 5+其他原料构成，以及缺明细和差额提示；脚注保留时间、配方、批次与自动归档来源。翻页、切筛选、切模式、离开行和关窗都会隐藏旧卡。
+
+### 离线验证与未实机项
+
+`tests/test_production_dashboard.py` 用真实 Lua 覆盖完整/未完整成本、剩余为 0、暴击/额外、操作键与同秒匹配、consume 唯一归属、未匹配全局构成、明细差额、自然日边界、加权趋势、Top 5+其他、四类筛选、稳定排序、分页夹紧、结论/KPI、只读入口和悬停生命周期。300 runs + 900 consumes 的报告加视图以 `os.clock` 断言小于 100ms，避免把离线报告扩成客户端看门狗风险。
+
+真实字体几何夹具使用 65 条合成制作记录，覆盖四位筛选计数及 ` ●`、排序箭头、完整/暴击/额外状态、各列、结论、KPI、两图副题、分页、脚注和卡片文字槽位；重复 Render 的 frame/font/texture 数量不变。最终离线验证：全套 292 项 unittest 通过（10.284s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check` 为 0 errors / 0 warnings / 0 notes。没有新增 `.toc` 文件、SavedVariables/事件、轮询、`NewTicker`、`OnUpdate`、受保护调用或自动动作。本 worker 未同步游戏 AddOns，未 load/reload 或操作游戏；真实存档的 65 次制作/166 条投料、屏幕目视和客户端看门狗仍需 coordinator/玩家验收。
 
 ## 阶段 0：可确证字段与边界
 

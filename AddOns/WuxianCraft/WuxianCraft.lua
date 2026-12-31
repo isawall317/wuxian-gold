@@ -1,4 +1,5 @@
--- 无限千金（WuxianCraft）0.21.1：备料页四层渐进披露与共享库存悬停结论
+-- 无限千金（WuxianCraft）0.22.0：生产记录悬停卡与只读经营窗口
+-- 0.22.0：生产页复用现有卡片池展示批次成本、投料构成与差异，不新增写库或自动动作。
 -- 0.21.1：仅修正备料筛选 chips、可做排序列头及抽屉 hint 的实机字体截断；其他布局、账本、FIFO、定价与报告口径保持不变。
 -- 0.19.3：库存首屏不再建链，悬停按需补齐单行；EvalAll 不再同步计算逐配方产业链。
 -- 0.19.1：seller 名称解析按物品表引用建立一次只读索引；同步去抖优先使用可取消的 C_Timer.NewTimer。
@@ -2353,7 +2354,8 @@ function ns.ShowRowTooltip(row, e, pm)
 		t.accent:SetSize(w, 2); t.accent:SetColorTexture(accent[1], accent[2], accent[3], 0.92)
 	end
 
-	local function bar(yy, lbl, frac, col, valStr, valCol)
+	local function bar(yy, lbl, frac, col, valStr, valCol, labelWidth)
+		labelWidth = labelWidth or 52
 		c._bi = c._bi + 1
 		local b = c.bars[c._bi]
 		if not b then
@@ -2365,9 +2367,10 @@ function ns.ShowRowTooltip(row, e, pm)
 			c.bars[c._bi] = b
 		end
 		b.lbl:Show(); b.lbl:ClearAllPoints(); b.lbl:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, yy)
+		b.lbl:SetWidth(labelWidth)
 		SetFS(b.lbl, fonts.small)
-		b.lbl:SetText(lbl); b.lbl:SetTextColor(C_DIM[1], C_DIM[2], C_DIM[3])
-		local tx, tw = 68, 300
+		b.lbl:SetText(Fits(c, fonts.small, lbl or "", labelWidth)); b.lbl:SetTextColor(C_DIM[1], C_DIM[2], C_DIM[3])
+		local tx, tw = CARD_PAD + labelWidth, CARD_INNER - labelWidth - 96
 		b.track:Show(); b.track:ClearAllPoints(); b.track:SetPoint("TOPLEFT", c, "TOPLEFT", tx, yy - 4)
 		b.track:SetSize(tw, 8); b.track:SetColorTexture(1, 1, 1, 0.09)
 		b._indeterminate = frac == nil
@@ -2428,6 +2431,114 @@ function ns.ShowRowTooltip(row, e, pm)
 			end
 			prevV = v
 		end
+	end
+
+	if e.productionRun then
+		-- 生产记录分支只消费报告快照；不写库、不搜索、不打开制作面板，也不触发库存/产业链计算。
+		local run = e.productionRun
+		local num = FiniteNumber
+		local function money(value)
+			value = num(value)
+			return value ~= nil and MoneyStr(value) or "—"
+		end
+		local function qty(value)
+			value = num(value)
+			return value ~= nil and tostring(value) or "—"
+		end
+		local badges = {}
+		badges[#badges + 1] = ColorHex(run.costComplete and GREEN or ORANGE)
+			.. (run.costComplete and "[成本完整]|r" or "[成本未完整]|r")
+		if run.isCrit then badges[#badges + 1] = ColorHex(GOLD) .. "[暴击]|r" end
+		if run.bonus then badges[#badges + 1] = ColorHex(SOFT) .. "[额外]|r" end
+		c.badges:SetText(table.concat(badges, " "))
+		c.badges:ClearAllPoints(); c.badges:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, -15)
+		local badgeWidth = c.badges:GetStringWidth() or 0
+		local titleWidth = math.max(60, CARD_INNER - badgeWidth - 12)
+		c.title:SetWidth(titleWidth)
+		c.title:SetText(Fits(c, fonts.title, run.name or ("物品 #" .. tostring(run.itemID or "—")), titleWidth))
+		c.title:SetTextColor(QualityColor(run.quality or 1))
+		local rowConclusion = ns.Business and ns.Business.ProductionRowConclusion
+			and ns.Business.ProductionRowConclusion(run, e.previousRun)
+			or { text = "制作记录 · 成本口径见下方", tone = "net" }
+		local conclusionColor = rowConclusion.tone == "good" and GREEN
+			or rowConclusion.tone == "serious" and ORANGE
+			or rowConclusion.tone == "warning" and ORANGE or C_TEXT
+		T(CARD_PAD, y, CARD_INNER, fonts.body, conclusionColor, rowConclusion.text)
+		y = y - 18
+
+		local tileW, gap = 142, 10
+		local function metric(x, width, label, value, sub, col)
+			tile(x, y, width, 64, col)
+			T(x + 10, y - 8, width - 20, fonts.small, C_DIM, label)
+			T(x + 10, y - 22, width - 20, fonts.huge, col, value)
+			T(x + 10, y - 50, width - 20, fonts.small, col, sub)
+		end
+		metric(CARD_PAD, tileW, run.costComplete and "总成本" or "已知成本", money(run.knownCost),
+			run.costComplete and "成本完整" or "成本未完整", run.costComplete and GREEN or ORANGE)
+		metric(CARD_PAD + tileW + gap, tileW, "单件成本", money(run.unitCost),
+			run.costComplete and (run.changePct ~= nil and "较该产物上次有变化" or "无同产物上次完整记录") or "不计单件趋势",
+			run.unitCost ~= nil and C_TEXT or ORANGE)
+		metric(CARD_PAD + 2 * (tileW + gap), CARD_INNER - 2 * (tileW + gap), "剩余 / 产出",
+			qty(run.remaining) .. " / " .. qty(run.quantity), "剩余成本 " .. money(run.remainingCost),
+			run.remainingCost ~= nil and C_TEXT or ORANGE)
+		y = y - 68
+
+		section("本次原料成本构成", ("匹配 %d 笔"):format(run.materialsMatched or 0))
+		if run.materialsMissing then
+			T(CARD_PAD, y, CARD_INNER, fonts.body, ORANGE, "未关联投料明细（旧记录或缺少操作ID）")
+			y = y - 18
+		else
+			for _, material in ipairs(run.materialRows or {}) do
+				local share = num(material.sharePct)
+				local valueText = money(material.knownCost) .. " · " .. (share and ("%.1f%%"):format(share) or "—")
+				if material.costComplete == false then valueText = valueText .. " *" end
+				bar(y, ("%s ×%s"):format(material.name or "—", qty(material.quantity)), share and share / 100 or nil,
+					{ 0.224, 0.529, 0.898 }, valueText, material.costComplete == false and ORANGE or C_TEXT, 150)
+				y = y - 22
+			end
+			if run.materialsMismatch then
+				T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE,
+					("明细合计与批次记录差 %s（以批次为准）"):format(money(math.abs(num(run.materialsCostDelta) or 0))))
+				y = y - 18
+			end
+			if run.materialsKnownComplete == false then
+				T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE, "带 * 的投料缺成本；未知不按 0")
+				y = y - 18
+			end
+		end
+		c.foot:SetText(("时间 %s · 配方 #%s · 批次 #%s · 制作完成自动归档 · 未知不按0")
+			:format(tostring(run.time and date("%m-%d %H:%M", run.time) or "—"), tostring(run.recipeID or "—"), tostring(run.id or "—")))
+		for i = c._ti + 1, #c.texts do c.texts[i].fs:Hide() end
+		for i = c._bi + 1, #c.bars do
+			local b = c.bars[i]; b.track:Hide(); b.fill:Hide(); b.lbl:Hide(); b.val:Hide()
+		end
+		for i = c._si + 1, #c.seps do c.seps[i]:Hide() end
+		for i = c._spi + 1, #c.sparks do c.sparks[i]:Hide() end
+		for i = c._tli + 1, #c.tiles do c.tiles[i].bg:Hide(); c.tiles[i].accent:Hide() end
+		for i = c._tki + 1, #c.ticks do c.ticks[i]:Hide() end
+		for i = c._sti + 1, #c.stripes do c.stripes[i]:Hide() end
+		c.foot:ClearAllPoints()
+		c.foot:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, y - 4)
+		local footHeight = c.foot:GetStringHeight() or 0
+		if footHeight <= 0 then footHeight = 24 end
+		y = y - 4 - footHeight
+		c:SetSize(CARD_W, -y + 4)
+		c:ClearAllPoints()
+		local point, relativePoint, offsetX = "TOPLEFT", "TOPRIGHT", 10
+		if type(row.GetLeft) == "function" and type(row.GetRight) == "function"
+			and UIParent and type(UIParent.GetWidth) == "function" then
+			local okLeft, left = pcall(row.GetLeft, row)
+			local okRight, right = pcall(row.GetRight, row)
+			local okWidth, screenWidth = pcall(UIParent.GetWidth, UIParent)
+			left, right, screenWidth = okLeft and FiniteNumber(left) or nil,
+				okRight and FiniteNumber(right) or nil, okWidth and FiniteNumber(screenWidth) or nil
+			if left and right and screenWidth and right + 10 + CARD_W > screenWidth and left - 10 - CARD_W >= 0 then
+				point, relativePoint, offsetX = "TOPRIGHT", "TOPLEFT", -10
+			end
+		end
+		c:SetPoint(point, row, relativePoint, offsetX, 14)
+		c:Show()
+		return
 	end
 
 	if e.inventoryItem then
@@ -3325,6 +3436,7 @@ function ns.SetMode(mode)
 	if ns.mode == "craft" or ns.mode == "vendor" then ns.pickTab = ns.mode end
 	local w = ns.window
 	if not w then return end
+	if ns.HideRowCard then ns.HideRowCard() end
 	local craft = ns.mode == "craft"
 	local vendor = ns.mode == "vendor"
 	for modeName, b in pairs(w.modeButtons or {}) do
@@ -3379,7 +3491,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.21.1"
+local WINDOW_VER = "0.22.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then

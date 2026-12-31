@@ -173,31 +173,46 @@ class ChartPageTests(unittest.TestCase):
         self.assertIn("长库龄", self.text(conclusion.title))
 
     def test_production_summarizes_only_crafted_remaining_lots_without_zeroing_unknown(self):
-        self.install_report([], [self.lua.table(itemID=1, name="成品", conservativeNet=100,
-            holdingCost=800, knownCost=800, costComplete=True, physical=5, difference=0,
-            lots=self.lua.table(
-                self.lua.table(id=1, itemID=1, quantity=5, remaining=3, time=100, totalCost=600,
-                    remainingCost=300, source="crafted"),
-                self.lua.table(id=2, itemID=1, quantity=2, remaining=2, time=90, totalCost=None,
-                    remainingCost=None, source="crafted"),
-                self.lua.table(id=3, itemID=1, quantity=1, remaining=1, time=80, totalCost=200,
-                    remainingCost=200, source="manual")))])
+        self.install_report([])
+        self.lua.globals().productionLots = self.lua.table(
+            self.lua.table(id=1, itemID=1, quantity=5, remaining=3, time=100, totalCost=600,
+                remainingCost=300, source="crafted"),
+            self.lua.table(id=2, itemID=1, quantity=2, remaining=2, time=90, totalCost=None,
+                remainingCost=None, source="crafted"),
+            self.lua.table(id=3, itemID=1, quantity=1, remaining=1, time=80, totalCost=200,
+                remainingCost=200, source="manual"))
+        self.lua.execute(r"""
+            local char = ns.PeekInventoryChar()
+            char.lots, char.entries = productionLots, {}
+            ns.PeekInventoryChar = function() return char end
+        """)
         self.command("produce")
         frame = self.ns.window.produceFrame
-        self.assertEqual(self.text(frame.kpis[1].value), "2")
-        self.assertEqual(self.text(frame.kpis[2].value), "5")
-        self.assertEqual(self.text(frame.kpis[3].value), "5银")
-        self.assertIn("未知 1", self.text(frame.kpis[4].sub))
+        self.assertEqual(self.text(frame.kpis[1].value), "0 次 · 0 件")
+        self.assertIn("累计2次", self.text(frame.kpis[1].sub))
+        self.assertEqual(self.text(frame.kpis[3].value), "—")
+        self.assertIn("未知1", self.text(frame.kpis[4].sub))
         self.assertIn("3银", self.text(frame.kpis[4].value))
+        visible = [row for row in frame.rows.values() if row.IsShown(row)]
+        self.assertEqual(len(visible), 2, "manual lots stay excluded while all crafted lots remain visible")
 
     def test_production_with_no_price_has_unknown_recovery_not_zero(self):
-        self.install_report([], [self.lua.table(itemID=1, name="成品", conservativeNet=None,
-            lots=self.lua.table(self.lua.table(id=1, itemID=1, quantity=2, remaining=2, time=100,
-                remainingCost=300, source="crafted")))])
+        self.install_report([])
+        self.lua.globals().productionLots = self.lua.table(
+            self.lua.table(id=1, itemID=1, quantity=2, remaining=2, time=2000000,
+                totalCost=None, remainingCost=300, source="crafted"))
+        self.lua.execute(r"""
+            local char = ns.PeekInventoryChar()
+            char.lots, char.entries = productionLots, {}
+            ns.PeekInventoryChar = function() return char end
+        """)
         self.command("produce")
         frame = self.ns.window.produceFrame
         self.assertEqual(self.text(frame.kpis[3].value), "—")
-        self.assertIn("缺价", self.text(frame.kpis[3].sub))
+        self.assertIn("完整批次不足", self.text(frame.kpis[3].sub))
+        self.assertIn("未完整1", self.text(frame.kpis[2].sub))
+        self.assertEqual(self.text(frame.kpis[4].value), "3银")
+        self.assertNotIn("缺价", self.text(frame.kpis[3].sub), "production reports never read the price table")
 
     def test_today_inventory_estimate_distinguishes_missing_from_zero(self):
         self.install_report([], [self.lua.table(itemID=1, name="原料", knownCost=100,
