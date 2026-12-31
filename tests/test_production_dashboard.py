@@ -163,6 +163,121 @@ class ProductionDashboardTests(unittest.TestCase):
         self.assertTrue(ordered[1]["materialsMissing"])
         self.assertEqual(report["unmatchedConsumeCount"], 0)
 
+    def test_zero_operation_batches_only_match_same_second_consumes(self):
+        runs = (
+            self.make_run(lot_id=1, at=NOW-3600, total=180, operation=0),
+            self.make_run(lot_id=2, at=NOW-3000, total=90, operation=0),
+            self.make_run(lot_id=3, at=NOW-2400, total=60, operation=0),
+            self.make_run(lot_id=4, at=NOW-1800, total=40, operation=0),
+        )
+        consumes = (
+            self.consume(entry_id=1, item_id=13468, at=NOW-3600, known=100, operation=0),
+            self.consume(entry_id=2, item_id=13469, at=NOW-3600, known=50, operation=0),
+            self.consume(entry_id=3, item_id=13470, at=NOW-3600, known=30, operation=0),
+            self.consume(entry_id=4, item_id=13468, at=NOW-3000, known=70, operation=0),
+            self.consume(entry_id=5, item_id=13469, at=NOW-3000, known=20, operation=0),
+            self.consume(entry_id=6, item_id=13468, at=NOW-2400, known=10, operation=0),
+            self.consume(entry_id=7, item_id=13469, at=NOW-2400, known=20, operation=0),
+            self.consume(entry_id=8, item_id=13470, at=NOW-2400, known=30, operation=0),
+            self.consume(entry_id=9, item_id=13468, at=NOW-1800, known=40, operation=0),
+        )
+        report = self.report(runs, consumes)
+        expected = {1: (3, 180), 2: (2, 90), 3: (3, 60), 4: (1, 40)}
+        by_id = {run["id"]: run for run in report["runs"].values()}
+        for run_id, (matched, total) in expected.items():
+            run = by_id[run_id]
+            self.assertIsNone(run["operationID"])
+            self.assertEqual(run["materialsMatched"], matched)
+            self.assertEqual(run["materialsSum"], total)
+            self.assertEqual(run["materialsCostDelta"], 0)
+            self.assertFalse(run["materialsMismatch"])
+            self.assertFalse(run["materialsMissing"])
+        self.assertEqual(report["unmatchedConsumeCount"], 0)
+        assigned = {entry["matchedRunID"] for entry in report["consumes"].values()}
+        self.assertEqual(assigned, {1, 2, 3, 4})
+
+    def test_invalid_operation_ids_are_treated_as_missing_for_runs_and_consumes(self):
+        for raw in (0, "0", " 0 ", -1, "-5", "", "   ", None):
+            with self.subTest(operation=raw):
+                early = self.make_run(lot_id=1, at=NOW-500, total=100, operation=raw)
+                late = self.make_run(lot_id=2, at=NOW-400, total=100, operation=raw)
+                same = self.consume(entry_id=1, at=NOW-500, known=100, operation=raw)
+                later = self.consume(entry_id=2, at=NOW-300, known=50, operation=raw)
+                report = self.report((early, late), (same, later))
+                first, second = report["runs"][1], report["runs"][2]
+                self.assertIsNone(first["operationID"])
+                self.assertIsNone(second["operationID"])
+                self.assertEqual(first["materialsMatched"], 1)
+                self.assertEqual(first["materialsSum"], 100)
+                self.assertEqual(first["materialsCostDelta"], 0)
+                self.assertEqual(second["materialsMatched"], 0)
+                self.assertTrue(second["materialsMissing"])
+                self.assertEqual(report["unmatchedConsumeCount"], 1)
+                self.assertEqual(report["consumes"][1]["matchedRunID"], 1)
+                self.assertIsNone(report["consumes"][2]["matchedRunID"])
+
+    def test_positive_and_non_numeric_string_operation_ids_remain_valid(self):
+        too_long = "x" * 129
+        runs = (
+            self.make_run(lot_id=1, at=NOW-500, total=200, operation=42),
+            self.make_run(lot_id=2, at=NOW-500, total=150, operation="craft-op-abc"),
+            self.make_run(lot_id=3, at=NOW-500, total=120, operation="7"),
+            self.make_run(lot_id=4, at=NOW-500, total=110, operation=8),
+            self.make_run(lot_id=5, at=NOW-500, total=100, operation=too_long),
+        )
+        consumes = (
+            self.consume(entry_id=1, item_id=13468, at=NOW-900, known=200, operation=42),
+            self.consume(entry_id=2, item_id=13469, at=NOW-900, known=150, operation="craft-op-abc"),
+            self.consume(entry_id=3, item_id=13470, at=NOW-900, known=120, operation=7),
+            self.consume(entry_id=4, item_id=13471, at=NOW-900, known=110, operation="8"),
+            self.consume(entry_id=5, item_id=13472, at=NOW-900, known=100, operation=too_long),
+        )
+        report = self.report(runs, consumes)
+        by_id = {run["id"]: run for run in report["runs"].values()}
+        self.assertEqual(by_id[1]["operationID"], 42)
+        self.assertEqual(by_id[2]["operationID"], "craft-op-abc")
+        self.assertEqual(by_id[3]["operationID"], 7)
+        self.assertEqual(by_id[4]["operationID"], 8)
+        self.assertIsNone(by_id[5]["operationID"])
+        for run_id in (1, 2, 3, 4):
+            self.assertEqual(by_id[run_id]["materialsMatched"], 1)
+            self.assertEqual(by_id[run_id]["materialsCostDelta"], 0)
+        self.assertEqual(by_id[5]["materialsMatched"], 0)
+        self.assertTrue(by_id[5]["materialsMissing"])
+        self.assertEqual(report["unmatchedConsumeCount"], 1)
+
+    def test_batch_226_shape_does_not_swallow_many_legacy_consumes(self):
+        batch_226 = self.make_run(lot_id=226, at=NOW-4000, total=1829, operation=0,
+                                  recipe=600, item_id=300, quantity=1, remaining=0, remaining_cost=0)
+        batch_308 = self.make_run(lot_id=308, at=NOW-3000, total=1375, operation=0,
+                                  recipe=600, item_id=300, quantity=1, remaining=0, remaining_cost=0)
+        legacy = [
+            self.consume(entry_id=index, item_id=13468, quantity=1, at=NOW-8000 + index * 7,
+                         known=900 + index, operation=0, recipe=600, output=300, output_quantity=1)
+            for index in range(1, 41)
+        ]
+        same_second = [
+            self.consume(entry_id=41, item_id=13468, quantity=1, at=NOW-3000, known=1180,
+                         operation=0, recipe=600, output=300, output_quantity=1),
+            self.consume(entry_id=42, item_id=13469, quantity=1, at=NOW-3000, known=155,
+                         operation=0, recipe=600, output=300, output_quantity=1),
+            self.consume(entry_id=43, item_id=13470, quantity=1, at=NOW-3000, known=40,
+                         operation=0, recipe=600, output=300, output_quantity=1),
+        ]
+        report = self.report((batch_226, batch_308), legacy + same_second)
+        by_id = {run["id"]: run for run in report["runs"].values()}
+        broken = by_id[226]
+        self.assertEqual(broken["materialsMatched"], 0)
+        self.assertTrue(broken["materialsMissing"])
+        self.assertIsNone(broken["materialsSum"])
+        self.assertIsNone(broken["materialsCostDelta"])
+        fixed = by_id[308]
+        self.assertEqual(fixed["materialsMatched"], 3)
+        self.assertEqual(fixed["materialsSum"], 1375)
+        self.assertEqual(fixed["materialsCostDelta"], 0)
+        self.assertFalse(fixed["materialsMismatch"])
+        self.assertEqual(report["unmatchedConsumeCount"], 40)
+
     def test_unmatched_consumes_stay_in_global_mix_and_batch_cost_wins_delta(self):
         run = self.make_run(lot_id=1, total=1000, known=1000)
         matched = self.consume(entry_id=1, quantity=1, known=600)
@@ -411,6 +526,39 @@ class ProductionDashboardTests(unittest.TestCase):
         self.assertEqual(len(self.lua.globals().budgetReport["runs"]), 300)
         self.assertEqual(len(self.lua.globals().budgetView["rows"]), 7)
         self.assertLess(self.lua.globals().productionElapsed, .100)
+
+    def test_300_zero_operation_runs_and_900_consumes_stay_inside_budget(self):
+        self.lua.execute(r"""
+            local lots, entries = {}, {}
+            for index = 1, 300 do
+                local at = testNow - index * 60
+                lots[index] = {id=index,itemID=200,quantity=2,remaining=0,time=at,source="crafted",
+                    unitCost=150,totalCost=300,remainingCost=0,evidence={type="craft_result",recipeID=500,
+                    operationID=0,costComplete=true,knownConsumedCost=300}}
+                for reagent = 1, 3 do
+                    local id = (index-1)*3+reagent
+                    entries[id] = {id=id,type="craft_consume",itemID=13468+reagent,quantity=1,knownCost=100,
+                        costComplete=true,time=at,craftOperationID=0,evidence={recipeID=500,operationID=0,
+                        outputItemID=200,outputQuantity=2}}
+                end
+            end
+            local legacyChar = {lots=lots,entries=entries}
+            local started = os.clock()
+            legacyReport = ns.Business.ProductionReport(legacyChar, testNow)
+            legacyView = ns.Business.ProductionView(legacyReport, {filter="all",sort="time",desc=true,page=1})
+            legacyElapsed = os.clock() - started
+            legacyMatchedRuns, legacyUnmatched = 0, legacyReport.unmatchedConsumeCount
+            for _, run in ipairs(legacyReport.runs) do
+                if run.materialsMatched == 3 and run.materialsSum == 300 and run.materialsCostDelta == 0 then
+                    legacyMatchedRuns = legacyMatchedRuns + 1
+                end
+            end
+        """)
+        self.assertEqual(len(self.lua.globals().legacyReport["runs"]), 300)
+        self.assertEqual(len(self.lua.globals().legacyView["rows"]), 7)
+        self.assertEqual(self.lua.globals().legacyMatchedRuns, 300)
+        self.assertEqual(self.lua.globals().legacyUnmatched, 0)
+        self.assertLess(self.lua.globals().legacyElapsed, .100)
 
 
 @unittest.skipIf(LuaRuntime is None, "install lupa to execute Lua")

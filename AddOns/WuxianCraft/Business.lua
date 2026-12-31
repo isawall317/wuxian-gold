@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.22.0：制作成本/历次记录纯派生与经营 FIFO 报告
+-- 无限千金（WuxianCraft）0.22.1：制作成本/历次记录纯派生与经营 FIFO 报告
 -- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
@@ -1308,7 +1308,16 @@ function Business.ProductionKPIs(report, now)
 end
 
 local function ProductionOperation(value)
-	return Finite(value) or OperationID(value)
+	if type(value) == "number" then
+		local number = Finite(value)
+		return number and number > 0 and number or nil
+	end
+	if type(value) ~= "string" then return nil end
+	local text = Trim(value)
+	if text == "" or text == "0" then return nil end
+	local number = Finite(text)
+	if number then return number > 0 and number or nil end
+	return OperationID(text)
 end
 
 function Business.ProductionReport(char, now)

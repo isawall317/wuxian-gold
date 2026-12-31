@@ -1,4 +1,19 @@
-# 经营账本：制作成本、历次生产与会计口径（0.22.0；数据源核实于 2026-12-27，本版更新于 2026-12-31）
+# 经营账本：制作成本、历次生产与会计口径（0.22.1；数据源核实于 2026-12-27，本版更新于 2026-12-31）
+
+## 0.22.1 修复生产投料把 operationID=0 当有效键（Issue #60）
+
+0.22.0 的 `Business.ProductionOperation` 用 `Finite(value) or OperationID(value)` 解析操作键，`0` 为真值，被当成有效操作键；匹配时只要 operationID=0 且 recipeID/outputItemID/outputQuantity 相同，就会把所有未分配投料全部分配给第一个批次。
+
+### 实机证据与修复口径
+
+- 实机存档（65 次制作、166 条 `craft_consume`）：47 个 crafted 批次的 `evidence.operationID` 为 `0`、18 个为正数；119 条 consume 的 `craftOperationID` 与 `evidence.operationID` 为 `0`、47 条为正数。旧逻辑下只有 25 个批次匹配到投料，40 个批次错误「未关联投料明细」；批次 `#226`（真实成本 1829 铜）吞并 40 条投料、明细合计 36419 铜（差 -34590）；`#308` 本应匹配同秒 3 条投料（1180+155+40=1375）却显示 0 条。
+- `Business.ProductionOperation` 现在把数值 `<= 0`（含 `0`）、`nil`、空串/纯空白、去空白后等于 `"0"` 的字符串一律返回 `nil`，视为缺少操作键；正数保留，非空且不为 `"0"` 的非数值字符串沿用原有长度限制保留（如 `"craft-op-abc"`，最长 128 字符）。正数与可转数值的正数字符串仍归一为同一数值，可互相匹配。
+- 有效操作键的批次仍必须 `operationID + recipeID + outputItemID + outputQuantity` 全匹配（不要求同秒）；缺操作键的批次仅与缺操作键的投料按 `time + recipeID + outputItemID + outputQuantity` 同秒回退；一条 consume 只归一个 run，未匹配 consume 仍进入全局原料构成。其余 0.22.0 口径、UI、卡片、排序、分页、只读入口与安全约束不变。
+- 仅把 `0` 视为缺失后按现有同秒回退对实机存档离线模拟：65/65 批次全部匹配、166/166 条投料唯一归属、0 条未匹配、0 条差额、每批次最多 5 条投料。
+
+### 回归与验证
+
+`tests/test_production_dashboard.py` 新增：多个 `operationID=0` 批次（3 批各 2–3 条同秒投料 + 1 个不同秒批次）逐批核对 `materialsMatched`、`materialsSum`、`materialsCostDelta == 0` 与 `unmatchedConsumeCount == 0`；`0`、`"0"`（含首尾空白）、负数、空串、纯空白与 `nil` 均视为缺失并按同秒回退，正数与有效字符串操作键保持跨秒匹配、超长字符串视为缺失；`#226` 形态的 40 条同配方/产物/数量 legacy 投料不被单批次吞并，`#308` 同秒 3 条投料合计 1375 且差额 0、未匹配 40；300 个 `operationID=0` runs + 900 consumes 的报告加视图 `os.clock < 100ms`。全套 297 项 unittest 通过（7.469s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check` 为 0 errors / 0 warnings / 0 notes。本 worker 未同步游戏 AddOns，未 load/reload 或操作游戏；实机存档复核、真实字体与客户端看门狗仍需 coordinator/玩家验收。
 
 ## 0.22.0 生产页：制作成本与历次制作记录（Issue #58）
 
@@ -8,7 +23,7 @@
 
 - `ns.GetProductionReadOnlyReport()` 只调用当前角色的 `ns.PeekInventoryChar()`，再交给 `Business.ProductionReport(char, now)`。生产记录本体不调用 `GetInventoryChar()`、库存报告、价格表或产业链，不创建/规范化角色库存存档；全局顶部状态栏仍沿用原有轻量经营/库存摘要。报告与 `ProductionMetric/Daily/Mix/Trend/Conclusion/KPIs/View/RowConclusion` 均只创建派生表，不改写 lots/entries。
 - run 取 `source=="crafted"` 且 itemID、quantity 有效的批次，保留旧无 evidence 批次。`costComplete = totalCost ~= nil and evidence.costComplete ~= false`；`knownCost = totalCost or knownConsumedCost or 0`。未完整批次的 unitCost 为 `nil`，不参与单件比较或加权趋势，未知成本不冒充 0。remaining、remainingCost、recipeID、operationID、itemGUID、暴击和多产标记均直接保留；在库成本只汇总 remaining>0 的 remainingCost，未知批次单独计数。
-- consume 取 `craft_consume`。优先用 `operationID + recipeID + outputItemID + outputQuantity` 匹配；双方缺 operationID 时才回退到同秒及相同配方、产物、产出数量。run 按 time/id、entry 按 id 顺序贪心分配，一条 consume 只归一个 run。无法匹配的 consume 仍进入近 7 日全局原料构成。
+- consume 取 `craft_consume`。优先用 `operationID + recipeID + outputItemID + outputQuantity` 匹配；双方缺 operationID（`<= 0`、空串、去空白后的 `"0"` 均视为缺失，见 0.22.1）时才回退到同秒及相同配方、产物、产出数量。run 按 time/id、entry 按 id 顺序贪心分配，一条 consume 只归一个 run。无法匹配的 consume 仍进入近 7 日全局原料构成。
 - run 材料按试剂聚合 quantity/knownCost/costComplete；记录匹配笔数、旧记录缺明细、材料完整性和明细合计。`materialsSum` 与 run.knownCost 不同只提示差额，卡片和汇总仍以批次成本为准。
 - 日界与 `CalendarReport` 相同：近 7 自然日为 `[todayStart-6*86400, todayStart+86400)`，前 7 日为 `[todayStart-13*86400, todayStart-6*86400)`。单件趋势只取完整批次，按 `ΣtotalCost/Σquantity` 加权；任一期样本不足或前期基数为 0 都保持「—」。行涨跌只对比同一产物上一条完整 run，time 相同按 id 先后。
 
@@ -21,9 +36,9 @@
 
 ### 离线验证与未实机项
 
-`tests/test_production_dashboard.py` 用真实 Lua 覆盖完整/未完整成本、剩余为 0、暴击/额外、操作键与同秒匹配、consume 唯一归属、未匹配全局构成、明细差额、自然日边界、加权趋势、Top 5+其他、四类筛选、稳定排序、分页夹紧、结论/KPI、只读入口和悬停生命周期。300 runs + 900 consumes 的报告加视图以 `os.clock` 断言小于 100ms，避免把离线报告扩成客户端看门狗风险。
+`tests/test_production_dashboard.py` 用真实 Lua 覆盖完整/未完整成本、剩余为 0、暴击/额外、操作键与同秒匹配（含 0.22.1 的 `operationID <= 0`/`"0"` 缺失回退与 `#226` 形态回归）、consume 唯一归属、未匹配全局构成、明细差额、自然日边界、加权趋势、Top 5+其他、四类筛选、稳定排序、分页夹紧、结论/KPI、只读入口和悬停生命周期。300 runs + 900 consumes（正数键与 `operationID=0` 两种形态）的报告加视图以 `os.clock` 断言小于 100ms，避免把离线报告扩成客户端看门狗风险。
 
-真实字体几何夹具使用 65 条合成制作记录，覆盖四位筛选计数及 ` ●`、排序箭头、完整/暴击/额外状态、各列、结论、KPI、两图副题、分页、脚注和卡片文字槽位；重复 Render 的 frame/font/texture 数量不变。最终离线验证：全套 292 项 unittest 通过（10.284s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check` 为 0 errors / 0 warnings / 0 notes。没有新增 `.toc` 文件、SavedVariables/事件、轮询、`NewTicker`、`OnUpdate`、受保护调用或自动动作。本 worker 未同步游戏 AddOns，未 load/reload 或操作游戏；真实存档的 65 次制作/166 条投料、屏幕目视和客户端看门狗仍需 coordinator/玩家验收。
+真实字体几何夹具使用 65 条合成制作记录，覆盖四位筛选计数及 ` ●`、排序箭头、完整/暴击/额外状态、各列、结论、KPI、两图副题、分页、脚注和卡片文字槽位；重复 Render 的 frame/font/texture 数量不变。最终离线验证（含 0.22.1 回归）：全套 297 项 unittest 通过（7.469s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check` 为 0 errors / 0 warnings / 0 notes。没有新增 `.toc` 文件、SavedVariables/事件、轮询、`NewTicker`、`OnUpdate`、受保护调用或自动动作。本 worker 未同步游戏 AddOns，未 load/reload 或操作游戏；真实存档的 65 次制作/166 条投料、屏幕目视和客户端看门狗仍需 coordinator/玩家验收。
 
 ## 阶段 0：可确证字段与边界
 
