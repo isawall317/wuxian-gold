@@ -1,4 +1,5 @@
--- 无限千金（WuxianCraft）0.22.1：生产记录悬停卡与只读经营窗口
+-- 无限千金（WuxianCraft）0.22.2：生产记录悬停卡与只读经营窗口
+-- 0.22.2：生产悬停卡原料成本条为数值栏留宽（label 150 / value 118），金额与占比不再截断；其他卡片保持默认 52/88。
 -- 0.22.1：修复生产投料把 operationID=0（含 <=0、空串与 "0"）当成有效操作键；一律视为缺失并回退同秒匹配。
 -- 0.22.0：生产页复用现有卡片池展示批次成本、投料构成与差异，不新增写库或自动动作。
 -- 0.21.1：仅修正备料筛选 chips、可做排序列头及抽屉 hint 的实机字体截断；其他布局、账本、FIFO、定价与报告口径保持不变。
@@ -2355,8 +2356,9 @@ function ns.ShowRowTooltip(row, e, pm)
 		t.accent:SetSize(w, 2); t.accent:SetColorTexture(accent[1], accent[2], accent[3], 0.92)
 	end
 
-	local function bar(yy, lbl, frac, col, valStr, valCol, labelWidth)
+	local function bar(yy, lbl, frac, col, valStr, valCol, labelWidth, valueWidth)
 		labelWidth = labelWidth or 52
+		valueWidth = valueWidth or 88
 		c._bi = c._bi + 1
 		local b = c.bars[c._bi]
 		if not b then
@@ -2371,7 +2373,7 @@ function ns.ShowRowTooltip(row, e, pm)
 		b.lbl:SetWidth(labelWidth)
 		SetFS(b.lbl, fonts.small)
 		b.lbl:SetText(Fits(c, fonts.small, lbl or "", labelWidth)); b.lbl:SetTextColor(C_DIM[1], C_DIM[2], C_DIM[3])
-		local tx, tw = CARD_PAD + labelWidth, CARD_INNER - labelWidth - 96
+		local tx, tw = CARD_PAD + labelWidth, CARD_INNER - labelWidth - valueWidth - 8
 		b.track:Show(); b.track:ClearAllPoints(); b.track:SetPoint("TOPLEFT", c, "TOPLEFT", tx, yy - 4)
 		b.track:SetSize(tw, 8); b.track:SetColorTexture(1, 1, 1, 0.09)
 		b._indeterminate = frac == nil
@@ -2391,8 +2393,8 @@ function ns.ShowRowTooltip(row, e, pm)
 		end
 		b.val:Show(); b.val:ClearAllPoints(); b.val:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, yy)
 		SetFS(b.val, fonts.body)
-		b.val:SetWidth(88); b.val:SetJustifyH("RIGHT")
-		b.val:SetText(Fits(c, fonts.body, valStr or "", 88))
+		b.val:SetWidth(valueWidth); b.val:SetJustifyH("RIGHT")
+		b.val:SetText(Fits(c, fonts.body, valStr or "", valueWidth))
 		b.val:SetTextColor(valCol[1], valCol[2], valCol[3])
 	end
 
@@ -2494,7 +2496,7 @@ function ns.ShowRowTooltip(row, e, pm)
 				local valueText = money(material.knownCost) .. " · " .. (share and ("%.1f%%"):format(share) or "—")
 				if material.costComplete == false then valueText = valueText .. " *" end
 				bar(y, ("%s ×%s"):format(material.name or "—", qty(material.quantity)), share and share / 100 or nil,
-					{ 0.224, 0.529, 0.898 }, valueText, material.costComplete == false and ORANGE or C_TEXT, 150)
+					{ 0.224, 0.529, 0.898 }, valueText, material.costComplete == false and ORANGE or C_TEXT, 150, 118)
 				y = y - 22
 			end
 			if run.materialsMismatch then
@@ -3492,7 +3494,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.22.1"
+local WINDOW_VER = "0.22.2"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then

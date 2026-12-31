@@ -352,6 +352,9 @@ class InventoryUXTests(unittest.TestCase):
         self.assertTrue(any(text.endswith("…") for text in texts), "long item name should be truncated")
         self.assertNotIn("成本占比 0.0%", joined, "missing share must not become zero")
         self.assert_card_geometry(card)
+        for index in range(1, int(card._bi or 0) + 1):
+            self.assertEqual(card.bars[index].lbl._w, 52, "non-production bar keeps default label width")
+            self.assertEqual(card.bars[index].val._w, 88, "non-production bar keeps default value width")
 
     def test_hover_uses_numeric_string_lots_and_the_report_target_rate(self):
         self.make_graphic_card()
@@ -426,7 +429,7 @@ class InventoryUXTests(unittest.TestCase):
 
     def assert_rebuilt_inventory_frame(self, window, old_frame):
         self.assertFalse(self.lua.eval("rawequalRef(...)", window.inventoryFrame, old_frame))
-        self.assertEqual(window._inventoryVer, "0.22.1")
+        self.assertEqual(window._inventoryVer, "0.22.2")
         self.assertFalse(old_frame.IsShown(old_frame))
         self.assertEqual(len(window.inventoryFrame.rows), 12)
 
@@ -500,10 +503,10 @@ class InventoryUXStaticTests(unittest.TestCase):
             main = handle.read()
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.22.1"', inventory)
-        self.assertIn('WINDOW_VER = "0.22.1"', main)
-        self.assertIn("## Version: 0.22.1", toc)
-        self.assertIn("0.22.1", toc.split("\n", 4)[2])
+        self.assertIn('UI_VER = "0.22.2"', inventory)
+        self.assertIn('WINDOW_VER = "0.22.2"', main)
+        self.assertIn("## Version: 0.22.2", toc)
+        self.assertIn("0.22.2", toc.split("\n", 4)[2])
         self.assertIn("function ns.ClickInventoryRow", inventory)
         click_source = inventory.split("function ns.ClickInventoryRow", 1)[1].split("\nfunction ", 1)[0]
         for forbidden in ("C_Timer", "OpenRecipe", "OpenTradeSkill", "CraftRecipe", "RecraftRecipe",

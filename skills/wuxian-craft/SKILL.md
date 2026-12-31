@@ -2,6 +2,12 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 生产悬停卡原料成本条数值截断修复（0.22.2，Issue #62，基于 0.22.1）
+
+- **问题与实机证据**：0.22.1 实机复核 480 宽生产悬停卡「本次原料成本构成」时，右侧数值栏固定 88px，批次 `#308`（自由行动药剂）显示 `11银80铜 · …`、`1银55铜 · 1…`，占比丢失。实机 `fonts.body` 测量 `11银80铜 · 58.1%` 101.74px、`1银55铜 · 11.3%` 95.18px、`2金35银 · 100.0%` 103.38px、`9金99银 · 9.9%` 91.08px。
+- **修复**：共享 `bar()` 新增 `valueWidth`（默认 88），track 宽度改为 `CARD_INNER - labelWidth - valueWidth - 8`，数值栏宽度与 `Fits` 共用该值；生产记录原料行传入 `labelWidth=150`、`valueWidth=118`（track 172），标签/轨道/数值栏互不重叠且不超出卡片。其他卡片保持默认 52/88。`%` 文本格式、成本口径、投料匹配（0.22.1 operationID=0 规则）、筛选排序分页、只读入口与安全约束不变，无新增事件/定时器/SavedVariables/受保护调用，版本统一为 0.22.2。
+- **回归与验证**：`tests/test_workflow_real_geometry.py` 使用 `黑口鱼油 ×2` / `11银80铜 · 58.1%`、`1银55铜 · 11.3%`、`2金35银 · 100.0%`、`9金99银 · 9.9%` 及长名称多位数量夹具，断言生产卡片所有显示 `bars[i].lbl`/`bars[i].val` 不含 `…`、宽度不超各自 `_w`、标签/轨道/数值栏均在卡内且不重叠；`tests/test_inventory_ux.py` 断言非生产卡片仍为 52/88。全套 297 项 unittest 通过（6.764s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check` 为 0 errors / 0 warnings / 0 notes；这些只是离线回归，未同步 AddOns、未 load/reload 或操作游戏，实机复核需 coordinator/玩家验收。完整口径见 [docs/business-ledger.md](../../docs/business-ledger.md)。
+
 ## 生产投料 operationID=0 匹配修复（0.22.1，Issue #60，基于 0.22.0）
 
 - **问题与修复**：0.22.0 的 `Business.ProductionOperation` 把 `0` 当有效操作键，导致同配方/产物/数量的 `operationID=0` 投料跨批次被第一个批次吞并。现在数值 `<= 0`、`nil`、空串/纯空白、去空白后为 `"0"` 的字符串一律返回 `nil` 视为缺少操作键；正数保留，非空且不为 `"0"` 的非数值字符串沿用 128 字符长度限制保留。有效操作键的批次仍必须 `operationID + recipeID + outputItemID + outputQuantity` 全匹配；缺操作键的批次仅与缺操作键的投料按 `time + recipeID + outputItemID + outputQuantity` 同秒回退；一条 consume 只归一个 run，未匹配 consume 仍进入全局原料构成。其余 0.22.0 口径、UI、卡片、排序、分页、只读入口与安全约束不变，版本统一为 0.22.1。
@@ -16,7 +22,7 @@
 - **未知与加权口径**：`costComplete = totalCost ~= nil and evidence.costComplete ~= false`，`knownCost = totalCost or knownConsumedCost or 0`。未完整 run 没有有效单件成本，不按 0，也不参加同产物上一条完整 run 的涨跌或单件趋势。近/前 7 自然日沿用 `CalendarReport.DayStart`，趋势只取完整 run，按 `ΣtotalCost/Σquantity`；样本不足或前期为 0 保持「—」。在库 KPI 只汇总 remaining>0 的 remainingCost，未知批次另计。
 - **图表与表格**：近 7 日 7 柱按 knownCost 汇总，未完整日标 warning 色；原料构成取窗口内全部 consume，按金额降序、ID 破并列，Top 5+其他，总额为 0 不伪造条。全部/近 7 日/未完整/在库计数不随筛选变化；时间、单件、总成本、剩余可排序，nil 永远最后，主值并列按 time desc、id desc。每页 7 行，切筛选/排序回首页，数据变少夹紧页码，空态仍显示 1/1。
 - **生产悬停卡**：复用 480 宽 `WuxianCraftCardV5` 和现有对象池，显示品质标题、完整/未完整与暴击/额外、首行结论、总/已知成本、单件、剩余/产出、剩余成本、匹配材料 Top 5+其他、缺明细与差额，以及时间、配方和批次脚注。翻页、切筛选/模式、离开行与关窗清旧卡；hover 不搜索、不写库、不发聊天或调用保护 API。
-- **固定控件与安全**：日柱、构成条和 7 行表均预建，Render 只改属性/显隐；不新增事件、轮询、`NewTicker`、`OnUpdate`、受保护调用、`.toc` 文件或自动动作。账本/FIFO/定价、其他页面及 `WB:Expose` 语义不变，版本自 0.22.0 起统一（当前 0.22.1）。
+- **固定控件与安全**：日柱、构成条和 7 行表均预建，Render 只改属性/显隐；不新增事件、轮询、`NewTicker`、`OnUpdate`、受保护调用、`.toc` 文件或自动动作。账本/FIFO/定价、其他页面及 `WB:Expose` 语义不变，版本自 0.22.0 起统一（当前 0.22.2）。
 - **验证与边界**：`tests/test_production_dashboard.py` 用真实 Lua 覆盖关联/旧回退（含 0.22.1 的 `operationID <= 0`/`"0"` 缺失回退与 `#226` 形态回归）、consume 唯一归属、全部历史、未知成本、日界、加权趋势、Top 5、筛选排序分页、结论/KPI、只读入口、卡片生命周期、静态安全，以及 300 runs + 900 consumes（正数键与 `operationID=0` 两种形态）报告加视图 `os.clock < 100ms`。真实字体夹具以 65 条合成 run 覆盖四位 chips、箭头、暴击/额外、各列、图表/KPI/脚注和卡片槽位，重复 Render 不增加 frame/font/texture。最终全套 297 项 unittest 通过（7.469s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check` 为 0 errors / 0 warnings / 0 notes；这些只是离线回归，不是客户端看门狗实测。本 worker 未同步 AddOns、未 load/reload 或操作游戏；真实 65 次制作/166 条投料、屏幕目视、交互和看门狗仍需 coordinator/玩家验收。完整口径见 [docs/business-ledger.md](../../docs/business-ledger.md)。
 
 ## 备料页四层渐进披露（0.21.0，Issue #55，基于 0.20.0）
