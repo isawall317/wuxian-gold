@@ -1,4 +1,18 @@
-# 经营账本：制作成本、历次生产与会计口径（0.22.1；数据源核实于 2026-12-27，本版更新于 2026-12-31）
+# 经营账本：制作成本、历次生产与会计口径（0.22.2；数据源核实于 2026-12-27，本版更新于 2026-12-31）
+
+## 0.22.2 修复生产悬停卡原料成本条数值截断（Issue #62）
+
+0.22.1 实机真实存档复核 480 宽生产悬停卡「本次原料成本构成」时，右侧数值栏固定 88px，`金额 · 百分比` 被截断并丢掉占比：批次 `#308`（自由行动药剂）显示为 `11银80铜 · …`、`1银55铜 · 1…` 等。实机 `fonts.body` 测量：`11银80铜 · 58.1%` 101.74px、`1银55铜 · 11.3%` 95.18px、`2金35银 · 100.0%` 103.38px、`9金99银 · 9.9%` 91.08px，88px 必然截断。
+
+### 修复口径
+
+- `WuxianCraft.lua` 共享 `bar(yy, lbl, frac, col, valStr, valCol, labelWidth, valueWidth)` 新增 `valueWidth` 参数（默认 88）。track 宽度改为 `CARD_INNER - labelWidth - valueWidth - 8`，数值栏 `b.val:SetWidth(valueWidth)` 与 `Fits(c, fonts.body, valStr or "", valueWidth)` 共用同一宽度，确保标签、轨道与数值栏不重叠且不超出卡片。其余卡片继续使用默认 `labelWidth=52`、`valueWidth=88`，布局不变。
+- 生产记录分支的原料成本条调用改为 `labelWidth=150`、`valueWidth=118`（track 172；标签右缘 166、轨道 166..338、数值栏 346..464），`金额 · 百分比` 完整显示；`%` 文本格式、成本口径、投料匹配（0.22.1 的 operationID=0 规则）、筛选排序分页、只读入口与安全约束都不变。未新增事件、定时器、SavedVariables 字段或受保护调用。
+- 版本统一升至 0.22.2（`.toc`、文件头、`WINDOW_VER`、各 `UI_VER` 与所有测试版本断言），热加载时旧 frame/卡片按版本重建。
+
+### 回归与验证
+
+`tests/test_workflow_real_geometry.py` 的生产悬停卡夹具改用 Issue #62 实机最大形态文本（`黑口鱼油 ×2` / `11银80铜 · 58.1%`、`1银55铜 · 11.3%`、`2金35银 · 100.0%`、`9金99银 · 9.9%` 与长名称多位数量），断言所有显示的 `bars[i].lbl`/`bars[i].val` 文本不含 `…`、宽度不超过各自 `_w`，且标签、轨道、数值栏都在卡片内并互不重叠；`tests/test_inventory_ux.py` 断言非生产卡片仍保持默认 52/88。全套 297 项 unittest 通过（6.764s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check`（目标 `AddOns/WuxianCraft`）为 0 errors / 0 warnings / 0 notes。本 worker 未同步游戏 AddOns，未 load/reload 或操作游戏；实机复核与真实字体目视仍需 coordinator/玩家验收。
 
 ## 0.22.1 修复生产投料把 operationID=0 当有效键（Issue #60）
 

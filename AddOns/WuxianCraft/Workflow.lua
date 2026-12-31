@@ -1,7 +1,7 @@
--- 无限千金（WuxianCraft）0.22.1：生产页图表化历次记录与共享经营驾驶舱
+-- 无限千金（WuxianCraft）0.22.2：生产页图表化历次记录与共享经营驾驶舱
 -- 自动销售同步只写销售/库存流水；流程页仍只读取现有经营/库存报告，不生成生产计划，不触发交易或制作。
 local addonName, ns = ...
-local UI_VER = "0.22.1"
+local UI_VER = "0.22.2"
 local TARGET_COPPER = 10000000
 local STAGE = {
 	today = { "todayFrame", "今日经营 · 从现有账目看下一步" },

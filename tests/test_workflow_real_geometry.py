@@ -51,6 +51,9 @@ REAL_FONT_GEOMETRY_STUBS = ("uiFontStrings = {}\nuiTextures = {}\n" + GEOMETRY_S
             ["01-25 12:34"] = 81, ["1金23银 ↓3.2%"] = 98,
             ["已知 1金23银 · 未完整"] = 151, ["完整 · 暴击 · 额外"] = 137,
             ["9999/9999"] = 62,
+            -- Issue #62 生产悬停卡「本次原料成本构成」实机测量：88px 会截断并丢掉占比。
+            ["11银80铜 · 58.1%"] = 101.74, ["1银55铜 · 11.3%"] = 95.18,
+            ["2金35银 · 100.0%"] = 103.38, ["9金99银 · 9.9%"] = 91.08,
             ["可做(次)"] = 57, ["可做(次) ↑"] = 72, ["可做(次) ↓"] = 72,
             ["可做 ↑"] = 47, ["可做 ↓"] = 47,
             ["原料 ↑"] = 47, ["原料 ↓"] = 47,
@@ -759,6 +762,23 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         self.install_production_geometry_fixture()
         frame = self.ns.window.produceFrame
         row = frame.rows[1]
+        self.lua.globals().targetProductionRow = row
+        self.lua.execute(r"""
+            -- Issue #62 实机形态的最大文本：金额 + 占比，含长名称与多位数量。
+            targetProductionRow.productionRun = {
+                id=308, itemID=200, name="自由行动药剂", quality=2, costComplete=true,
+                knownCost=23500, unitCost=23500, remaining=1, quantity=1, remainingCost=23500,
+                materialsMatched=5, materialsMissing=false, materialsKnownComplete=true,
+                materialsMismatch=false, time=testNow-60, recipeID=500,
+                materialRows = {
+                    {name="黑口鱼油", quantity=2, knownCost=1180, sharePct=58.1, costComplete=true},
+                    {name="荆棘藻", quantity=1, knownCost=155, sharePct=11.3, costComplete=true},
+                    {name="铅瓶", quantity=1, knownCost=40, sharePct=2.9, costComplete=true},
+                    {name="强效巨魔药水", quantity=12, knownCost=23500, sharePct=100.0, costComplete=true},
+                    {name="魔化皮革", quantity=9, knownCost=99900, sharePct=9.9, costComplete=true},
+                },
+            }
+        """)
         row.GetScript(row, "OnEnter")(row)
         card = self.ns.card
         self.assertEqual(card._w, 480)
@@ -766,13 +786,42 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         self.assertNotIn("…", card.badges.GetText(card.badges))
         objects = [card.title, card.foot]
         objects += [card.texts[index].fs for index in range(1, int(card._ti)+1)]
-        for index in range(1, int(card._bi)+1):
-            objects += [card.bars[index].lbl, card.bars[index].val]
         for text in objects:
             if text._w and text.IsShown(text):
                 self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) + .01,
                                      text.GetText(text))
-        self.assertIn("黑莲花", card.bars[1].lbl.GetText(card.bars[1].lbl))
+        card_rect = self.rect(card)
+        labels, values = [], []
+        self.assertGreaterEqual(int(card._bi), 5)
+        for index in range(1, int(card._bi)+1):
+            b = card.bars[index]
+            lbl = b.lbl.GetText(b.lbl)
+            val = b.val.GetText(b.val)
+            labels.append(lbl)
+            values.append(val)
+            with self.subTest(bar=index, label=lbl, value=val):
+                self.assertNotIn("…", lbl)
+                self.assertNotIn("…", val)
+                self.assertEqual(b.lbl._w, 150)
+                self.assertEqual(b.val._w, 118)
+                self.assertEqual(b.track._w, 172)
+                self.assertLessEqual(float(b.lbl.GetStringWidth(b.lbl)), float(b.lbl._w) + .01)
+                self.assertLessEqual(float(b.val.GetStringWidth(b.val)), float(b.val._w) + .01)
+                lbl_rect, track_rect, val_rect = self.rect(b.lbl), self.rect(b.track), self.rect(b.val)
+                for rect in (lbl_rect, track_rect, val_rect):
+                    self.assertGreaterEqual(rect[0], card_rect[0] - .01)
+                    self.assertGreaterEqual(rect[1], card_rect[1] - .01)
+                    self.assertLessEqual(rect[2], card_rect[2] + .01)
+                    self.assertLessEqual(rect[3], card_rect[3] + .01)
+                self.assertGreaterEqual(track_rect[0], lbl_rect[2] - .01)
+                self.assertLessEqual(track_rect[2], val_rect[0] - 7.99)
+        self.assertIn("黑口鱼油 ×2", labels)
+        self.assertIn("强效巨魔药水 ×12", labels)
+        self.assertIn("11银80铜 · 58.1%", values)
+        self.assertIn("1银55铜 · 11.3%", values)
+        self.assertIn("2金35银 · 100.0%", values)
+        self.assertIn("9金99银 · 9.9%", values)
+        self.assertNotIn("黑莲花", "".join(labels))
         self.assertIn("制作完成自动归档", card.foot.GetText(card.foot))
         row.GetScript(row, "OnLeave")(row)
         self.assertFalse(card.IsShown(card))

@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.22.1：制作成本/历次记录纯派生与经营 FIFO 报告
+-- 无限千金（WuxianCraft）0.22.2：制作成本/历次记录纯派生与经营 FIFO 报告
 -- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
