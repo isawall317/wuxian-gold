@@ -187,9 +187,10 @@ class InventoryClarityTests(unittest.TestCase):
         self.assertEqual(higher["text"], "高于综合成本 25%·追价抬成本")
 
         equal = self.ns.Inventory.CostJudgement(self.row(1, weightedAverage=100, target=100))
-        self.assertEqual(equal["kind"], "raise")
+        self.assertEqual(equal["kind"], "equal")
+        self.assertEqual(equal["tone"], "warning")
         self.assertEqual(equal["pct"], 0)
-        self.assertEqual(equal["text"], "高于综合成本 0%·追价抬成本")
+        self.assertEqual(equal["text"], "等于综合成本·不降本")
 
         missing = self.ns.Inventory.CostJudgement(self.row(1, weightedAverage=100, target=None))
         self.assertEqual(missing["kind"], "missing_target")
@@ -223,9 +224,10 @@ class InventoryClarityTests(unittest.TestCase):
         self.assertEqual(above["text"], "高于目标 25%")
 
         equal = self.ns.Inventory.PriceRelation(self.row(1, currentPrice=100, target=100))
-        self.assertEqual(equal["kind"], "below")
+        self.assertEqual(equal["kind"], "equal")
+        self.assertEqual(equal["direction"], "buy")
         self.assertEqual(equal["pct"], 0)
-        self.assertEqual(equal["text"], "低于目标 0%")
+        self.assertEqual(equal["text"], "等于目标")
 
         missing_target = self.ns.Inventory.PriceRelation(self.row(1, currentPrice=80, target=None))
         self.assertEqual(missing_target["kind"], "missing_target")
@@ -242,6 +244,20 @@ class InventoryClarityTests(unittest.TestCase):
         self.assertEqual(cells["main"], "缺价")
         self.assertEqual(cells["sub"], "缺价")
         self.assertEqual(cells["relation"]["kind"], "missing_price")
+
+    def test_cell_money_omits_zero_silver_with_gold_and_copper(self):
+        target = self.ns.Inventory.TargetCells(self.row(1, target=10005))
+        self.assertEqual(target["main"], "1金5铜")
+        with_silver = self.ns.Inventory.TargetCells(self.row(1, target=10105))
+        self.assertEqual(with_silver["main"], "1金1银5铜")
+        no_copper = self.ns.Inventory.TargetCells(self.row(1, target=10100))
+        self.assertEqual(no_copper["main"], "1金1银")
+        gold_only = self.ns.Inventory.TargetCells(self.row(1, target=10000))
+        self.assertEqual(gold_only["main"], "1金")
+        cost = self.ns.Inventory.CostCells(self.row(
+            1, weightedAverage=10005, holdingCost=20005, costComplete=True, unknownCostQuantity=0))
+        self.assertEqual(cost["main"], "1金5铜/件")
+        self.assertEqual(cost["sub"], "占用 2金5铜")
 
     def test_quantity_and_cost_cells_never_treat_unknown_as_zero(self):
         zero_ledger = self.ns.Inventory.QuantityCells(self.row(1, ledger=0, physical=None, difference=None))

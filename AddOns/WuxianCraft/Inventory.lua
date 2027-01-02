@@ -1130,9 +1130,11 @@ local function CellMoney(value)
 	local silver = math.floor((copper % 10000) / 100)
 	local rest = copper % 100
 	if gold > 0 then
-		local head = ("%s%d金%d银"):format(sign, gold, silver)
-		if rest > 0 then return head .. ("%d铜"):format(rest) end
-		if silver > 0 then return ("%s%d金%d银"):format(sign, gold, silver) end
+		if silver > 0 then
+			if rest > 0 then return ("%s%d金%d银%d铜"):format(sign, gold, silver, rest) end
+			return ("%s%d金%d银"):format(sign, gold, silver)
+		end
+		if rest > 0 then return ("%s%d金%d铜"):format(sign, gold, rest) end
 		return ("%s%d金"):format(sign, gold)
 	elseif silver > 0 then
 		if rest > 0 then return ("%s%d银%d铜"):format(sign, silver, rest) end
@@ -1263,7 +1265,10 @@ function Inventory.PriceRelation(row)
 	local current, target = ValidPrice(row.currentPrice), ValidPrice(row.target)
 	if target == nil then return { kind = "missing_target", text = "无目标价" } end
 	if current == nil then return { kind = "missing_price", text = "缺价" } end
-	if current <= target then
+	if current == target then
+		return { kind = "equal", direction = "buy", pct = 0, text = "等于目标" }
+	end
+	if current < target then
 		local pct = (target - current) / target * 100
 		return { kind = "below", direction = "buy", pct = pct, text = ("低于目标 %.0f%%"):format(pct) }
 	end
@@ -1286,6 +1291,9 @@ function Inventory.CostJudgement(row)
 		local pct = (average - target) / average * 100
 		return { kind = "lower", direction = "lower", tone = "good", pct = pct,
 			text = ("低于综合成本 %.0f%%·可降本"):format(pct) }
+	end
+	if target == average then
+		return { kind = "equal", tone = "warning", pct = 0, text = "等于综合成本·不降本" }
 	end
 	local pct = (target - average) / average * 100
 	return { kind = "raise", direction = "raise", tone = "warning", pct = pct,
@@ -1691,6 +1699,7 @@ local function FillInventoryRow(row, e)
 
 	-- 当前价：主行当前价；副行与目标价关系。
 	local relationColor = cells.priceKind == "below" and C_GOOD
+		or cells.priceKind == "equal" and C_TEXT
 		or cells.priceKind == "above" and C_WARN or C_WARN
 	put(cols.price, row.fs.price, cells.priceMain, cells.priceKind == "missing_price" and C_WARN or C_TEXT, 0)
 	put(cols.price, subs.price, cells.priceSub, relationColor, -14.85)
