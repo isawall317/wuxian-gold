@@ -301,6 +301,18 @@ class TrustToday025Tests(unittest.TestCase):
         self.assertIn("异常已排除", inv.TargetCells(vial)["sub"])
         self.assertNotIn("追价抬成本", inv.TargetCells(vial)["sub"])
 
+        # 可补货只用 craftTarget：仅 resaleTarget 达标时只出可倒卖，不得混出可补货。
+        resale_only = self.row(10, "仅转卖达标", currentPriceState="fresh", weightedAverage=80,
+                               currentPrice=90, craftTarget=80, resaleTarget=120,
+                               target=120, targetSource="resale")
+        resale_signals = inv.Signals(resale_only)
+        self.assertFalse(resale_signals["restock"])
+        self.assertTrue(resale_signals["resale"])
+        self.assertEqual(resale_signals["buyLabel"], "可倒卖")
+        resale_cells = inv.DecisionCells(resale_only)
+        self.assertIn("[可倒卖]", resale_cells["badges"])
+        self.assertNotIn("可补货", resale_cells["badges"])
+
     @staticmethod
     def row(item_id, name, **changes):
         return TrustToday025Tests.lua_table_row(item_id, name, **changes)
@@ -356,22 +368,62 @@ class TrustToday025Tests(unittest.TestCase):
         self.assertIn("异常价", outlier["message"])
         self.assertIn("先开拍卖行刷新行情", outlier["message"])
 
-        # 材料旧价也会让机会失败；不会拿旧价硬凑。
+        # 全部库存成本覆盖时，原料旧价不阻塞机会；未覆盖的缺料仍要求新鲜非旧价市价。
         self.lua.execute(r"""
+            WuxianCraftData = {
+                schemaVersion = 2, feeRate = 0.05,
+                items = { [910] = { name = "覆盖成品", q = 2 }, [911] = { name = "覆盖原料", q = 1 } },
+                markets = {
+                    horde = { market = "forever.pvp.horde.cn", observedCst = "2026-12-27 11:00:00", items = {
+                        [910] = { p = 5000, qty = 10, tv = 100000, tr = 90 },
+                        [911] = { p = 1000, qty = 20, tr = 90 },
+                    } },
+                    alliance = { market = "forever.pvp.alliance.cn", observedCst = "2026-12-27 11:00:00", items = {} },
+                    neutral = { market = "forever.pvp.neutral.cn", observedCst = "2026-12-27 11:00:00", items = {} },
+                },
+                rows = {
+                    { item = 910, name = "覆盖成品", recipe = "覆盖成品", q = 2, sk = 171, prof = "炼金术",
+                      sp = 0, y = 1, g = 2, out = 1, spec = "", reags = { {911, 2} }, prods = { {910, 1} } },
+                },
+                vendors = {},
+            }
             reagentStalePM = {
                 ah = "horde",
                 meta = { snapshotText = "2026-12-27 11:00:00", snapshotAt = testNow - 3600,
                     snapshotFresh = true,
-                    counts = { total = 3, priced = 3, usable = 2, stale = 1, outlier = 0, missing = 0 } },
-                [13468] = { p = 1000, q = 20, src = "scan", t = testNow - 25 * 3600 },
-                [300] = { p = 200, q = 20, src = "scan", t = testNow },
-                [200] = { p = 5000, q = 10, src = "scan", t = testNow },
+                    counts = { total = 2, priced = 2, usable = 1, stale = 1, outlier = 0, missing = 0 } },
+                [910] = { p = 5000, q = 10, src = "scan", t = testNow },
+                [911] = { p = 1000, q = 20, src = "scan", t = testNow - 25 * 3600 },
             }
-            reagentStaleResult = ns.TodayOpportunities(reagentStalePM, invFresh, { now = testNow })
+            invFullCover = { items = {
+                { itemID = 911, name = "覆盖原料", physical = 10, ledger = 10, difference = 0,
+                  costComplete = true, weightedAverage = 100, holdingCost = 1000 },
+            } }
+            invShortCover = { items = {
+                { itemID = 911, name = "覆盖原料", physical = 1, ledger = 1, difference = 0,
+                  costComplete = true, weightedAverage = 100, holdingCost = 100 },
+            } }
+            coveredStaleResult = ns.TodayOpportunities(reagentStalePM, invFullCover, { now = testNow })
+            shortStaleResult = ns.TodayOpportunities(reagentStalePM, invShortCover, { now = testNow })
         """)
-        reagent_stale = self.lua.globals().reagentStaleResult
-        self.assertTrue(reagent_stale["empty"])
-        self.assertEqual(reagent_stale["reason"], "stale")
+        covered = self.lua.globals().coveredStaleResult
+        self.assertEqual((covered["count"], covered["trustedCount"]), (1, 1))
+        covered_item = covered["items"][1]
+        self.assertEqual(covered_item["name"], "覆盖成品")
+        self.assertEqual(covered_item["confidence"], "trusted")
+        self.assertTrue(covered_item["trusted"])
+        self.assertFalse(covered_item["lowConfidence"])
+        self.assertEqual(covered_item["costBasis"], "按现有库存成本")
+        self.assertEqual(covered_item["focusItemID"], 911)
+        self.assertAlmostEqual(covered_item["unitCost"], 200)
+        self.assertAlmostEqual(covered_item["unitProfit"], 4550)
+        self.assertIsNone(covered_item["marketReplacementCost"])
+        self.assertIsNone(covered_item["missingText"])
+        short = self.lua.globals().shortStaleResult
+        self.assertTrue(short["empty"])
+        self.assertEqual(short["count"], 0)
+        self.assertEqual(short["reason"], "stale")
+        self.assertIn("先开拍卖行刷新行情", short["message"])
 
     # 5) 今日 Top3：跨职业、库存可做 N 件、缺料/未跟踪、trial 补位与空状态
     def install_today_fixture(self, trial_mode=False):
@@ -454,6 +506,8 @@ class TrustToday025Tests(unittest.TestCase):
         self.assertEqual([item["profName"] for item in items], ["锻造", "炼金术", "裁缝"])
         self.assertEqual([item["confidence"] for item in items], ["trusted", "trusted", "trusted"])
         self.assertEqual([item["stockDoable"] for item in items], [True, True, False])
+        # 去备料定位：优先第一条缺料（202），否则第一条库存已跟踪原料（204/201）。
+        self.assertEqual([item["focusItemID"] for item in items], [204, 201, 202])
 
         metal, potion, cloth = items
         self.assertEqual((metal["craftable"], metal["craftOps"]), (5, 5))
@@ -523,6 +577,15 @@ class TrustToday025Tests(unittest.TestCase):
         self.assertIn("材料", third1)
         self.assertEqual(cloth["untrackedText"], "未跟踪：材料C")
         self.assertIn("材料C×1", cloth["missingText"])
+
+        # 卡片「去备料」必须传入 opportunity 的 focusItemID，而不是产物 itemID。
+        self.lua.execute(r"""
+            focusCalls = {}
+            ns.FocusInventoryItem = function(id) focusCalls[#focusCalls + 1] = id; return true end
+        """)
+        self.click(frame.cards[1].stock)
+        self.click(frame.cards[3].stock)
+        self.assertEqual(list(self.lua.globals().focusCalls.values()), [204, 202])
 
     def test_today_trial_filler_and_stale_outlier_empty_state(self):
         self.install_today_fixture(trial_mode=True)
@@ -683,6 +746,18 @@ class TrustToday025Tests(unittest.TestCase):
         too_small = self.ns.SetTodayTarget(50)
         self.assertFalse(first(too_small))
         self.assertEqual(self.ns.GetTodayTarget(), 25005000)
+
+        # 目标输入框有焦点时，Render 不得覆盖玩家正在输入的内容。
+        self.lua.execute(r"""
+            local frame = ns.window.todayFrame
+            frame.targetInput.SetText(frame.targetInput, "777")
+            frame.targetInput.HasFocus = function() return true end
+        """)
+        self.ns.Render()
+        self.assertEqual(self.text(self.ns.window.todayFrame.targetInput), "777")
+        self.lua.execute("ns.window.todayFrame.targetInput.HasFocus = nil")
+        self.ns.Render()
+        self.assertEqual(self.text(self.ns.window.todayFrame.targetInput), "2500.5")
 
     # 8) 周口径统一 + 7 天趋势时间窗/文案 + ref 使用
     def test_natural_week_and_trend_window_and_ref_display(self):

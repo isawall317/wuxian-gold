@@ -1339,7 +1339,9 @@ function Inventory.Signals(row)
 	local current = ValidPrice(row.currentPrice)
 	local average = FiniteNumber(row.weightedAverage)
 	local target = ValidPrice(row.target)
+	local craftTarget = ValidPrice(row.craftTarget)
 	local resaleTarget = ValidPrice(row.resaleTarget)
+	if craftTarget == nil and row.targetSource ~= "resale" then craftTarget = target end
 	local usable = state == "fresh" and current ~= nil
 	local lower, lowerPct, lowerSaving = false, nil, nil
 	if usable and average and average > 0 and current < average then
@@ -1350,7 +1352,7 @@ function Inventory.Signals(row)
 		end
 	end
 	local restock, restockPct = false, nil
-	if usable and target ~= nil and target > 0 and current <= target then
+	if usable and craftTarget ~= nil and craftTarget > 0 and current <= craftTarget then
 		restock = true
 		if average and average > 0 and current > average then
 			restockPct = (current - average) / average * 100
@@ -1388,6 +1390,7 @@ function Inventory.Signals(row)
 	local costUnknown = Inventory.IsCostUnknown(row)
 	return {
 		state = state, usable = usable, price = current, target = target,
+		craftTarget = craftTarget,
 		lower = lower, lowerSaving = lowerSaving, lowerPct = lowerPct,
 		restock = restock, restockPct = restockPct, restockLabel = restockLabel,
 		resale = resale, resaleLabel = resale and "可倒卖" or nil,

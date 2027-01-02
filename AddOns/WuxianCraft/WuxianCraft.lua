@@ -2177,40 +2177,36 @@ function ns.TodayOpportunities(pm, inventory, opts)
 		else reasonCounts.missing = reasonCounts.missing + 1 end
 	end
 	for _, e in ipairs(GetEval(pm)) do
-		if e.known and not e.bad and (e.profit or 0) > 1e-9 then
+		if e.known then
 			local r = e.r
 			local outCount = math.max(1, PriceNum(r.out) or 1)
-			local pricesOk, productQuality = true, nil
+			local pricesOk, productQuality, productPrice, productRec = true, nil, nil, nil
+			local revenue = 0
 			for _, product in ipairs(r.prods or {}) do
-				local _, _, q = UsablePrice(pm, product[1], now)
-				if product[1] == r.item then productQuality = q end
-				if not q or not q.usable then
+				local p, rec, q = UsablePrice(pm, product[1], now)
+				if not q or not q.usable or not p then
 					pricesOk = false
 					noteReason(q)
 					break
 				end
+				if product[1] == r.item then
+					productQuality, productPrice, productRec = q, p, rec
+				end
+				revenue = revenue + p * (PriceNum(product[2]) or 0)
 			end
 			if not productQuality then productQuality = e.priceQuality end
-			-- 配方涉及的产物/材料价格都必须新鲜非异常；旧价/异常价即使库存可覆盖也不拿来凑今日机会。
-			if pricesOk then
-				for _, reagent in ipairs(r.reags or {}) do
-					local _, _, q = UsablePrice(pm, reagent[1], now)
-					if not q or not q.usable then
-						pricesOk = false
-						noteReason(q)
-					end
-				end
-			end
+			if not productPrice then productPrice = PriceNum(e.price) or 0 end
+			if not productRec then productRec = pm and pm[r.item] or nil end
 			local totalCost, usedInv, usedMarket = 0, false, false
 			local stockDoable, craftable = true, nil
 			local missing, untracked = {}, {}
 			local marketCost, marketKnown = 0, true
+			local trackedFocusItemID
 			if pricesOk then
 				for _, reagent in ipairs(r.reags or {}) do
 					local id, qty = reagent[1], PriceNum(reagent[2]) or 0
 					local marketPrice, _, marketQ = UsablePrice(pm, id, now)
 					if not marketPrice then
-						noteReason(marketQ)
 						marketKnown = false
 					else
 						marketCost = marketCost + qty * marketPrice
@@ -2219,6 +2215,7 @@ function ns.TodayOpportunities(pm, inventory, opts)
 					local have = inventoryAvailable(invRow)
 					local knownCost = invRow and invRow.costComplete == true and PriceNum(invRow.weightedAverage) or nil
 					if invRow then
+						if not trackedFocusItemID then trackedFocusItemID = id end
 						local per = qty > 0 and math.floor(have / qty) or 0
 						if craftable == nil or per < craftable then craftable = per end
 						if have < qty then stockDoable = false end
@@ -2234,7 +2231,12 @@ function ns.TodayOpportunities(pm, inventory, opts)
 					end
 					local short = qty - covered
 					if short > 1e-9 then
-						if not marketPrice then pricesOk = false; break end
+						-- 库存完整成本覆盖的部分不需要市场报价新鲜；未覆盖部分才要求新鲜非异常市价。
+						if not marketPrice then
+							pricesOk = false
+							noteReason(marketQ)
+							break
+						end
 						totalCost = totalCost + short * marketPrice
 						usedMarket = true
 					end
@@ -2247,10 +2249,18 @@ function ns.TodayOpportunities(pm, inventory, opts)
 			end
 			if not stockDoable then craftable = 0 end
 			if pricesOk then
-				local unitRevenue = e.revenue / outCount
+				local unitRevenue = revenue / outCount
 				local unitCost = totalCost / outCount
 				local unitProfit = unitRevenue * (1 - fee) - unitCost
 				if unitProfit > 1e-9 then
+					local marketQty = PriceNum(e.qty) or (productRec and PriceNum(productRec.q) or 0)
+					local stock = marketQty > 0 and marketQty or (productRec and PriceNum(productRec.q) or 0)
+					local cons = CalculateConservative({ cost = totalCost, revenue = revenue,
+						price = productPrice, qty = marketQty, out = outCount, fee = fee, du = e.du,
+						stock = stock, rank = e.rank, tv = e.tv, known = e.known,
+						nextPrice = productRec and PriceNum(productRec.p2) or nil })
+					local oppTrusted = cons.trusted == true and cons.lowConfidence ~= true
+						and (cons.daily or 0) > 0
 					local missingNames = {}
 					for _, item in ipairs(missing) do
 						missingNames[#missingNames + 1] = ("%s×%s"):format(item.name, tostring(item.need))
@@ -2262,9 +2272,9 @@ function ns.TodayOpportunities(pm, inventory, opts)
 					local item = {
 						itemID = r.item, name = r.name or r.recipe, recipe = r.recipe, prof = r.sk,
 						profName = r.prof, sp = r.sp, known = e.known,
-						confidence = e.trusted and "trusted" or "trial",
-						trusted = e.trusted == true, lowConfidence = e.lowConfidence == true,
-						price = e.price, priceQuality = productQuality,
+						confidence = oppTrusted and "trusted" or "trial",
+						trusted = oppTrusted, lowConfidence = not oppTrusted,
+						price = productPrice, priceQuality = productQuality,
 						priceAgeText = productQuality and productQuality.ageText or e.priceAgeText,
 						priceSourceLabel = productQuality and productQuality.sourceLabel or e.priceSourceLabel,
 						priceState = productQuality and productQuality.state or e.priceState,
@@ -2274,13 +2284,17 @@ function ns.TodayOpportunities(pm, inventory, opts)
 						batchProfit = unitProfit * batch * outCount,
 						stockDoable = stockDoable, craftable = craftOps * outCount, craftOps = craftOps,
 						missing = missing, untracked = untracked,
+						focusItemID = (#missing > 0 and missing[1].itemID) or trackedFocusItemID or r.item,
 						missingText = #missingNames > 0 and ("缺料：" .. table.concat(missingNames, "、")) or nil,
 						untrackedText = #untracked > 0 and ("未跟踪：" .. table.concat(untracked, "、")) or nil,
 						costBasis = costBasis, costNote = costBasis,
-						consDaily = e.consDaily, reason = e.consReason,
+						consDaily = cons.daily, reason = cons.reason,
 					}
-					if item.trusted then trusted[#trusted + 1] = item
-					elseif (e.trial or 0) > 0 then trial[#trial + 1] = item end
+					if oppTrusted then
+						trusted[#trusted + 1] = item
+					elseif (cons.trial or 0) > 0 then
+						trial[#trial + 1] = item
+					end
 				end
 			end
 		end

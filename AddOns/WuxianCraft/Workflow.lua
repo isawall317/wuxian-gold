@@ -1345,7 +1345,6 @@ local function RenderToday(f, business, inventory)
 	Fit(f.todoCount, ("可执行动作 %d 项"):format(actions), 200)
 	Fit(f.todoEmpty, actions == 0 and "暂无待处理动作 · 可去选品查看配方或等待自动同步" or "", 970)
 	f.todoEmpty:Show()
-	if f.targetInput then f.targetInput:SetText(TargetGoldText(target)) end
 	Fit(f.status, ("今日=本地自然日；近7自然日含今日（与销售/复盘一致）· %s"):format(
 		WorkflowSyncText(business)), 970)
 end
