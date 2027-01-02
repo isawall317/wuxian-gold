@@ -1,23 +1,21 @@
--- 无限千金（WuxianCraft）0.23.0：自动同步摘要、销售主表与按需右侧「记成交」抽屉
+-- 无限千金（WuxianCraft）0.24.0：销售紧凑流水表、悬停卡与按需右侧「记成交」抽屉
 -- 自动同步只更新状态并调度已有渲染；不搜索、不制作、不买卖、不挂单、不发送邮件。
 local addonName, ns = ...
 local Inventory = ns.Inventory
-local UI_VER = "0.23.0"
+local UI_VER = "0.24.0"
 local BUSINESS_ROWS = 12
 local TABLE_WIDTH = 994
 local COMPACT_WIDTH = 690
 local BUSINESS_COL = {
-	{ key = "time", title = "时间", x = 14, w = 62 },
-	{ key = "name", title = "物品", x = 82, w = 130 },
-	{ key = "quantity", title = "数量", x = 218, w = 44, align = "RIGHT" },
-	{ key = "net", title = "净回款", x = 268, w = 78, align = "RIGHT" },
-	{ key = "cogs", title = "已匹配成本", x = 352, w = 90, align = "RIGHT" },
-	{ key = "profit", title = "实现利润", x = 448, w = 82, align = "RIGHT" },
-	{ key = "coverage", title = "成本覆盖", x = 536, w = 74, align = "RIGHT" },
-	{ key = "ah", title = "AH", x = 616, w = 50, compactHide = true },
-	{ key = "source", title = "来源", x = 672, w = 52, compactHide = true },
-	{ key = "operation", title = "操作ID", x = 730, w = 126, compactHide = true },
-	{ key = "note", title = "备注", x = 862, w = 128, compactHide = true },
+	{ key = "time", title = "时间", x = 14, w = 128 },
+	{ key = "name", title = "物品", x = 150, w = 104 },
+	{ key = "quantity", title = "数量", x = 262, w = 40, align = "RIGHT" },
+	{ key = "net", title = "净回款", x = 310, w = 88, align = "RIGHT" },
+	{ key = "cogs", title = "已匹配成本", x = 406, w = 92, align = "RIGHT" },
+	{ key = "profit", title = "实现利润", x = 506, w = 96, align = "RIGHT" },
+	{ key = "coverage", title = "成本覆盖", x = 610, w = 72, align = "RIGHT" },
+	{ key = "ah", title = "AH", x = 690, w = 42, compactHide = true },
+	{ key = "source", title = "来源", x = 740, w = 56, compactHide = true },
 }
 local AH_LABEL = { horde = "部落", alliance = "联盟", neutral = "中立" }
 
@@ -48,12 +46,36 @@ local function Money(value)
 	return ns.MoneyStr and ns.MoneyStr(value) or tostring(value)
 end
 
+local function TightMoney(value)
+	if value == nil then return "—" end
+	local c = tonumber(value) or 0
+	local sign = c < 0 and "-" or ""
+	local av = math.abs(c)
+	local gold = av / 10000
+	if gold >= 1e8 then return ("%s%.1f亿金"):format(sign, gold / 1e8) end
+	if gold >= 1e4 then return ("%s%.1f万金"):format(sign, gold / 1e4) end
+	if gold >= 100 then return ("%s%d金"):format(sign, math.floor(gold + 0.5)) end
+	if gold >= 1 then return ("%s%.1f金"):format(sign, gold) end
+	if av >= 100 then return ("%s%.1f银"):format(sign, av / 100) end
+	return ("%s%d铜"):format(sign, math.floor(av + 0.5))
+end
+
+local function TightQty(value)
+	local n = tonumber(value) or 0
+	local sign = n < 0 and "-" or ""
+	local av = math.abs(n)
+	if av >= 1e8 then return ("%s%.1f亿"):format(sign, av / 1e8) end
+	if av >= 1e7 then return ("%s%.1f亿"):format(sign, av / 1e8) end
+	if av >= 1e4 then return ("%s%d万"):format(sign, math.floor(av / 1e4 + 0.5)) end
+	return tostring(n)
+end
+
 local function Percent(value)
 	return value == nil and "—" or ("%.1f%%"):format(value)
 end
 
 local function Stamp(at)
-	local ok, value = pcall(date, "%m-%d %H:%M", at)
+	local ok, value = pcall(date, "%Y-%m-%d %H:%M", at)
 	return ok and value or "—"
 end
 
@@ -76,33 +98,50 @@ local function SummaryText(summary)
 end
 
 local function FillSaleRow(row, sale, compact)
-	local function put(key, text, color)
+	local function put(key, text, color, tight)
 		local column
 		for _, spec in ipairs(BUSINESS_COL) do if spec.key == key then column = spec end end
 		local fs = row.fs[key]
 		fs:ClearAllPoints()
 		fs:SetPoint("LEFT", row, "LEFT", column.x - 8, 0)
 		fs:SetWidth(column.w)
-		Fit(fs, text, column.w)
+		if key == "name" then
+			local full = tostring(text or "")
+			local shown = Fit(fs, full, column.w)
+			row.nameFull, row.nameTruncated = full, shown ~= full
+		else
+			-- 时间/数量/金额/覆盖等关键字段绝不截断省略；列宽不足时只缩短大数格式。
+			fs:SetText(tostring(text or ""))
+			if tight and (fs.GetStringWidth and fs:GetStringWidth(fs) or 0) > column.w then
+				fs:SetText(tostring(tight))
+			end
+		end
 		if compact and column.compactHide then fs:Hide() else fs:Show() end
 		local c = color or { 0.86, 0.86, 0.86 }
 		fs:SetTextColor(c[1], c[2], c[3])
 	end
 	local complete = sale.costComplete == true
 	local coverage = sale.quantity > 0 and ((sale.quantity - sale.unknownQuantity) / sale.quantity * 100) or nil
+	local item = nil
+	if ns.GetInventoryItem then
+		local ok, value = pcall(ns.GetInventoryItem, sale.itemID)
+		if ok and type(value) == "table" then item = value end
+	end
+	local itemName = (item and item.name) or ("物品#" .. tostring(sale.itemID or "?"))
 	put("time", Stamp(sale.time))
-	put("name", ns.GetInventoryItem(sale.itemID).name)
-	put("quantity", tostring(sale.quantity))
-	put("net", Money(sale.net))
-	put("cogs", complete and Money(sale.knownCOGS) or ("未知 " .. tostring(sale.unknownQuantity) .. " 件"),
-		complete and nil or { 1, 0.75, 0.3 })
+	put("name", itemName)
+	put("quantity", tostring(sale.quantity), nil, TightQty(sale.quantity))
+	put("net", Money(sale.net), nil, TightMoney(sale.net))
+	local unknownCogs = "未知 " .. tostring(sale.unknownQuantity) .. " 件"
+	put("cogs", complete and Money(sale.knownCOGS) or unknownCogs,
+		complete and nil or { 1, 0.75, 0.3 },
+		complete and TightMoney(sale.knownCOGS) or ("未知" .. TightQty(sale.unknownQuantity) .. "件"))
 	put("profit", complete and Money(sale.profit) or "—（成本未知）",
-		complete and (sale.profit >= 0 and { 0.3, 0.95, 0.45 } or { 0.95, 0.4, 0.4 }) or { 1, 0.75, 0.3 })
+		complete and (sale.profit >= 0 and { 0.3, 0.95, 0.45 } or { 0.95, 0.4, 0.4 }) or { 1, 0.75, 0.3 },
+		complete and TightMoney(sale.profit) or "—成本未知")
 	put("coverage", Percent(coverage))
 	put("ah", AH_LABEL[sale.ah] or sale.ah)
 	put("source", sale.source == "journalator" and "导入" or sale.source == "tsm" and "TSM*" or "手工")
-	put("operation", sale.operationID)
-	put("note", sale.note or "")
 end
 
 ns.businessView = ns.businessView or { page = 1, pages = 1, selected = nil }
@@ -170,42 +209,63 @@ function ns.MakeBusinessUI(w)
 	end
 
 	f.toolbar = f:CreateTexture(nil, "BACKGROUND")
-	f.toolbar:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -56)
-	f.toolbar:SetSize(994, 47)
-	f.toolbar:SetColorTexture(1, 1, 1, 0.025)
-	f.openSaleButton = Button(f, "记成交", 14, -59, 100, function() ns.OpenSaleDrawer() end,
-		"打开右侧抽屉填写成交；抽屉关闭时不显示任何输入框")
-	f.importButton = Button(f, "导入卖家成交", 122, -59, 132, function()
+	f.toolbar:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -42)
+	f.toolbar:SetSize(994, 28)
+	f.toolbar:SetColorTexture(1, 1, 1, 0.03)
+	f.openSaleButton = Button(f, "记成交", 14, -45, 100, function()
+		if f.moreMenu then f.moreMenu:Hide() end
+		ns.OpenSaleDrawer()
+	end, "打开右侧抽屉填写成交；抽屉关闭时不显示任何输入框")
+	f.openSaleButton:SetFrameLevel(2)
+	f.importButton = Button(f, "导入卖家成交", 122, -45, 132, function()
+		if f.moreMenu then f.moreMenu:Hide() end
 		local result = ns.ImportJournalatorSales()
 		if not result.ok then SetStatus("导入未完成：" .. tostring(result.reason), { 1, 0.75, 0.3 })
 		else SetStatus(("Journalator 卖家：扫描 %d · 新增 %d · 重复 %d · 忽略 %d · 跳过 %d")
 			:format(result.scanned, result.added, result.duplicates, result.ignored, result.skipped), { 0.3, 0.95, 0.45 }) end
 		ns.Render()
 	end, "手动再同步 Journalator seller 发票；与事件后的自动同步共用同一映射、提交和去重实现")
-	f.summary = Label(f, "—", 270, -57, 526)
-	f.summary:SetTextColor(0.95, 0.9, 0.7)
+	f.importButton:SetFrameLevel(2)
+	f.moreButton = Button(f, "更多 ▾", 262, -45, 84, function()
+		if not f.moreMenu then return end
+		if f.moreMenu:IsShown() then f.moreMenu:Hide() else f.moreMenu:Show() end
+	end, "自动同步状态、多周期摘要与费用/AH 推导口径（只读）")
+	f.moreButton:SetFrameLevel(2)
 	w.businessStatus = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	w.businessStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -82)
+	w.businessStatus:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -70)
 	w.businessStatus:SetWidth(982)
 	w.businessStatus:SetJustifyH("LEFT")
+	w.businessStatus:SetWordWrap(false)
 	SetStatus("自动同步已启用：事件后先 Journalator 再 TSM；手工记成交与导入按钮保留")
-	if ns.DashboardUI then
-		f.daily = ns.DashboardUI.MiniDaily(f, 806, -57, 190, 42)
-		f.goal = ns.DashboardUI.CompactProgress(f, 270, -98, 526)
-	end
+
+	-- 「更多」只读信息面板：自动同步最新状态、多周期摘要与 TSM/手续费口径；无写操作。
+	f.moreMenu = CreateFrame("Frame", nil, f)
+	f.moreMenu:SetPoint("TOPLEFT", f, "TOPLEFT", 262, -68)
+	f.moreMenu:SetSize(560, 96)
+	f.moreMenu:SetFrameLevel(28)
+	f.moreMenu.bg = f.moreMenu:CreateTexture(nil, "BACKGROUND")
+	f.moreMenu.bg:SetAllPoints()
+	f.moreMenu.bg:SetColorTexture(0.03, 0.04, 0.06, 0.96)
+	f.moreMenu.close = Button(f.moreMenu, "关闭", 494, -4, 56, function() f.moreMenu:Hide() end)
+	f.moreSyncLabel = Label(f.moreMenu, "自动同步：—", 10, -8, 478)
+	f.moreSummaryLabel = Label(f.moreMenu, "今日/7日/累计：—", 10, -30, 540)
+	f.moreFeeLabel = Label(f.moreMenu, "TSM*=手续费与AH按费率/角色阵营推断；不自动挂单、买卖、交易、制作或发邮件。", 10, -52, 540)
+	f.moreNoteLabel = Label(f.moreMenu, "点击流水行：选中物品并打开右侧抽屉；不触发搜索或任何交易。", 10, -74, 540)
+	f.moreMenu:Hide()
 
 	for _, spec in ipairs(BUSINESS_COL) do
 		local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		header:SetPoint("TOPLEFT", f, "TOPLEFT", spec.x, -110)
+		header:SetPoint("TOPLEFT", f, "TOPLEFT", spec.x, -94)
 		header:SetWidth(spec.w)
 		header:SetJustifyH(spec.align or "LEFT")
+		header:SetWordWrap(false)
 		header:SetTextColor(0.8, 0.8, 0.8)
-		Fit(header, spec.title, spec.w)
+		header:SetText(spec.title)
 		f.headers[spec.key] = header
 	end
 	for index = 1, BUSINESS_ROWS do
 		local row = CreateFrame("Button", nil, f)
-		row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -134 - (index - 1) * 22)
+		row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -116 - (index - 1) * 22)
 		row:SetSize(TABLE_WIDTH, 20)
 		row.bg = row:CreateTexture(nil, "BACKGROUND")
 		row.bg:SetAllPoints()
@@ -223,16 +283,32 @@ function ns.MakeBusinessUI(w)
 		end
 		row:SetScript("OnClick", function(self)
 			if not self.report then return end
+			if f.moreMenu then f.moreMenu:Hide() end
+			GameTooltip:Hide()
+			if ns.HideRowCard then ns.HideRowCard() end
 			ns.businessView.selected = self.report.itemID
 			w.businessInputs.item:SetText(tostring(self.report.itemID))
 			ns.OpenSaleDrawer()
 			SetStatus("已选成交流水物品 #" .. tostring(self.report.itemID) .. "；未触发搜索或任何交易")
 		end)
-		row:SetScript("OnEnter", function(self) self.bg:Show() end)
-		row:SetScript("OnLeave", function(self) self.bg:Hide() end)
+		row:SetScript("OnEnter", function(self)
+			if not self.report then return end
+			self.bg:Show()
+			if ns.ShowRowTooltip then ns.ShowRowTooltip(self, { sale = self.report }, nil) end
+			if self.nameTruncated and self.nameFull and self.nameFull ~= "" then
+				GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+				GameTooltip:AddLine(self.nameFull, 0.95, 0.9, 0.7, true)
+				GameTooltip:Show()
+			end
+		end)
+		row:SetScript("OnLeave", function(self)
+			self.bg:Hide()
+			GameTooltip:Hide()
+			if ns.HideRowCard then ns.HideRowCard() end
+		end)
 		f.rows[index] = row
 	end
-	f.empty = Label(f, "暂无成交流水；点「记成交」打开抽屉，或显式点击「导入卖家成交」。", 14, -138, 978)
+	f.empty = Label(f, "暂无成交流水；点「记成交」打开抽屉，或显式点击「导入卖家成交」。", 14, -120, 978)
 	f.empty:SetTextColor(1, 0.75, 0.3)
 
 	-- 右侧抽屉：打开时主表缩到 690px，并隐藏被让出的 AH/来源/操作ID/备注列。
@@ -326,6 +402,7 @@ function ns.OpenSaleDrawer()
 	local w = ns.window
 	if not w or not w.businessFrame or w._businessVer ~= UI_VER then return false end
 	w.businessFrame.saleDrawer:Show()
+	if w.businessFrame.moreMenu then w.businessFrame.moreMenu:Hide() end
 	SetCompact(w.businessFrame, true)
 	return true
 end
@@ -344,26 +421,25 @@ function ns.ApplyBusinessMode(w, shown)
 	if w.businessFrame then
 		if shown then w.businessFrame:Show() else w.businessFrame:Hide() end
 	end
-	if not shown and w.businessFrame then ns.CloseSaleDrawer() end
+	if not shown and w.businessFrame then
+		ns.CloseSaleDrawer()
+		if w.businessFrame.moreMenu then w.businessFrame.moreMenu:Hide() end
+	end
 end
 
 function ns.RenderBusiness(w, reports)
 	if not w.businessFrame or w._businessVer ~= UI_VER then ns.MakeBusinessUI(w) end
 	local report = reports and reports.business or ns.GetBusinessReport()
 	local summaries = { report.today, report.week, report.all }
-	local progress = ns.Business.GoalProgress(
-		summaries[1] and summaries[1].net or 0, ns.Dashboard and ns.Dashboard.TARGET_COPPER)
-	local calendar = ns.Business.CalendarReport(report.sales, report.generatedAt, 7)
-	if ns.DashboardUI then
-		if not w.businessFrame.daily then w.businessFrame.daily = ns.DashboardUI.MiniDaily(w.businessFrame, 806, -57, 190, 42) end
-		if not w.businessFrame.goal then w.businessFrame.goal = ns.DashboardUI.CompactProgress(w.businessFrame, 270, -98, 526) end
-		w.businessFrame.daily:Render(calendar)
-		w.businessFrame.goal:Render(progress)
-	end
-	local compact = ("今日 %s（%s）· 已知利润 %s ｜ 滚动7日 %s ｜ 累计 %s")
-		:format(Money(summaries[1] and summaries[1].net), progress.pct and ("%.1f%%"):format(progress.pct) or "—",
-			Money(summaries[1] and summaries[1].knownProfit), Money(summaries[2] and summaries[2].net), Money(summaries[3] and summaries[3].net))
-	Fit(w.businessFrame.summary, compact, 526)
+	local today, week, all = summaries[1] or {}, summaries[2] or {}, summaries[3] or {}
+	local progress = ns.Business.GoalProgress(today.net or 0, ns.Dashboard and ns.Dashboard.TARGET_COPPER)
+	local periods = ("今日 %s（%s）· 已知利润 %s ｜ 滚动7日 %s ｜ 累计 %s")
+		:format(Money(today.net), progress.pct and ("%.1f%%"):format(progress.pct) or "—",
+			Money(today.knownProfit), Money(week.net), Money(all.net))
+	local syncText = tostring(ns.businessAutoSyncText or ns.businessStatus or "自动同步状态尚未生成")
+	local autoSyncLine = syncText:match("^自动同步") and syncText or ("自动同步：" .. syncText)
+	if w.businessFrame.moreSyncLabel then Fit(w.businessFrame.moreSyncLabel, autoSyncLine, 478) end
+	if w.businessFrame.moreSummaryLabel then Fit(w.businessFrame.moreSummaryLabel, periods, 540) end
 	local sales = {}
 	for _, sale in ipairs(report.sales) do sales[#sales + 1] = sale end
 	table.sort(sales, function(a, b) return (a.time or 0) > (b.time or 0) end)
@@ -374,10 +450,31 @@ function ns.RenderBusiness(w, reports)
 	for index = 1, BUSINESS_ROWS do
 		local row, sale = w.businessFrame.rows[index], sales[first + index]
 		row.report = sale
-		if sale then row:Show(); FillSaleRow(row, sale, w.businessFrame.compact) else row:Hide(); row.report = nil end
+		if sale then
+			row:Show()
+			FillSaleRow(row, sale, w.businessFrame.compact)
+		else
+			row:Hide()
+			row.report = nil
+			row.nameFull, row.nameTruncated = nil, nil
+		end
 	end
 	if #sales > 0 then w.businessFrame.empty:Hide() else w.businessFrame.empty:Show() end
-	Fit(w.sub, "", 982)
-	if w.note then Fit(w.note, "TSM*=手续费与AH按费率/角色阵营推断；不自动挂单、买卖、交易、制作或发邮件。SKU/库龄见复盘。", 990) end
+	Fit(w.sub, "销售 · 成交流水", 270)
+	if ns.SetPageSummary then
+		ns.SetPageSummary(("成交 %d 笔 · 净回款 %s"):format(#sales, Money(all.net)), {
+			title = "销售摘要",
+			lines = {
+				periods,
+				autoSyncLine,
+				"TSM*=手续费与AH按费率/角色阵营推断；导入来自 Journalator；手工按输入。",
+				"点击行选中物品并打开右侧抽屉，不触发搜索或任何交易；完整字段见悬停卡。",
+			},
+		})
+	end
+	if w.note then
+		Fit(w.note, ("今日 %s · 7日 %s · 累计 %s · TSM*=手续费/AH推导 · 点行开抽屉，不搜索 · 详细口径见「更多」")
+			:format(Money(today.net), Money(week.net), Money(all.net)), 990)
+	end
 	if w.pageText then w.pageText:SetText(("第 %d / %d 页 · 成交 %d 笔"):format(view.page, view.pages, #sales)) end
 end

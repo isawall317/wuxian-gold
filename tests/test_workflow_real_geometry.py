@@ -224,11 +224,21 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
             add("stage:" + key, button)
         for key, button in window.ahButtons.items():
             add("ah:" + key, button)
-        add("workflowStatus", window.workflowStatus)
         add("sub", window.sub)
+        add("ahHint", window.ahHint)
+        add("pageSummary", window.pageSummary)
         if mode in ("craft", "vendor"):
             for key, button in window.pickTabs.items():
                 add("pick:" + key, button)
+            bar = window.pickActionBar
+            if bar is not None and bar.IsShown(bar):
+                add("pickActionBar", bar)
+                add("pickActionLabel", bar.label)
+                add("pickActionSearch", bar.search)
+                add("pickActionRecipe", bar.recipe)
+        if mode == "review":
+            for key, button in window.reviewTabs.items():
+                add("review:" + key, button)
         if mode in ("craft", "vendor", "inventory", "business"):
             for name in ("prev", "next", "pageText", "note"):
                 add(name, window[name])
@@ -262,11 +272,11 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                 for obj in self.values(self.lua.globals().uiObjects) + self.values(self.lua.globals().uiFontStrings):
                     if self.same(obj._parent, drawer) and obj._kind in ("Button", "EditBox", "FontString"):
                         add(mode + "DrawerChild", obj)
-            menu = frame.moreMenu if mode == "inventory" else None
+            menu = frame.moreMenu
             if menu is not None and menu.IsShown(menu):
-                for obj in self.values(self.lua.globals().uiObjects):
+                for obj in self.values(self.lua.globals().uiObjects) + self.values(self.lua.globals().uiFontStrings):
                     if self.same(obj._parent, menu) and obj._kind in ("Button", "EditBox", "FontString"):
-                        add("inventoryMenuChild", obj)
+                        add(mode + "MenuChild", obj)
         else:
             frame = window[{"today": "todayFrame", "produce": "produceFrame", "review": "reviewFrame"}[mode]]
             for index, text in frame.texts.items():
@@ -274,6 +284,10 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
             for obj in self.values(self.lua.globals().uiObjects):
                 if self.same(obj._parent, frame) and obj._kind == "Button":
                     add(mode + "Button", obj)
+                elif obj._kind == "Button" and self.in_dashboard(obj, frame):
+                    label = obj.GetText(obj)
+                    if label:
+                        add(mode + "DashboardButton:" + str(label), obj)
         page = window if mode in ("craft", "vendor") else window[{
             "today": "todayFrame", "produce": "produceFrame", "review": "reviewFrame",
             "inventory": "inventoryFrame", "business": "businessFrame",
@@ -291,7 +305,8 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         if mode == "craft":
             texts += [window[name] for name in ("filterLabel", "filterActiveLabel", "filterMineLabel", "filterTrialLabel")]
             texts += [header.fs for header in self.values(window.headers)]
-            texts.append(window.srcHeader)
+            if window.srcHeader is not None:
+                texts.append(window.srcHeader)
         elif mode == "vendor":
             texts += [checkbox.label for checkbox in self.values(window.vendorFilters)]
             texts += [header.fs for header in self.values(window.vendorHeaders)]
@@ -345,6 +360,17 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                 self.assertFalse(self.overlap(first, second),
                                  "inventory text overlap: %s / %s" % (first_name, second_name))
 
+    def assertSelfSummaryFit(self, window):
+        summary = window.pageSummary
+        self.assertIsNotNone(summary)
+        self.assertTrue(self.effectively_visible(summary), "page summary must be visible")
+        self.assertNotIn("…", summary.GetText(summary))
+        self.assertLessEqual(float(summary.GetStringWidth(summary)), float(summary._w) + .01)
+        rect = self.rect(summary)
+        outer = self.rect(window)
+        self.assertGreaterEqual(rect[0], outer[0] - .01)
+        self.assertLessEqual(rect[2], outer[2] + .01)
+
     def test_real_client_font_metrics_have_no_overlap_or_overflow_on_any_stage(self):
         for command, mode in (("今日", "today"), ("制造", "craft"), ("商人", "vendor"),
                               ("备料", "inventory"), ("生产", "produce"), ("销售", "business"), ("复盘", "review")):
@@ -397,16 +423,15 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                     self.assertEqual(window.inventoryInputs["ah"]._points[1].x, 74)
                     self.assertEqual(window.inventoryInputs["ah"]._w, 206)
                     self.assertEqual(window.inventoryCursorButton._w, 184)
-                    self.assertEqual(len(frame.rows), 10)
+                    self.assertEqual(len(frame.rows), 12)
+                    self.assertIsNone(frame.kpis, "0.24.0 removes inventory KPI cards")
+                    self.assertIsNone(frame.conclusion, "0.24.0 removes inventory conclusion bar")
                     self.assertFalse(frame.inventoryDrawer.IsShown(frame.inventoryDrawer))
                     widths = {text.GetText(text): text._w for text in self.values(self.lua.globals().uiFontStrings)
                               if self.same(text._parent, frame)}
                     self.assertEqual(widths["添加原料"], 64)
-                    self.assertEqual(frame.kpis[1].title.GetText(frame.kpis[1].title), "库存数量")
-                    self.assertEqual(frame.kpis[2].title.GetText(frame.kpis[2].title), "库存占用")
-                    self.assertEqual(frame.kpis[3].title.GetText(frame.kpis[3].title), "可买")
-                    self.assertEqual(frame.kpis[4].title.GetText(frame.kpis[4].title), "待核对")
-                    self.assertEqual(frame.kpis[2].title._w, 74)
+                    self.assertTrue(window.pageSummary.IsShown(window.pageSummary))
+                    self.assertSelfSummaryFit(window)
                     self.assert_inventory_table_cells(frame, outer)
                 elif mode == "vendor":
                     self.assertEqual(window.vendorHeaders["batch"]._w, 68)
@@ -491,7 +516,7 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
             "all": ("全部", 302, 96), "todo": ("待核对", 404, 112),
             "buy": ("可买", 522, 94), "unknown": ("成本未知", 624, 124),
         }
-        self.assertEqual(frame.moreButton._points[1].x, 918)
+        self.assertEqual(frame.moreButton._points[1].x, 902)
         for count in (114, 9999):
             self.lua.globals().SetInventoryCountFixture(count)
             self.ns.Render(True)
@@ -762,8 +787,11 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
             testNow = 2000000
             difftime = function(a,b) return a-b end
             date = function(fmt, value)
-                if fmt == "*t" then return {year=1970,month=1,day=math.floor(value/86400)+1} end
-                return ("01-%02d"):format(math.floor(value/86400)+1)
+                local day = math.floor(value/86400)+1
+                if fmt == "*t" then return {year=1970,month=1,day=day} end
+                if fmt == "%Y-%m-%d %H:%M" then return ("1970-01-%02d 12:34"):format(day) end
+                if fmt == "%m-%d %H:%M" then return ("01-%02d 12:34"):format(day) end
+                return ("01-%02d"):format(day)
             end
             time = function(value)
                 if type(value)=="table" then return (value.day-1)*86400 end
@@ -887,38 +915,16 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         self.install_production_geometry_fixture()
         frame = self.ns.window.produceFrame
         outer = self.rect(self.ns.window)
-        texts = [frame.conclusion.title, frame.conclusion.detail, frame.daily.subtitle,
-                 frame.mix.subtitle, frame.note, frame.status]
-        for metric in self.values(frame.kpis):
-            texts += [metric.title, metric.value, metric.sub]
-        for text in texts:
+        self.assertIsNone(frame.conclusion, "0.24.0 production page has no conclusion bar")
+        self.assertIsNone(frame.kpis, "0.24.0 production page has no KPI cards")
+        self.assertIsNone(frame.daily, "daily cost chart moved to 复盘 · 生产")
+        self.assertIsNone(frame.mix, "material Top5 chart moved to 复盘 · 生产")
+        self.assertSelfSummaryFit(self.ns.window)
+        for text in (frame.note, frame.status, self.ns.window.pageSummary):
             with self.subTest(text=text.GetText(text)):
                 self.assertNotIn("…", text.GetText(text))
-                self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) - 2)
-        for chart in (frame.daily, frame.mix):
-            chart_rect = self.rect(chart)
-            subtitle_rect = self.rect(chart.subtitle)
-            daily = self.same(chart, frame.daily)
-            slots = chart.bars if daily else chart.rows
-            previous_texts = []
-            for slot in self.values(slots):
-                slot_texts = ((slot.value, slot.date) if daily
-                              else (slot.label, slot.value))
-                for text in slot_texts:
-                    if not text.IsShown(text):
-                        continue
-                    with self.subTest(chart=chart.title.GetText(chart.title), text=text.GetText(text)):
-                        self.assertNotIn("…", text.GetText(text))
-                        self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) - 2)
-                        rect = self.rect(text)
-                        self.assertGreaterEqual(rect[1], chart_rect[1])
-                        self.assertLessEqual(rect[3], chart_rect[3])
-                        self.assertFalse(self.overlap(rect, subtitle_rect),
-                                         "chart labels must not overlap the real-font subtitle")
-                        for previous in previous_texts:
-                            self.assertFalse(self.overlap(rect, previous),
-                                             "real-font chart rows must not overlap")
-                    previous_texts.append(rect)
+                limit = float(text._w) - 2 if not self.same(text, self.ns.window.pageSummary) else float(text._w) + .01
+                self.assertLessEqual(float(text.GetStringWidth(text)), limit)
         for header in self.values(frame.headers):
             for _ in range(2 if header.spec.sortable else 1):
                 if header.spec.sortable:
@@ -927,9 +933,11 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                 with self.subTest(header=text):
                     self.assertNotIn("…", text)
                     self.assertLessEqual(float(header.fs.GetStringWidth(header.fs)), float(header.fs._w) - 2)
+        visible = 0
         for row in self.values(frame.rows):
             if not row.IsShown(row):
                 continue
+            visible += 1
             rectangles = []
             for key, text in row.fs.items():
                 with self.subTest(column=key, text=text.GetText(text)):
@@ -942,9 +950,10 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
             for index, first in enumerate(rectangles):
                 for second in rectangles[index+1:]:
                     self.assertFalse(self.overlap(first, second), "production cells must not overlap")
+        self.assertEqual(visible, 12, "production page renders 12 rows in 1010x546")
         frame.sortReset.GetScript(frame.sortReset, "OnClick")(frame.sortReset)
         self.assertEqual(frame.rows[1].fs["status"].GetText(frame.rows[1].fs["status"]), "完整 · 暴击 · 额外")
-        self.assertEqual(frame.pageText.GetText(frame.pageText), "1/10")
+        self.assertEqual(frame.pageText.GetText(frame.pageText), "1/6")
 
     def test_production_four_digit_chips_and_render_use_fixed_controls(self):
         self.install_production_geometry_fixture()
@@ -975,15 +984,9 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         for _ in range(4):
             self.ns.Render(True)
         after = tuple(len(self.values(self.lua.globals()[name])) for name in ("uiObjects", "uiFontStrings", "uiTextures"))
-        self.assertEqual(after, before, "Render must only mutate preallocated chart and row controls")
-        daily_hit = frame.daily.bars[1].hit
-        self.assertIn("已知成本", daily_hit.detail)
-        daily_hit.GetScript(daily_hit, "OnEnter")(daily_hit)
-        daily_hit.GetScript(daily_hit, "OnLeave")(daily_hit)
-        mix_hit = frame.mix.rows[1].hit
-        self.assertIn("占比", mix_hit.detail)
-        mix_hit.GetScript(mix_hit, "OnEnter")(mix_hit)
-        mix_hit.GetScript(mix_hit, "OnLeave")(mix_hit)
+        self.assertEqual(after, before, "Render must only mutate preallocated row controls")
+        self.assertIsNone(frame.daily)
+        self.assertIsNone(frame.mix)
 
     def test_production_hover_card_real_font_fields_stay_inside_their_slots(self):
         self.install_production_geometry_fixture()

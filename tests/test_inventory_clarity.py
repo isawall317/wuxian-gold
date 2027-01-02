@@ -144,25 +144,27 @@ class InventoryClarityTests(unittest.TestCase):
         self.assertEqual(self.text(frame.chips["todo"].GetFontString(frame.chips["todo"])), "待核对 2")
         self.assertEqual(self.text(frame.chips["buy"].GetFontString(frame.chips["buy"])), "可买 2")
         self.assertEqual(self.text(frame.chips["unknown"].GetFontString(frame.chips["unknown"])), "成本未知 2")
-        self.assertEqual(self.text(frame.kpis[1].value), "台账 15 件")
-        self.assertEqual(self.text(frame.kpis[1].sub), "实盘已观测 3/5 项")
-        self.assertEqual(self.text(frame.kpis[2].title), "库存占用")
-        self.assertEqual(self.text(frame.kpis[2].sub), "成本不完整 · 2 项")
-        self.assertEqual(self.text(frame.kpis[3].value), "2")
-        self.assertEqual(self.text(frame.kpis[4].value), "2")
+        self.assertIsNone(frame.kpis, "0.24.0 removes the 4 inventory KPI cards")
+        self.assertIsNone(frame.conclusion, "0.24.0 removes the top conclusion bar")
+        summary = self.text(self.ns.window.pageSummary)
+        self.assertTrue(summary.startswith("库存 15 件 · 占用 "), summary)
+        self.assertIn("成本不完整", summary)
+        for forbidden in ("可买", "待核对", "成本未知"):
+            self.assertNotIn(forbidden, summary, "counts live only in filter chips")
 
         record = self.lua.table()
         self.lua.globals().tooltipLines = record
         self.lua.execute("""
             function recordTooltipLine(self, text) tooltipLines[#tooltipLines + 1] = text end
             GameTooltip.AddLine = recordTooltipLine
-            frame = ns.window.inventoryFrame
-            frame.kpis[2].GetScript(frame.kpis[2], "OnEnter")(frame.kpis[2])
+            hit = ns.window.pageSummaryHit
+            hit:GetScript("OnEnter")(hit)
         """)
         tooltip = "\n".join(record.values())
         self.assertIn("成本覆盖", tooltip)
         self.assertIn("保守估值", tooltip)
         self.assertIn("浮盈", tooltip)
+        self.assertIn("实盘已观测 3/5 项", tooltip)
 
         # 可买筛选按派生买入信号（现价≤目标），即使实盘未观测也必须 > 0。
         self.click(frame.chips["buy"])
