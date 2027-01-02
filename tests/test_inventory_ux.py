@@ -343,11 +343,13 @@ class InventoryUXTests(unittest.TestCase):
         self.assertGreaterEqual(int(card._sti or 0), 1, "batch table should use zebra striping")
         texts = [obj.GetText(obj) for obj in self.card_text_objects(card)]
         joined = "\n".join(texts)
-        self.assertIn("待核对 · 差异", card.texts[1].fs.GetText(card.texts[1].fs),
-                      "the first inventory detail line must be the row conclusion")
+        first_line = card.texts[1].fs.GetText(card.texts[1].fs)
+        self.assertIn("可买", first_line, "the first inventory detail line must be the row conclusion")
+        self.assertIn("现价低于目标", first_line)
+        self.assertIn("按目标买会抬高综合成本", first_line)
         for expected in ("实盘 / 台账", "差异", "目标买价", "可做次数", "成本完整",
                          "批次结构", "产业链", "叶子", "成本占比", "未知",
-                         "最优成品", "成品甲", "#13468"):
+                         "最优成品", "成品甲", "#13468", "待核对"):
             self.assertIn(expected, joined)
         self.assertTrue(any(text.endswith("…") for text in texts), "long item name should be truncated")
         self.assertNotIn("成本占比 0.0%", joined, "missing share must not become zero")
@@ -429,9 +431,9 @@ class InventoryUXTests(unittest.TestCase):
 
     def assert_rebuilt_inventory_frame(self, window, old_frame):
         self.assertFalse(self.lua.eval("rawequalRef(...)", window.inventoryFrame, old_frame))
-        self.assertEqual(window._inventoryVer, "0.22.2")
+        self.assertEqual(window._inventoryVer, "0.23.0")
         self.assertFalse(old_frame.IsShown(old_frame))
-        self.assertEqual(len(window.inventoryFrame.rows), 12)
+        self.assertEqual(len(window.inventoryFrame.rows), 10)
 
     def test_apply_inventory_mode_rebuilds_a_stale_hot_loaded_frame(self):
         window, old_frame = self.stale_inventory_frame()
@@ -444,20 +446,22 @@ class InventoryUXTests(unittest.TestCase):
         self.ns.RenderInventory(window)
         self.assert_rebuilt_inventory_frame(window, old_frame)
 
-    def test_inventory_decision_bands_and_twelve_rows_do_not_overlap_or_overflow(self):
+    def test_inventory_decision_bands_and_ten_rows_do_not_overlap_or_overflow(self):
         self.open_inventory()
         frame = self.ns.window.inventoryFrame
         status = self.ns.window.inventoryStatus
         point = self.lua_values(status._points)[0]
         self.assertEqual(point.x, 14)
-        self.assertEqual(point.y, -460)
+        self.assertEqual(point.y, -471)
         self.assertEqual(status._w, 982)
-        self.assertEqual(len(frame.rows), 12)
-        self.assertEqual(frame.rows[1]._h, 18)
+        self.assertEqual(len(frame.rows), 10)
+        self.assertEqual(frame.rows[1]._h, 29.62)
         first_row_point = self.lua_values(frame.rows[1]._points)[0]
         second_row_point = self.lua_values(frame.rows[2]._points)[0]
-        self.assertEqual(first_row_point.y, -228)
-        self.assertEqual(first_row_point.y - second_row_point.y, 19)
+        self.assertEqual(first_row_point.y, -174)
+        self.assertAlmostEqual(first_row_point.y - second_row_point.y, 29.62)
+        self.assertEqual(len(list(frame.rows[1].sub.values())), 5,
+                         "each row carries a main and sub line for all five columns")
 
         controls = []
         for obj in self.lua_values(self.lua.globals().uiObjects):
@@ -503,10 +507,10 @@ class InventoryUXStaticTests(unittest.TestCase):
             main = handle.read()
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.22.2"', inventory)
-        self.assertIn('WINDOW_VER = "0.22.2"', main)
-        self.assertIn("## Version: 0.22.2", toc)
-        self.assertIn("0.22.2", toc.split("\n", 4)[2])
+        self.assertIn('UI_VER = "0.23.0"', inventory)
+        self.assertIn('WINDOW_VER = "0.23.0"', main)
+        self.assertIn("## Version: 0.23.0", toc)
+        self.assertIn("0.23.0", toc.split("\n", 4)[2])
         self.assertIn("function ns.ClickInventoryRow", inventory)
         click_source = inventory.split("function ns.ClickInventoryRow", 1)[1].split("\nfunction ", 1)[0]
         for forbidden in ("C_Timer", "OpenRecipe", "OpenTradeSkill", "CraftRecipe", "RecraftRecipe",

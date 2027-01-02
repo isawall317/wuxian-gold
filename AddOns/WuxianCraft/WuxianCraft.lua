@@ -1,4 +1,5 @@
--- 无限千金（WuxianCraft）0.22.2：生产记录悬停卡与只读经营窗口
+-- 无限千金（WuxianCraft）0.23.0：备料页清晰化与只读经营窗口
+-- 0.23.0：备料页主表改 5 列主/副两行清晰信息、派生信号与单行结论 + 压缩 4 KPI；报告字段/数值与其他五页不变。
 -- 0.22.2：生产悬停卡原料成本条为数值栏留宽（label 150 / value 118），金额与占比不再截断；其他卡片保持默认 52/88。
 -- 0.22.1：修复生产投料把 operationID=0（含 <=0、空串与 "0"）当成有效操作键；一律视为缺失并回退同秒匹配。
 -- 0.22.0：生产页复用现有卡片池展示批次成本、投料构成与差异，不新增写库或自动动作。
@@ -2561,9 +2562,12 @@ function ns.ShowRowTooltip(row, e, pm)
 		end
 		local t = e.targets or {}
 		local valuation = e.valuation or {}
-		local statusColor = e.status == "可买/偏低" and GREEN
-			or e.status == "不建议追价" and RED or ORANGE
-		c.badges:SetText(ColorHex(statusColor) .. "[" .. (e.status or "待核对") .. "]|r")
+		local invCells = ns.Inventory and ns.Inventory.DecisionCells and ns.Inventory.DecisionCells(e)
+		local buyKey = invCells and invCells.buyKey or "missing_target"
+		local statusColor = buyKey == "buy" and GREEN
+			or buyKey == "watch" and ORANGE or RED
+		c.badges:SetText(ColorHex(statusColor)
+			.. (invCells and invCells.badges or ("[" .. (e.status or "待核对") .. "]")) .. "|r")
 		c.badges:ClearAllPoints()
 		c.badges:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, -15)
 		local badgeWidth = c.badges:GetStringWidth() or 0
@@ -2594,8 +2598,10 @@ function ns.ShowRowTooltip(row, e, pm)
 			"差异 " .. differenceText, differenceColor)
 		metric(CARD_PAD + tileW + gap, tileW, "目标买价", shortMoney(e.target),
 			"当前 " .. shortMoney(e.currentPrice), GOLD)
+		local buySub = invCells and (invCells.buyLabel .. " · " .. invCells.stockLabel)
+			or (e.status or "待核对")
 		metric(CARD_PAD + 2 * (tileW + gap), CARD_INNER - 2 * (tileW + gap), "可做次数",
-			qty(e.craftCount), e.status or "待核对", statusColor)
+			qty(e.craftCount), buySub, statusColor)
 		y = y - 68
 
 		section("账实对照 / 成本完整性")
@@ -3494,7 +3500,7 @@ function ns.SetMode(mode)
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.22.2"
+local WINDOW_VER = "0.23.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then

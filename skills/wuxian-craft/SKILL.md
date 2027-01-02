@@ -2,6 +2,15 @@
 
 用「配方结构 + 游戏内实时价」算全部 14 个专业（炼金术 171 / 制皮 165 / 裁缝 197 / 锻造 164 / 工程学 202 / 附魔 333 / 烹饪 185 / 急救 129 / 毒药 40 / 采矿 186 / 草药学 182 / 剥皮 393 / 钓鱼 356 / 理解 3012）制造配方的利润表，生成游戏内插件 `WuxianCraft`（显示名「无限千金」，内部名/文件夹仍 WuxianCraft）。0.9.0 起全部专业；角色已学 5 个专业且技能全部 300/300：炼金术、制皮、急救、钓鱼、烹饪（「只看我会做」按 IsPlayerSpell 过滤；`build_craft.py` 的 KNOWN_PROFESSIONS 只列需要专精过滤的 171/165/185）。
 
+## 备料页清晰化（0.23.0，Issue #64，基于 0.22.2）
+
+- **只改备料展示**：今日经营、选品、生产、销售、复盘、报告字段/数值、FIFO/成本/目标/Journalator/TSM 算法与 `WB:Expose("inventory")` 全部不变；无新增 SavedVariables/DB 字段、事件、定时器、`OnUpdate`、聊天、邮件、交易或受保护调用。
+- **派生信号解耦**：买入（`current <= target` 且价/目标有效为 `可买`，否则 `观望`；缺现价 `缺价`、缺目标 `无目标`）、库存（`physical==nil` / `difference==nil` / `difference~=0` 为 `待核对`，否则 `已盘`）、成本（`costComplete~=true` 或 `holdingCost==nil` 或 `unknownCostQuantity>0` 为 `成本未知`）三组信号可同时出现，chips 计数/筛选、排序与结论统一使用派生谓词，不再按旧 `status` 文本。
+- **主表五列两行**：`原料 | 库存数量 | 综合成本 | 目标买价 | 当前价`。原料列星标+品质色+买入徽标，长名称像素截断 `…` 并悬停显示完整名称；库存列主行 `台账 N 件`、副行 `实盘未观测[·短原因]` / `实盘 N · 平` / `实盘 M · 差 ±D`，实盘未知永不为 0；综合成本列主行 `weightedAverage/件`（未知/部分未知）、副行 `占用 X` 或 `占用未知`，`CellMoney` 完整显示金/银/铜（金后银为 0 且仍有铜时省略 `0银`）；目标列主行目标价、副行 `低于综合成本 X%·可降本`（绿）/ `等于综合成本·不降本` / `高于综合成本 X%·追价抬成本`（橙）/ `成本未知，无法判断降本` / `缺目标价`；当前价列副行 `低于目标 X%` / `等于目标` / `高于目标 X%` / `缺价` / `无目标价`。原「可做」列移出主表，保留在悬停卡与计数中。
+- **分页取舍**：1010×546 真实字体下两行单元格行高 29.62px，加结论、4 KPI、两条工具栏、状态栏与共享脚注后每页 **10 行**（不是任务初稿的 12–13 行）；10 行实测不重叠/不溢出，关键数值列与副行无 `…`。五列均可排序，nil 最后，默认注意力顺序保持待核对→可买→未知→其他。
+- **顶部与悬停**：4 KPI 压为 `库存数量`、`库存占用`（成本完整/不完整，悬停提示承接原保守估值/浮盈/成本覆盖口径，未知 `—`）、`可买`、`待核对`；结论条优先可行动机会且不编造数字，保留「核对下一项」、工具栏/chips/选中条/更多菜单/抽屉/操作。库存悬停首行结论改用同一派生规则（如 `可买 · 现价低于目标 79% · 按目标买会抬高综合成本`、`观望 · 待核对(实盘未观测·银行未载)`），其余卡片内容保留，卡片高度仍 ≤700px。
+- **回归与边界**：`tests/test_inventory_clarity.py`（9 项）、`tests/test_inventory_reorg.py`、`tests/test_inventory_ux.py` 与 `tests/test_workflow_real_geometry.py` 新增真实字体五列/样例/长名称/大数值/10 行几何用例；全套 307 项 unittest 通过，`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check`（目标 `WuxianCraft`）为 0 errors / 0 warnings / 0 notes。冷渲染/筛选/排序/分页/核对无建链或报价扫描。本 worker 未同步 AddOns、未 load/reload 或操作游戏；真实客户端五列目视、10 行密度、长名称悬停与真实存档数值需 coordinator/玩家验收。完整口径见 [docs/business-ledger.md](../../docs/business-ledger.md)。
+
 ## 生产悬停卡原料成本条数值截断修复（0.22.2，Issue #62，基于 0.22.1）
 
 - **问题与实机证据**：0.22.1 实机复核 480 宽生产悬停卡「本次原料成本构成」时，右侧数值栏固定 88px，批次 `#308`（自由行动药剂）显示 `11银80铜 · …`、`1银55铜 · 1…`，占比丢失。实机 `fonts.body` 测量 `11银80铜 · 58.1%` 101.74px、`1银55铜 · 11.3%` 95.18px、`2金35银 · 100.0%` 103.38px、`9金99银 · 9.9%` 91.08px。
@@ -22,7 +31,7 @@
 - **未知与加权口径**：`costComplete = totalCost ~= nil and evidence.costComplete ~= false`，`knownCost = totalCost or knownConsumedCost or 0`。未完整 run 没有有效单件成本，不按 0，也不参加同产物上一条完整 run 的涨跌或单件趋势。近/前 7 自然日沿用 `CalendarReport.DayStart`，趋势只取完整 run，按 `ΣtotalCost/Σquantity`；样本不足或前期为 0 保持「—」。在库 KPI 只汇总 remaining>0 的 remainingCost，未知批次另计。
 - **图表与表格**：近 7 日 7 柱按 knownCost 汇总，未完整日标 warning 色；原料构成取窗口内全部 consume，按金额降序、ID 破并列，Top 5+其他，总额为 0 不伪造条。全部/近 7 日/未完整/在库计数不随筛选变化；时间、单件、总成本、剩余可排序，nil 永远最后，主值并列按 time desc、id desc。每页 7 行，切筛选/排序回首页，数据变少夹紧页码，空态仍显示 1/1。
 - **生产悬停卡**：复用 480 宽 `WuxianCraftCardV5` 和现有对象池，显示品质标题、完整/未完整与暴击/额外、首行结论、总/已知成本、单件、剩余/产出、剩余成本、匹配材料 Top 5+其他、缺明细与差额，以及时间、配方和批次脚注。翻页、切筛选/模式、离开行与关窗清旧卡；hover 不搜索、不写库、不发聊天或调用保护 API。
-- **固定控件与安全**：日柱、构成条和 7 行表均预建，Render 只改属性/显隐；不新增事件、轮询、`NewTicker`、`OnUpdate`、受保护调用、`.toc` 文件或自动动作。账本/FIFO/定价、其他页面及 `WB:Expose` 语义不变，版本自 0.22.0 起统一（当前 0.22.2）。
+- **固定控件与安全**：日柱、构成条和 7 行表均预建，Render 只改属性/显隐；不新增事件、轮询、`NewTicker`、`OnUpdate`、受保护调用、`.toc` 文件或自动动作。账本/FIFO/定价、其他页面及 `WB:Expose` 语义不变，版本自 0.22.0 起统一（当前 0.23.0）。
 - **验证与边界**：`tests/test_production_dashboard.py` 用真实 Lua 覆盖关联/旧回退（含 0.22.1 的 `operationID <= 0`/`"0"` 缺失回退与 `#226` 形态回归）、consume 唯一归属、全部历史、未知成本、日界、加权趋势、Top 5、筛选排序分页、结论/KPI、只读入口、卡片生命周期、静态安全，以及 300 runs + 900 consumes（正数键与 `operationID=0` 两种形态）报告加视图 `os.clock < 100ms`。真实字体夹具以 65 条合成 run 覆盖四位 chips、箭头、暴击/额外、各列、图表/KPI/脚注和卡片槽位，重复 Render 不增加 frame/font/texture。最终全套 297 项 unittest 通过（7.469s），`tools/check_repo.py` 为 OK，`git diff --check` 通过，worktree `mcp__wuxian__check` 为 0 errors / 0 warnings / 0 notes；这些只是离线回归，不是客户端看门狗实测。本 worker 未同步 AddOns、未 load/reload 或操作游戏；真实 65 次制作/166 条投料、屏幕目视、交互和看门狗仍需 coordinator/玩家验收。完整口径见 [docs/business-ledger.md](../../docs/business-ledger.md)。
 
 ## 备料页四层渐进披露（0.21.0，Issue #55，基于 0.20.0）
@@ -360,7 +369,7 @@ mcp__wuxian__load {"target": "WuxianCraft"}
 
 ## 插件
 
-- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.21.0（`WINDOW_VER="0.21.0"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.21.0"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
+- `AddOns\WuxianCraft\WuxianCraft.toc` + `WuxianCraft.lua` + `WuxianCraft_Data.lua` + `Inventory.lua` + `Business.lua` + `BusinessUI.lua` + `Workflow.lua`；版本 0.23.0（`WINDOW_VER="0.23.0"`、`Inventory.lua`/`BusinessUI.lua`/`Workflow.lua` 的 `UI_VER="0.23.0"`，旧窗口与子 frame 按版本重建并隐藏；窗口仍 1010×546，顶部保留「部落/联盟/中立」选择器与「今日经营 / 选品 / 备料 / 生产 / 销售 / 复盘」六阶段，选品子签保留制造配方/商人套利，悬停卡片 480 宽、`WuxianCraftCardV5`，全部 14 专业两行标签）。`.toc` 版本/标题和 Lua 更新要完整重启游戏后才会永久加载；热加载期间新逻辑已可用。
 - 保留 0.10.1（Issue #15）：本插件 `ADDON_LOADED` 初始化 SavedVariables 后按 `minimapAngle` 重摆小地图圆环按钮，`PLAYER_LOGIN` 再兜底；角度按 `[0,360)` 归一化，非法/NaN/±inf 回退 180°。
 - 窗口**不会自己弹出**。打开/关闭：
   - 小地图圆环按钮 `WuxianCraftMinimapButton`（0.9.5 起，31×31，贴在小地图圆边、默认 180° 左侧；圈圈底图 `UI-Minimap-Background` + 描边 `MiniMap-TrackingBorder` + 高亮 `UI-Minimap-ZoomButton-Highlight`，图标金币 `Interface\Icons\INV_Misc_Coin_01`；可按住左键绕小地图拖动，角度存 `WuxianCraftDB.minimapAngle`；旧红色「利」按钮 `WuxianCraftLauncher` 已隐藏并被取代）；
