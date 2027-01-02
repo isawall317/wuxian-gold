@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.24.0：备料页五列清晰主信息、单行摘要与 12 行主表
+-- 无限千金（WuxianCraft）0.25.0：备料独立信号/目标封顶与价格可信度
 -- 本文件只挂载到现有 WuxianCraftFrame；不新增窗口，不触发任何游戏交易。
 -- 成本、实盘与行情一律分开：未知成本/数量/价格保持 nil，绝不用 0 冒充。
 -- Journalator/TSM 是可选只读来源：登录/邮箱等事件经同一个去抖计时器自动同步；手工入口保留。
@@ -535,38 +535,92 @@ function ns.StocktakeInventory(itemID, targetQuantity, unitCost, totalCost, ah)
 end
 
 -- ============================ 目标买价与估值（纯计算） ============================
-local function PositivePrice(pm, id)
+local function RawPrice(pm, id)
 	local rec = type(pm) == "table" and pm[id] or nil
 	local price = type(rec) == "table" and FiniteNumber(rec.p) or nil
 	return price and price > 0 and price or nil, rec
 end
 
+local function QualityOf(rec)
+	if type(ns.PriceQuality) == "function" then return ns.PriceQuality(rec) end
+	local price = type(rec) == "table" and FiniteNumber(rec.p) or nil
+	if not price or price <= 0 then
+		return { state = "missing", usable = false, fresh = false, stale = false, outlier = false,
+			price = nil, ageText = "时间未知", sourceLabel = "缺价" }
+	end
+	return { state = "fresh", usable = true, fresh = true, stale = false, outlier = false,
+		price = price, ageText = "刚刚", sourceLabel = "本拍卖行" }
+end
+
+local function UsablePrice(pm, id)
+	local price, rec = RawPrice(pm, id)
+	local quality = QualityOf(rec)
+	if not price or not quality.usable then return nil, rec, quality end
+	return price, rec, quality
+end
+
 local function ConservativeSale(pm, itemID, out, fee)
-	local price, rec = PositivePrice(pm, itemID)
-	if not price then return nil, rec end
+	local price, rec, quality = UsablePrice(pm, itemID)
+	if not price then return nil, rec, nil, quality end
 	local cons = ns.CalculateConservative({ cost = 1, revenue = price, price = price,
 		qty = type(rec) == "table" and FiniteNumber(rec.q) or 0, out = out or 1, fee = fee,
 		known = true, nextPrice = type(rec) == "table" and FiniteNumber(rec.p2) or nil })
 	local consPrice = type(cons) == "table" and FiniteNumber(cons.price) or nil
-	if not consPrice or consPrice <= 0 then return nil, rec end
-	return consPrice * (out or 1) * (1 - fee), rec, consPrice
+	if not consPrice or consPrice <= 0 then return nil, rec, nil, quality end
+	return consPrice * (out or 1) * (1 - fee), rec, consPrice, quality
 end
 
-function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical, prepared)
+local function CapTarget(target, cap)
+	return cap ~= nil and target ~= nil and target > cap + 1e-9
+end
+
+function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical, prepared, referenceCost)
 	itemID = Inventory.ParseItemID(itemID)
 	fee = FiniteNumber(fee) or 0.05
 	targetRate = FiniteNumber(targetRate) or TARGET_RATE
 	physical = FiniteNumber(physical)
 	local out = { itemID = itemID, ah = type(pm) == "table" and pm.ah or nil, targetRate = targetRate,
 		recipes = {}, skipped = 0, target = nil, targetSource = nil, craftTarget = nil,
-		craftBreakEven = nil, resaleTarget = nil, craftCount = nil, maxCraftCount = nil }
+		craftBreakEven = nil, resaleTarget = nil, craftCount = nil, maxCraftCount = nil,
+		excludedAbnormal = 0, excludedStale = 0, abnormalTargets = {} }
+	local rawPrice, rawRec = RawPrice(pm, itemID)
+	local quality = QualityOf(rawRec)
 	local net, rec, consPrice = ConservativeSale(pm, itemID, 1, fee)
-	out.currentPrice = net and PositivePrice(pm, itemID) or nil
+	out.currentPrice = rawPrice
 	out.conservativePrice = consPrice
 	out.conservativeNet = net
-	out.currentPriceSource = type(rec) == "table" and rec.src or nil
-	out.currentPriceTime = type(rec) == "table" and FiniteNumber(rec.t) or (type(pm) == "table" and pm.observed or nil)
-	if net then out.resaleTarget = net * (1 - targetRate) end
+	out.currentPriceSource = type(rawRec) == "table" and rawRec.src or nil
+	out.currentPriceTime = type(rawRec) == "table"
+		and (FiniteNumber(rawRec.t) or FiniteNumber(rawRec.observedAt))
+		or (type(pm) == "table" and pm.observed or nil)
+	out.currentPriceState = quality.state
+	out.currentPriceFresh = quality.fresh == true
+	out.currentPriceStale = quality.stale == true
+	out.currentPriceOutlier = quality.outlier == true
+	out.currentPriceUsable = quality.usable == true
+	out.currentPriceAge = quality.age
+	out.currentPriceAgeText = quality.ageText
+	out.currentPriceObservedAt = quality.observedAt
+	out.currentPriceRef = quality.ref
+	out.priceQuality = quality
+	-- 目标封顶：优先 7 日参考 ref，其次传入的综合成本；超过 1.5 倍视为异常目标并排除。
+	local ref = FiniteNumber(quality.ref)
+	local refCost = FiniteNumber(referenceCost)
+	local base, baseSource
+	if ref and ref > 0 then base, baseSource = ref, "ref"
+	elseif refCost and refCost > 0 then base, baseSource = refCost, "cost" end
+	local cap = base and base * 1.5 or nil
+	out.capBase, out.capSource, out.cap = base, baseSource, cap
+	if net and quality.usable then
+		local resale = net * (1 - targetRate)
+		if CapTarget(resale, cap) then
+			out.excludedAbnormal = out.excludedAbnormal + 1
+			out.abnormalTargets[#out.abnormalTargets + 1] = { kind = "resale", target = resale, cap = cap, reason = "cap" }
+		else
+			out.resaleTarget = resale
+			out.resaleTargetSource = "resale"
+		end
+	end
 	local function AddRecipe(row, use, otherCost, valid, revenue, outCount, mainPrice, mainRec)
 		if not use or use <= 0 or not valid or not mainPrice or revenue <= 0 then
 			out.skipped = out.skipped + 1
@@ -583,12 +637,18 @@ function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical, p
 				local targetProfit = conservativeNet * targetRate
 				local breakEven = (conservativeNet - otherCost) / use
 				local target = (conservativeNet - otherCost - targetProfit) / use
-				local count = physical ~= nil and math.floor(physical / use) or nil
-				out.recipes[#out.recipes + 1] = { item = row.item, name = row.name or row.recipe,
-					recipe = row.recipe, use = use, out = outCount, otherCost = otherCost,
-					conservativeNet = conservativeNet, breakEven = breakEven, target = target,
-					craftCount = count }
-				if not out.maxCraftCount or (count or -1) > out.maxCraftCount then out.maxCraftCount = count end
+				if CapTarget(target, cap) then
+					out.excludedAbnormal = out.excludedAbnormal + 1
+					out.abnormalTargets[#out.abnormalTargets + 1] = { kind = "craft", item = row.item,
+						name = row.name or row.recipe, recipe = row.recipe, target = target, cap = cap, reason = "cap" }
+				else
+					local count = physical ~= nil and math.floor(physical / use) or nil
+					out.recipes[#out.recipes + 1] = { item = row.item, name = row.name or row.recipe,
+						recipe = row.recipe, use = use, out = outCount, otherCost = otherCost,
+						conservativeNet = conservativeNet, breakEven = breakEven, target = target,
+						craftCount = count, source = "craft" }
+					if not out.maxCraftCount or (count or -1) > out.maxCraftCount then out.maxCraftCount = count end
+				end
 			end
 		end
 	end
@@ -620,20 +680,19 @@ function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical, p
 				local otherCost, valid = 0, true
 				for _, reagent in ipairs(row.reags or {}) do
 					if Inventory.ParseItemID(reagent[1]) ~= itemID then
-						local price = PositivePrice(pm, reagent[1])
+						local price = UsablePrice(pm, reagent[1])
 						if price then otherCost = otherCost + price * (FiniteNumber(reagent[2]) or 0)
 						else valid = false end
 					end
 				end
 				local revenue = 0
 				for _, product in ipairs(row.prods or {}) do
-					local price = PositivePrice(pm, product[1])
+					local price = UsablePrice(pm, product[1])
 					if price then revenue = revenue + price * (FiniteNumber(product[2]) or 0)
 					else valid = false end
 				end
 				local outCount = math.max(1, FiniteNumber(row.out) or 1)
-				local mainPrice = PositivePrice(pm, row.item)
-				local mainRec = type(pm) == "table" and pm[row.item] or nil
+				local mainPrice, mainRec = UsablePrice(pm, row.item)
 				AddRecipe(row, use, otherCost, valid, revenue, outCount, mainPrice, mainRec)
 			end
 		end
@@ -645,10 +704,12 @@ function Inventory.ComputeTargets(itemID, pm, rows, fee, targetRate, physical, p
 	local first = out.recipes[1]
 	if first then
 		out.craftTarget, out.craftBreakEven, out.craftCount = first.target, first.breakEven, first.craftCount
+		out.craftTargetSource = "craft"
 	end
 	local craft, resale = out.craftTarget, out.resaleTarget
 	if craft ~= nil and (resale == nil or craft >= resale) then out.target, out.targetSource = craft, "craft"
 	elseif resale ~= nil then out.target, out.targetSource = resale, "resale" end
+	if cap and out.target ~= nil and out.target > cap then out.target = nil; out.targetSource = nil end
 	return out
 end
 
@@ -659,18 +720,18 @@ local function BuildTargetIndex(pm, rows)
 		local reagents, useByItem = {}, {}
 		for _, reagent in ipairs(row.reags or {}) do
 			local itemID = Inventory.ParseItemID(reagent[1])
-			local price = PositivePrice(pm, reagent[1])
+			local price = UsablePrice(pm, reagent[1])
 			local quantity = FiniteNumber(reagent[2]) or 0
 			reagents[#reagents + 1] = { itemID = itemID, price = price, quantity = quantity }
 			if itemID then useByItem[itemID] = (useByItem[itemID] or 0) + quantity end
 		end
 		local revenue, productsValid = 0, true
 		for _, product in ipairs(row.prods or {}) do
-			local price = PositivePrice(pm, product[1])
+			local price = UsablePrice(pm, product[1])
 			if price then revenue = revenue + price * (FiniteNumber(product[2]) or 0)
 			else productsValid = false end
 		end
-		local mainPrice, mainRec = PositivePrice(pm, row.item)
+		local mainPrice, mainRec = UsablePrice(pm, row.item)
 		local recipe = { row = row, reagents = reagents, revenue = revenue, productsValid = productsValid,
 			outCount = math.max(1, FiniteNumber(row.out) or 1), mainPrice = mainPrice, mainRec = mainRec }
 		for itemID, use in pairs(useByItem) do
@@ -951,10 +1012,13 @@ end
 
 -- ============================ 只读报告 ============================
 local function PriceSourceLabel(source, at)
+	if type(source) == "table" then return source.sourceLabel or "缺价" end
+	if type(ns.PriceSourceLabel) == "function" then
+		return ns.PriceSourceLabel(source, type(at) == "number" and at or nil)
+	end
 	local label = source == "ah" and "本拍卖行搜索" or source == "scan" and "本拍卖行扫描"
 		or source == "scan0" and "本拍卖行无挂单/咕咕兜底" or source == "gg" and "本拍卖行咕咕快照"
 		or source == "none" and "缺价" or "缺价"
-	if at then return label .. " · " .. tostring(at) end
 	return label
 end
 
@@ -984,9 +1048,15 @@ local function StatusFor(row)
 	if valuation.physical == nil then return "实盘待观测" end
 	if valuation.difference ~= 0 then return "待盘点" end
 	if not valuation.holdingCost then return "成本未知" end
-	if targets.currentPrice == nil or targets.target == nil then return "缺价" end
-	if targets.currentPrice <= targets.target then return "可买/偏低" end
-	return "不建议追价"
+	if targets.currentPrice == nil then return "缺价" end
+	if targets.currentPriceState == "stale" then return "旧价" end
+	if targets.currentPriceState == "outlier" then return "异常价" end
+	local signals = Inventory.Signals and Inventory.Signals(row) or {}
+	if signals.lower then return "可降本" end
+	if signals.restock then return signals.restockLabel or "可补货" end
+	if signals.resale then return "可倒卖" end
+	if targets.target == nil then return "无目标" end
+	return "无信号"
 end
 
 local lightChainCache = setmetatable({}, { __mode = "k" })
@@ -1024,6 +1094,11 @@ local function BuildInventoryReport(pm, itemFilter, char, opts)
 	local fee = FiniteNumber(data.feeRate) or 0.05
 	local out = { version = INVENTORY_VERSION, ah = pm and pm.ah or ns.GetSelectedAH(),
 		character = CopyTable(char.identity), targetRate = TARGET_RATE, items = {} }
+	local pmeta = type(pm) == "table" and type(pm.meta) == "table" and pm.meta or {}
+	out.snapshotText = pmeta.snapshotText
+	out.snapshotAt = FiniteNumber(pmeta.snapshotAt)
+	out.snapshotAgeText = pmeta.snapshotAgeText or "时间未知"
+	out.snapshotFresh = pmeta.snapshotFresh == true
 	-- 状态栏与流程页只需要成本/实盘/批次字段；skipChain 时完全不触发产业链计算。
 	local skipChain = opts.skipChain == true
 	local chain = (not skipChain) and ns.GetChain and ns.GetChain(pm, out.ah) or nil
@@ -1037,9 +1112,19 @@ local function BuildInventoryReport(pm, itemFilter, char, opts)
 			local meta = ItemMetadata(id)
 			local physical = Inventory.ReadPhysical(id)
 			local summary = Inventory.SummarizeLots(char.lots, id)
-			local targets = Inventory.ComputeTargets(id, pm, rows, fee, TARGET_RATE, physical.quantity, targetIndex)
+			local targets = Inventory.ComputeTargets(id, pm, rows, fee, TARGET_RATE, physical.quantity,
+				targetIndex, summary.weightedAverage)
+			local state = targets.currentPriceState or "missing"
 			local valuation = Inventory.ComputeValuation({ physical = physical.quantity, ledger = summary,
-				currentPrice = targets.currentPrice, conservativeNet = targets.conservativeNet })
+				currentPrice = state == "outlier" and nil or targets.currentPrice,
+				conservativeNet = state == "outlier" and nil or targets.conservativeNet })
+			if state == "stale" then
+				valuation.reasons[#valuation.reasons + 1] = "stale_price"
+				valuation.profit, valuation.lowConfidence = nil, true
+			elseif state == "outlier" then
+				valuation.reasons[#valuation.reasons + 1] = "outlier_price"
+				valuation.profit, valuation.replacementCost, valuation.conservativeValue, valuation.lowConfidence = nil, nil, nil, true
+			end
 			local lots = {}
 			for _, lot in pairs(char.lots) do
 				if type(lot) == "table" and Inventory.ParseItemID(lot.itemID) == id then lots[#lots + 1] = CopyLot(lot) end
@@ -1057,10 +1142,24 @@ local function BuildInventoryReport(pm, itemFilter, char, opts)
 				holdingCost = summary.holdingCost, weightedAverage = summary.weightedAverage,
 				costComplete = summary.costComplete, unknownCostQuantity = summary.unknownQuantity,
 				lots = lots, currentPrice = targets.currentPrice, currentPriceSource = targets.currentPriceSource,
-				currentPriceTime = targets.currentPriceTime, priceSourceLabel = PriceSourceLabel(targets.currentPriceSource,
-					targets.currentPriceTime), conservativeNet = targets.conservativeNet,
+				currentPriceTime = targets.currentPriceTime,
+				currentPriceState = targets.currentPriceState, currentPriceFresh = targets.currentPriceFresh,
+				currentPriceStale = targets.currentPriceStale, currentPriceOutlier = targets.currentPriceOutlier,
+				currentPriceUsable = targets.currentPriceUsable, currentPriceAge = targets.currentPriceAge,
+				currentPriceAgeText = targets.currentPriceAgeText,
+				currentPriceObservedAt = targets.currentPriceObservedAt, currentPriceRef = targets.currentPriceRef,
+				priceQuality = targets.priceQuality,
+				priceSourceLabel = PriceSourceLabel(targets.priceQuality or targets.currentPriceSource,
+					targets.currentPriceTime),
+				priceSourceShort = targets.priceQuality and targets.priceQuality.shortLabel or "缺价",
+				conservativeNet = targets.conservativeNet,
 				valuation = valuation, targets = targets, target = targets.target,
-				targetSource = targets.targetSource, craftCount = targets.craftCount,
+				targetSource = targets.targetSource, craftTarget = targets.craftTarget,
+				craftTargetSource = targets.craftTargetSource, resaleTarget = targets.resaleTarget,
+				resaleTargetSource = targets.resaleTargetSource, targetCap = targets.cap,
+				capBase = targets.capBase, capSource = targets.capSource,
+				targetExcludedAbnormal = targets.excludedAbnormal,
+				craftCount = targets.craftCount,
 				lowConfidence = valuation.lowConfidence, reasons = CopyTable(valuation.reasons),
 				difference = valuation.difference, replacementCost = valuation.replacementCost,
 				conservativeValue = valuation.conservativeValue, profit = valuation.profit }
@@ -1098,7 +1197,7 @@ end, "原料库存只读报告：关注物品、实盘分项/观测时间、台�
 
 -- ============================ 同一窗口内的第三模式 ============================
 ns.inventoryView = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
-local UI_VER = "0.24.0"
+local UI_VER = "0.25.0"
 local INV_COL = {
 	{ key = "name", title = "原料", x = 14, w = 220 },
 	{ key = "qty", title = "库存数量", x = 238, w = 190 },
@@ -1179,28 +1278,54 @@ local function SignedQuantity(value)
 	return "0"
 end
 
--- ============================ 0.23.0 派生信号（仅 UI 层，不改报告） ============================
+-- ============================ 0.25.0 派生信号（可信度优先，独立信号） ============================
 function Inventory.IsStockTodo(row)
 	return type(row) == "table" and (row.physical == nil or row.difference == nil or row.difference ~= 0)
 end
 
-function Inventory.BuySignal(row)
-	if type(row) ~= "table" then return "missing_price" end
-	local current, target = ValidPrice(row.currentPrice), ValidPrice(row.target)
-	if current == nil then return "missing_price" end
-	if target == nil then return "missing_target" end
-	if current <= target then return "buy" end
-	return "watch"
+local function RowPriceState(row)
+	local state = type(row) == "table" and row.currentPriceState or nil
+	if state == "fresh" or state == "stale" or state == "outlier" or state == "missing" then return state end
+	local price = type(row) == "table" and ValidPrice(row.currentPrice) or nil
+	if price == nil then return "missing" end
+	if row.currentPriceOutlier == true then return "outlier" end
+	if row.currentPriceStale == true then return "stale" end
+	return "fresh"
 end
 
-local BUY_LABEL = { buy = "可买", watch = "观望", missing_price = "缺价", missing_target = "无目标" }
+local function RowPriceQuality(row)
+	local missing = { state = "missing", usable = false, fresh = false, stale = false, outlier = false,
+		ageText = "时间未知", shortAge = "时间未知", sourceName = "缺价", shortLabel = "缺价", sourceLabel = "缺价" }
+	if type(row) ~= "table" then return missing end
+	local q = row.priceQuality or (type(row.targets) == "table" and row.targets.priceQuality)
+	if type(q) == "table" then return q end
+	local state = RowPriceState(row)
+	if state == "missing" then return missing end
+	local ageText = row.currentPriceAgeText or (state == "fresh" and "刚刚" or "时间未知")
+	local shortAge = state == "fresh" and "刚刚" or ageText
+	local sourceName = state == "fresh" and "搜索" or "快照"
+	return { state = state, usable = state == "fresh", fresh = state == "fresh",
+		stale = state == "stale", outlier = state == "outlier", ageText = ageText, shortAge = shortAge,
+		sourceName = sourceName,
+		shortLabel = state == "stale" and "旧价" or state == "outlier" and "异常价" or sourceName,
+		sourceLabel = state == "stale" and ("旧价 · " .. ageText)
+			or state == "outlier" and ("异常价 · " .. ageText) or (sourceName .. " · " .. ageText) }
+end
+
+function Inventory.BuySignal(row)
+	return Inventory.Signals(row).buy or "none"
+end
+
+local BUY_LABEL = { lower = "可降本", restock = "可补货", resale = "可倒卖", stale = "旧价",
+	outlier = "异常价", missing = "缺价", no_target = "无目标", none = "无信号", buy = "可补货" }
 
 function Inventory.BuyLabel(signal)
-	return BUY_LABEL[signal] or "无目标"
+	return BUY_LABEL[signal] or "无信号"
 end
 
 function Inventory.IsBuy(row)
-	return Inventory.BuySignal(row) == "buy"
+	local signals = Inventory.Signals(row)
+	return signals.lower or signals.restock or signals.resale
 end
 
 function Inventory.IsCostUnknown(row)
@@ -1208,21 +1333,68 @@ function Inventory.IsCostUnknown(row)
 		or (FiniteNumber(row.unknownCostQuantity) or 0) > 0)
 end
 
-local function IsPriceUnknown(row)
-	local signal = Inventory.BuySignal(row)
-	return signal == "missing_price" or signal == "missing_target"
-end
-
 function Inventory.Signals(row)
 	row = type(row) == "table" and row or {}
-	local buy = Inventory.BuySignal(row)
-	local buyLabel = BUY_LABEL[buy] or "无目标"
+	local state = RowPriceState(row)
+	local current = ValidPrice(row.currentPrice)
+	local average = FiniteNumber(row.weightedAverage)
+	local target = ValidPrice(row.target)
+	local resaleTarget = ValidPrice(row.resaleTarget)
+	local usable = state == "fresh" and current ~= nil
+	local lower, lowerPct, lowerSaving = false, nil, nil
+	if usable and average and average > 0 and current < average then
+		local saving = average - current
+		if saving >= 1 then
+			lower, lowerSaving = true, saving
+			lowerPct = saving / average * 100
+		end
+	end
+	local restock, restockPct = false, nil
+	if usable and target ~= nil and target > 0 and current <= target then
+		restock = true
+		if average and average > 0 and current > average then
+			restockPct = (current - average) / average * 100
+		end
+	end
+	local restockLabel = "可补货"
+	if restock and not lower then
+		if restockPct and restockPct > 0 then
+			local pctText = restockPct >= 1000 and ">999%" or ("%.0f%%"):format(restockPct)
+			restockLabel = "补货·抬成本 " .. pctText
+		elseif average == nil or average <= 0 then
+			restockLabel = "可补货·成本未知"
+		end
+	end
+	local resale = usable and resaleTarget ~= nil and resaleTarget > 0 and current <= resaleTarget
+	local primary, primaryLabel
+	if state == "stale" then
+		primary, primaryLabel = "stale", "旧价"
+	elseif state == "outlier" then
+		primary, primaryLabel = "outlier", "异常价"
+	elseif state == "missing" or current == nil then
+		primary, primaryLabel = "missing", "缺价"
+	elseif lower then
+		primary, primaryLabel = "lower", "可降本"
+	elseif restock then
+		primary, primaryLabel = "restock", restockLabel
+	elseif resale then
+		primary, primaryLabel = "resale", "可倒卖"
+	elseif target == nil then
+		primary, primaryLabel = "no_target", "无目标"
+	else
+		primary, primaryLabel = "none", "无信号"
+	end
 	local stockTodo = Inventory.IsStockTodo(row)
 	local costUnknown = Inventory.IsCostUnknown(row)
 	return {
-		buy = buy, buyLabel = buyLabel, buyBadge = "[" .. buyLabel .. "]",
+		state = state, usable = usable, price = current, target = target,
+		lower = lower, lowerSaving = lowerSaving, lowerPct = lowerPct,
+		restock = restock, restockPct = restockPct, restockLabel = restockLabel,
+		resale = resale, resaleLabel = resale and "可倒卖" or nil,
+		buy = primary, buyLabel = primaryLabel, buyBadge = "[" .. primaryLabel .. "]",
 		stockTodo = stockTodo, stockLabel = stockTodo and "待核对" or "已盘",
 		costUnknown = costUnknown, costLabel = costUnknown and "成本未知" or nil,
+		quality = RowPriceQuality(row),
 	}
 end
 
@@ -1281,8 +1453,15 @@ function Inventory.CostJudgement(row)
 		return { kind = "cost_unknown", tone = "warning", text = "成本未知，无法判断降本" }
 	end
 	local average, target = FiniteNumber(row.weightedAverage), ValidPrice(row.target)
+	local state = RowPriceState(row)
 	if average == nil or average <= 0 then
 		return { kind = "cost_unknown", tone = "warning", text = "成本未知，无法判断降本" }
+	end
+	if state == "stale" then
+		return { kind = "stale", tone = "warning", text = "旧价·不生成目标信号" }
+	end
+	if state == "outlier" then
+		return { kind = "outlier", tone = "warning", text = "异常价·已排除" }
 	end
 	if target == nil then
 		return { kind = "missing_target", tone = "warning", text = "缺目标价" }
@@ -1300,11 +1479,36 @@ function Inventory.CostJudgement(row)
 		text = ("高于综合成本 %.0f%%·追价抬成本"):format(pct) }
 end
 
+local function TargetSourceLabel(source)
+	if source == "craft" then return "自制" end
+	if source == "resale" then return "转卖" end
+	return nil
+end
+
 function Inventory.TargetCells(row)
 	row = type(row) == "table" and row or {}
 	local target = ValidPrice(row.target)
 	local judgement = Inventory.CostJudgement(row)
-	return { main = target ~= nil and CellMoney(target) or "—", sub = judgement.text,
+	local sub = judgement.text
+	local source = TargetSourceLabel(row.targetSource)
+	local excluded = FiniteNumber(row.targetExcludedAbnormal) or 0
+	if target == nil then
+		if excluded > 0 then sub = "超1.5×参考·异常已排除" end
+	elseif source then
+		local kind = judgement.kind
+		if excluded > 0 then
+			if kind == "lower" then sub = source .. "·异常已排除·可降本"
+			elseif kind == "raise" then sub = source .. "·异常已排除·抬成本"
+			elseif kind == "equal" then sub = source .. "·异常已排除·不降本"
+			elseif kind == "cost_unknown" then sub = source .. "·异常已排除·成本未知" end
+		elseif kind == "lower" then
+			sub = ("%s·低于成本 %.0f%%·可降本"):format(source, judgement.pct or 0)
+		elseif kind == "raise" then
+			sub = ("%s·高于成本 %.0f%%·抬成本"):format(source, judgement.pct or 0)
+		elseif kind == "equal" then sub = source .. "·等于成本·不降本"
+		elseif kind == "cost_unknown" then sub = source .. "·成本未知·不判降本" end
+	end
+	return { main = target ~= nil and CellMoney(target) or "—", sub = sub,
 		judgement = judgement, missing = target == nil }
 end
 
@@ -1312,8 +1516,27 @@ function Inventory.PriceCells(row)
 	row = type(row) == "table" and row or {}
 	local current = ValidPrice(row.currentPrice)
 	local relation = Inventory.PriceRelation(row)
-	return { main = current ~= nil and CellMoney(current) or "缺价", sub = relation.text,
-		relation = relation, missing = current == nil }
+	local state = RowPriceState(row)
+	local quality = RowPriceQuality(row)
+	local sub, kind
+	if state == "missing" or current == nil then
+		sub, kind = "缺价", "missing_price"
+	elseif state == "stale" then
+		sub, kind = "旧价 · " .. tostring(quality.ageText or "时间未知"), "stale"
+	elseif state == "outlier" then
+		sub, kind = "异常价 · " .. tostring(quality.ageText or "时间未知"), "outlier"
+	else
+		local source = quality.sourceName or "本拍卖行"
+		local shortAge = quality.shortAge or "刚刚"
+		local rel
+		if relation.kind == "below" then rel = ("低%.0f%%"):format(relation.pct or 0)
+		elseif relation.kind == "above" then rel = ("高%.0f%%"):format(relation.pct or 0)
+		elseif relation.kind == "equal" then rel = "平"
+		else rel = "无目标" end
+		sub, kind = source .. "·" .. shortAge .. "·" .. rel, relation.kind
+	end
+	return { main = current ~= nil and CellMoney(current) or "缺价", sub = sub,
+		relation = relation, missing = current == nil, state = state, quality = quality, kind = kind }
 end
 
 function Inventory.PriceSpace(row)
@@ -1329,8 +1552,30 @@ function Inventory.RowConclusion(row)
 	local signals = Inventory.Signals(row)
 	local relation = Inventory.PriceRelation(row)
 	local judgement = Inventory.CostJudgement(row)
-	local parts = { signals.buyLabel }
-	local function addTodo()
+	local quality = signals.quality or {}
+	local parts, tone = {}, "warning"
+	if signals.state == "stale" then
+		parts[#parts + 1] = "旧价（" .. tostring(quality.ageText or "时间未知") .. "）"
+		parts[#parts + 1] = "先开拍卖行刷新行情"
+	elseif signals.state == "outlier" then
+		parts[#parts + 1] = "异常价（偏离7日参考）"
+		parts[#parts + 1] = "不参与目标/机会"
+	elseif signals.state == "missing" or signals.price == nil then
+		parts[#parts + 1] = "缺价"
+		parts[#parts + 1] = "先开拍卖行刷新行情"
+	else
+		if signals.lower then
+			tone = "good"
+			parts[#parts + 1] = ("可降本 %.0f%%（省 %s）"):format(signals.lowerPct or 0,
+				CellMoney(signals.lowerSaving))
+		end
+		if signals.restock then
+			parts[#parts + 1] = signals.lower and "可补货" or (signals.restockLabel or "可补货")
+		end
+		if signals.resale then parts[#parts + 1] = "可倒卖" end
+		if #parts == 0 then parts[#parts + 1] = signals.buyLabel or "无信号" end
+	end
+	if signals.stockTodo then
 		local physical, difference = FiniteNumber(row.physical), FiniteNumber(row.difference)
 		if physical == nil or difference == nil then
 			local short = Inventory.PhysicalReasonShort(row.physicalReason)
@@ -1339,50 +1584,7 @@ function Inventory.RowConclusion(row)
 			parts[#parts + 1] = ("待核对(差异 %s)"):format(SignedQuantity(difference))
 		end
 	end
-	-- 首行保持简洁可放入 480 宽卡片：可买优先给价差与降本判断；观望优先待核对/成本未知，
-	-- 其余情况再给价差与降本判断；所有信号仍由徽标/表格列独立展示。
-	if signals.buy == "buy" then
-		if relation.kind == "below" or relation.kind == "above" then
-			parts[#parts + 1] = "现价" .. relation.text
-		end
-		if judgement.kind == "raise" then
-			parts[#parts + 1] = "按目标买会抬高综合成本"
-		elseif judgement.kind == "lower" then
-			parts[#parts + 1] = "按目标买可降低综合成本"
-		elseif judgement.kind == "cost_unknown" then
-			parts[#parts + 1] = judgement.text
-		end
-	elseif signals.buy == "watch" then
-		if signals.stockTodo then
-			addTodo()
-			if signals.costUnknown then parts[#parts + 1] = "成本未知" end
-		elseif signals.costUnknown then
-			if relation.kind == "below" or relation.kind == "above" then
-				parts[#parts + 1] = "现价" .. relation.text
-			end
-			parts[#parts + 1] = "成本未知"
-		else
-			if relation.kind == "below" or relation.kind == "above" then
-				parts[#parts + 1] = "现价" .. relation.text
-			end
-			if judgement.kind == "raise" then
-				parts[#parts + 1] = "按目标买会抬高综合成本"
-			elseif judgement.kind == "lower" then
-				parts[#parts + 1] = "按目标买可降低综合成本"
-			end
-		end
-	else
-		if signals.costUnknown then parts[#parts + 1] = "成本未知" end
-		if signals.stockTodo then addTodo() end
-	end
-	local tone
-	if signals.buy == "buy" then
-		tone = judgement.kind == "lower" and "good" or "warning"
-	elseif signals.buy == "watch" then
-		tone = "critical"
-	else
-		tone = "warning"
-	end
+	if signals.costUnknown then parts[#parts + 1] = "成本未知" end
 	return { text = table.concat(parts, " · "), tone = tone, signals = signals,
 		relation = relation, judgement = judgement }
 end
@@ -1393,27 +1595,45 @@ function Inventory.DecisionCells(row)
 	local quantity, cost = Inventory.QuantityCells(row), Inventory.CostCells(row)
 	local target, price = Inventory.TargetCells(row), Inventory.PriceCells(row)
 	local name = tostring(row.name or ("物品 #" .. tostring(row.itemID)))
-	local badges = { signals.buyBadge, signals.stockLabel }
-	if signals.costUnknown then badges[#badges + 1] = "成本未知" end
+	local badges = {}
+	local function add(text) if text and text ~= "" then badges[#badges + 1] = text end end
+	if signals.state == "stale" then add("[旧价]")
+	elseif signals.state == "outlier" then add("[异常价]")
+	elseif signals.state == "missing" then add("[缺价]")
+	else
+		if signals.lower then add("[可降本]") end
+		if signals.restock then
+			add(signals.lower and "[可补货]" or ("[" .. (signals.restockLabel or "可补货") .. "]"))
+		end
+		if signals.resale then add("[可倒卖]") end
+		if #badges == 0 then add("[" .. (signals.buyLabel or "无信号") .. "]") end
+	end
+	add(signals.stockTodo and "[待核对]" or "[已盘]")
+	if signals.costUnknown then add("[成本未知]") end
 	return {
 		name = (row.pinned and "★" or "") .. name, nameFull = name,
-		badges = table.concat(badges, " "),
-		buyKey = signals.buy, buyLabel = signals.buyLabel,
+		badges = table.concat(badges),
+		buyKey = signals.buy, buyLabel = signals.buyLabel, state = signals.state,
+		lower = signals.lower, restock = signals.restock, resale = signals.resale,
+		restockLabel = signals.restockLabel,
 		stockTodo = signals.stockTodo, stockLabel = signals.stockLabel,
 		costUnknown = signals.costUnknown,
 		qtyMain = quantity.main, qtySub = quantity.sub, qtyState = quantity.state,
 		costMain = cost.main, costSub = cost.sub, costState = cost.state,
 		targetMain = target.main, targetSub = target.sub,
-		priceMain = price.main, priceSub = price.sub, priceKind = price.relation.kind,
+		priceMain = price.main, priceSub = price.sub, priceKind = price.kind,
 		judgement = target.judgement, relation = price.relation,
 	}
 end
 
 local function AttentionRank(row)
 	if Inventory.IsStockTodo(row) then return 1 end
-	if Inventory.IsBuy(row) then return 2 end
-	if Inventory.IsCostUnknown(row) or IsPriceUnknown(row) then return 3 end
-	return 4
+	local signals = Inventory.Signals(row)
+	if signals.lower then return 2 end
+	if signals.restock or signals.resale then return 3 end
+	if signals.costUnknown or signals.state == "stale" or signals.state == "outlier"
+		or signals.state == "missing" then return 4 end
+	return 5
 end
 
 local SORT_KEYS = { name = true, qty = true, cost = true, target = true, price = true }
@@ -1445,18 +1665,25 @@ function Inventory.DecisionView(report, view, perPage)
 	report, view = type(report) == "table" and report or {}, type(view) == "table" and view or {}
 	local source = type(report.items) == "table" and report.items or {}
 	local filter = view.filter or "all"
-	if filter ~= "all" and filter ~= "todo" and filter ~= "buy" and filter ~= "unknown" then filter = "all" end
+	if filter == "buy" then filter = "lower" end
+	if filter ~= "all" and filter ~= "lower" and filter ~= "restock" and filter ~= "todo"
+		and filter ~= "unknown" then filter = "all" end
 	local sort = view.sort or "attention"
 	if sort ~= "attention" and not SORT_KEYS[sort] then sort = "attention" end
-	local counts = { all = #source, todo = 0, buy = 0, unknown = 0 }
+	local counts = { all = #source, lower = 0, restock = 0, resale = 0, todo = 0, unknown = 0 }
 	local rows = {}
 	for index, row in ipairs(source) do
-		local todo, buy, unknown = Inventory.IsStockTodo(row), Inventory.IsBuy(row), Inventory.IsCostUnknown(row)
+		local signals = Inventory.Signals(row)
+		local todo, unknown = signals.stockTodo, signals.costUnknown
+		if signals.lower then counts.lower = counts.lower + 1 end
+		if signals.restock then counts.restock = counts.restock + 1 end
+		if signals.resale then counts.resale = counts.resale + 1 end
 		if todo then counts.todo = counts.todo + 1 end
-		if buy then counts.buy = counts.buy + 1 end
 		if unknown then counts.unknown = counts.unknown + 1 end
-		if filter == "all" or (filter == "todo" and todo) or (filter == "buy" and buy)
-			or (filter == "unknown" and unknown) then rows[#rows + 1] = { row = row, index = index } end
+		local match = filter == "all" or (filter == "lower" and signals.lower)
+			or (filter == "restock" and signals.restock) or (filter == "todo" and todo)
+			or (filter == "unknown" and unknown)
+		if match then rows[#rows + 1] = { row = row, index = index } end
 	end
 	if sort == "attention" then
 		table.sort(rows, function(a, b)
@@ -1464,6 +1691,12 @@ function Inventory.DecisionView(report, view, perPage)
 			if ap ~= bp then return ap end
 			local ar, br = AttentionRank(a.row), AttentionRank(b.row)
 			if ar ~= br then return ar < br end
+			if ar == 2 then
+				local as, bs = Inventory.Signals(a.row), Inventory.Signals(b.row)
+				if (as.lowerSaving or 0) ~= (bs.lowerSaving or 0) then
+					return (as.lowerSaving or 0) > (bs.lowerSaving or 0)
+				end
+			end
 			return a.index < b.index
 		end)
 	else
@@ -1491,21 +1724,25 @@ function Inventory.PageConclusion(report, health)
 	if health.total == 0 then
 		return { title = "尚无关注原料", detail = "用添加原料输入框，或「更多 → 填入光标物品」添加", tone = "net", kind = "empty" }
 	end
-	local buys, lowerBuys = 0, 0
+	local lower, restock, resale, stale = 0, 0, 0, 0
 	for _, row in ipairs(items) do
-		if Inventory.IsBuy(row) then
-			buys = buys + 1
-			if Inventory.CostJudgement(row).direction == "lower" then lowerBuys = lowerBuys + 1 end
-		end
+		local signals = Inventory.Signals(row)
+		if signals.lower then lower = lower + 1 end
+		if signals.restock then restock = restock + 1 end
+		if signals.resale then resale = resale + 1 end
+		if signals.state == "stale" or signals.state == "outlier" then stale = stale + 1 end
 	end
+	local signalsText = ("可降本 %d · 可补货 %d"):format(lower, restock)
+	if resale > 0 then signalsText = signalsText .. (" · 可倒卖 %d"):format(resale) end
+	if stale > 0 then signalsText = signalsText .. (" · 旧价/异常价 %d"):format(stale) end
 	local costIncomplete = health.incomplete or health.valueIncomplete or health.completeItems < health.total
 		or (health.costCoveragePct ~= nil and health.costCoveragePct < 100 - 1e-9)
 	if health.stockTodos > 0 then
 		local first = "首个待核对项"
 		for _, row in ipairs(items) do if Inventory.IsStockTodo(row) then first = "首个：" .. tostring(row.name or row.itemID); break end end
 		local detail
-		if buys > 0 then
-			detail = ("可买 %d（可降本 %d）· 占用 %s · %s"):format(buys, lowerBuys, CellMoney(health.knownCost), first)
+		if lower + restock + resale > 0 then
+			detail = ("%s · 占用 %s · %s"):format(signalsText, CellMoney(health.knownCost), first)
 		else
 			detail = ("已知占用 %s · 成本覆盖 %s · %s"):format(CellMoney(health.knownCost), CoverageText(health), first)
 		end
@@ -1513,19 +1750,19 @@ function Inventory.PageConclusion(report, health)
 			detail = detail, tone = "warning", kind = "todo" }
 	end
 	if costIncomplete then
-		local detail = buys > 0
-			and ("可买 %d（可降本 %d）· 成本不完整，未知不按 0"):format(buys, lowerBuys)
+		local detail = lower + restock + resale > 0
+			and (signalsText .. " · 成本不完整，未知不按 0")
 			or "成本/估值不完整，未知不按 0，浮盈保持 —"
 		return { title = "库存健康 · 成本未完整", detail = detail, tone = "warning", kind = "incomplete" }
 	end
-	if buys > 0 then
-		local detail = lowerBuys > 0
-			and ("其中 %d 种低于综合成本可降本 · 不自动购买"):format(lowerBuys)
-			or "按目标买会抬高综合成本 · 不自动购买"
-		return { title = ("库存健康 · %d 种低于目标买价"):format(buys),
-			detail = detail, tone = "good", kind = "buy" }
+	if lower + restock + resale > 0 then
+		local title = lower > 0 and ("库存健康 · 可降本 %d 种"):format(lower)
+			or restock > 0 and ("库存健康 · 可补货 %d 种"):format(restock)
+			or ("库存健康 · 可倒卖 %d 种"):format(resale)
+		return { title = title, detail = signalsText .. " · 不自动购买", tone = lower > 0 and "good" or "warning",
+			kind = "signals" }
 	end
-	return { title = "实盘与台账一致 · 暂无待核对",
+	return { title = "实盘与台账一致 · 暂无机会信号",
 		detail = ("已知占用 %s · 成本覆盖 %s"):format(CellMoney(health.knownCost), CoverageText(health)),
 		tone = "good", kind = "healthy" }
 end
@@ -1676,8 +1913,11 @@ local function FillInventoryRow(row, e)
 	for _, spec in ipairs(INV_COL) do cols[spec.key] = spec end
 	local subs = row.sub or {}
 
-	-- 原料：品质色完整名称 + 派生徽标（可买/观望/缺价/无目标 · 待核对/已盘 · 成本未知）。
-	local buyColor = cells.buyKey == "buy" and C_GOOD or cells.buyKey == "watch" and C_WARN or C_RED
+	-- 原料：品质色完整名称 + 派生徽标（可降本/可补货/可倒卖/旧价/异常价/缺价 · 待核对/已盘 · 成本未知）。
+	local buyColor = cells.buyKey == "lower" and C_GOOD
+		or ((cells.buyKey == "restock" or cells.buyKey == "resale" or cells.buyKey == "stale"
+			or cells.buyKey == "outlier") and C_WARN)
+		or (cells.buyKey == "none" and C_TEXT) or C_RED
 	local nameColumn = cols.name
 	local fittedName = put(nameColumn, row.fs.name, cells.name,
 		Inventory.QualityColor(e and e.quality), 0)
@@ -1702,11 +1942,14 @@ local function FillInventoryRow(row, e)
 		and C_WARN or C_GOLD, 0, true)
 	put(cols.target, subs.target, cells.targetSub, judgementColor, -14.85)
 
-	-- 当前价：主行当前价；副行与目标价关系。
+	-- 当前价：主行主价；副行价源/年龄/价差；旧价/异常价/缺价降级提示。
+	local priceColor = cells.state == "stale" and C_WARN or cells.state == "outlier" and C_RED
+		or cells.state == "missing" and C_WARN or C_TEXT
 	local relationColor = cells.priceKind == "below" and C_GOOD
-		or cells.priceKind == "equal" and C_TEXT
-		or cells.priceKind == "above" and C_WARN or C_WARN
-	put(cols.price, row.fs.price, cells.priceMain, cells.priceKind == "missing_price" and C_WARN or C_TEXT, 0, true)
+		or (cells.priceKind == "equal" and C_TEXT)
+		or ((cells.state == "stale" or cells.state == "outlier") and C_WARN)
+		or (cells.priceKind == "above" and C_WARN) or C_WARN
+	put(cols.price, row.fs.price, cells.priceMain, priceColor, 0, true)
 	put(cols.price, subs.price, cells.priceSub, relationColor, -14.85)
 end
 
@@ -1761,7 +2004,7 @@ function ns.MakeInventoryUI(w)
 	end
 
 	-- 0.24.0：移除顶部结论条与 4 个 KPI 卡；页面摘要由统一壳右侧单行摘要 + 悬停 tooltip 承担。
-	f.reviewNext = Button(f, "核对下一项", 756, -43, 136, function()
+	f.reviewNext = Button(f, "核对下一项", 690, -67, 114, function()
 		if f.reviewNext:IsEnabled() then ns.ReviewNextInventory() end
 	end, "按当前排序循环定位下一个待核对原料；只选中并翻页，不搜索、不写账、不打开抽屉")
 
@@ -1784,10 +2027,11 @@ function ns.MakeInventoryUI(w)
 		ns.Render()
 	end, "支持数字 ID、物品链接及含 item:ID 的自定义文本；非法输入不写库")
 	local chipSpecs = {
-		{ key = "all", title = "全部", x = 302, width = 96 },
-		{ key = "todo", title = "待核对", x = 404, width = 112 },
-		{ key = "buy", title = "可买", x = 522, width = 94 },
-		{ key = "unknown", title = "成本未知", x = 624, width = 124 },
+		{ key = "all", title = "全部", x = 302, width = 90 },
+		{ key = "lower", title = "可降本", x = 396, width = 116 },
+		{ key = "restock", title = "可补货", x = 516, width = 116 },
+		{ key = "todo", title = "待核对", x = 636, width = 116 },
+		{ key = "unknown", title = "成本未知", x = 756, width = 130 },
 	}
 	for _, spec in ipairs(chipSpecs) do
 		f.chips[spec.key] = Button(f, spec.title, spec.x, -43, spec.width, function()
@@ -1798,7 +2042,7 @@ function ns.MakeInventoryUI(w)
 		end, "只筛选当前只读报告并重置到第一页；不搜索、不建产业链")
 		f.chips[spec.key].fitWidth = spec.width - 6
 	end
-	f.moreButton = Button(f, "更多 ▾", 902, -43, 92, function() ns.ToggleInventoryMenu() end,
+	f.moreButton = Button(f, "更多 ▼", 902, -43, 92, function() ns.ToggleInventoryMenu() end,
 		"低频操作：只读填入光标物品；显式导入 Journalator")
 
 	Band(-66, 23)
@@ -1820,7 +2064,7 @@ function ns.MakeInventoryUI(w)
 	f.sortReset = Button(f, "注意力排序", 810, -67, 184, function()
 		ns.inventoryView.sort, ns.inventoryView.desc, ns.inventoryView.page = "attention", false, 1
 		ns.Render()
-	end, "默认顺序：置顶 → 待核对 → 可买 → 成本未知/缺价 → 其他；同级保持报告顺序")
+	end, "默认顺序：置顶 → 待核对 → 可降本 → 可补货/可倒卖 → 旧价/异常价/成本未知/缺价 → 其他；同级保持报告顺序")
 
 	for _, spec in ipairs(INV_COL) do
 		local header = CreateFrame("Button", nil, f)
@@ -2093,6 +2337,38 @@ function ns.ReviewNextInventory()
 	return true, ns.inventoryView.selected
 end
 
+-- 0.25.0 今日机会卡动作：选中备料页对应行并跳到所在页（不打开抽屉/不写库）。
+function ns.FocusInventoryItem(itemID)
+	local id = Inventory.ParseItemID(itemID)
+	if not id then return false, "invalid_item" end
+	local w = ns.window
+	if not w then return false, "ui_unavailable" end
+	local report = ns.GetInventoryReadOnlyReport({ skipChain = true })
+	local view = ns.inventoryView or { page = 1, pages = 1, selected = DEFAULT_ITEM }
+	ns.inventoryView = view
+	local function locate()
+		local model = Inventory.DecisionView(report, view, INV_ROWS)
+		for index, row in ipairs(model.rows) do
+			if row.itemID == id then return index end
+		end
+		return nil
+	end
+	local index = locate()
+	if not index and (view.filter or "all") ~= "all" then
+		view.filter = "all"
+		index = locate()
+	end
+	if not index then return false, "not_found" end
+	view.selected = id
+	view.page = math.max(1, math.ceil(index / INV_ROWS))
+	if ns.mode ~= "inventory" then
+		ns.SetMode("inventory")
+	else
+		ns.Render()
+	end
+	return true, id
+end
+
 function ns.ApplyInventoryMode(w, shown)
 	if not w then return end
 	if NeedsInventoryUI(w) then ns.MakeInventoryUI(w) end
@@ -2154,6 +2430,9 @@ function ns.RenderInventory(w, reports)
 	local summaryText = ("库存 %s 件 · 占用 %s"):format(CellQuantity(health.ledgerQuantity or 0), knownText)
 	if costIncomplete then summaryText = summaryText .. " · 成本不完整" end
 	if health.total > 0 and observed == 0 then summaryText = summaryText .. " · 实盘未观测" end
+	local snapshotText = tostring(report.snapshotText or "时间未知")
+	local snapshotAge = tostring(report.snapshotAgeText or "时间未知")
+	local snapshotFresh = report.snapshotFresh == true
 	if ns.SetPageSummary then
 		ns.SetPageSummary(summaryText, {
 			title = "库存摘要",
@@ -2162,14 +2441,16 @@ function ns.RenderInventory(w, reports)
 				("已知占用 %s · 保守估值 %s · 浮盈 %s"):format(
 					knownEmpty and "—" or CellMoney(health.knownCost),
 					health.valueIncomplete and estimateNote or estimate, profit),
-				"未知成本不按 0；悬停原料行可看完整估值与批次；可买/待核对/成本未知计数见筛选按钮。",
+				("行情快照 %s（%s）· %s"):format(snapshotText, snapshotAge,
+					snapshotFresh and "新鲜" or "较旧；先开拍卖行刷新行情/更新数据"),
+				"未知成本不按 0；悬停原料行可看完整估值与批次；可降本/可补货/可倒卖/待核对/成本未知计数见筛选按钮与结论。",
 			},
 		})
 	end
 
 	local model = Inventory.DecisionView(report, view, INV_ROWS)
 	view.filter, view.sort, view.page, view.pages, view.selected = model.filter, model.sort, model.page, model.pages, model.selected
-	local chipTitles = { all = "全部", todo = "待核对", buy = "可买", unknown = "成本未知" }
+	local chipTitles = { all = "全部", lower = "可降本", restock = "可补货", todo = "待核对", unknown = "成本未知" }
 	for key, chip in pairs(f.chips) do
 		Fit(chip:GetFontString(), ("%s %d%s"):format(chipTitles[key], model.counts[key], view.filter == key and " ●" or ""), chip.fitWidth)
 	end
@@ -2182,7 +2463,12 @@ function ns.RenderInventory(w, reports)
 	for _, row in ipairs(model.rows) do if row.itemID == view.selected then selectedRow = row; break end end
 	if selectedRow then
 		local cells = Inventory.DecisionCells(selectedRow)
-		Fit(f.selectionSummary, ("已选：%s · %s · %s"):format(cells.name, cells.qtyMain, cells.buyLabel), 350)
+		local summaryState = cells.state == "stale" and "旧价"
+			or cells.state == "outlier" and "异常价"
+			or cells.lower and "可降本"
+			or cells.restock and "可补货"
+			or cells.resale and "可倒卖" or cells.buyLabel
+		Fit(f.selectionSummary, ("已选：%s · %s · %s"):format(cells.name, cells.qtyMain, summaryState), 350)
 	else
 		Fit(f.selectionSummary, model.counts.all > 0 and "没有符合当前筛选的原料；可切换「全部」。" or "尚未选中原料；请先添加关注。", 350)
 	end
@@ -2199,7 +2485,7 @@ function ns.RenderInventory(w, reports)
 		if hasTodo then SetInventoryButtonEnabled(f.reviewNext, true); f.reviewNext:SetText("核对下一项")
 		else SetInventoryButtonEnabled(f.reviewNext, false); f.reviewNext:SetText("本筛选无待核对") end
 	end
-	Fit(w.sub, "备料 · 原料库存", 270)
+	Fit(w.sub, "备料 · 原料库存 · 快照" .. snapshotAge, 270)
 	local first = (view.page - 1) * INV_ROWS
 	for index = 1, INV_ROWS do
 		local row, e = f.rows[index], model.rows[first + index]
@@ -2211,7 +2497,17 @@ function ns.RenderInventory(w, reports)
 	end
 	if #model.rows == 0 then f.empty:Show() else f.empty:Hide() end
 	SetInventoryCompact(f, f.compact)
-	if w.note then Fit(w.note, "实盘不含在途邮件/在售挂单；台账差额不做静默 0 成本调整；Journalator 时间为邮件处理时间。", 990) end
+	if w.note then
+		local note
+		if snapshotFresh then
+			note = ("行情快照 %s（%s）· 实盘不含在途/挂单；差额不静默 0 成本；Journalator 为邮件时间。"):format(
+				snapshotText, snapshotAge)
+		else
+			note = ("行情快照 %s（%s，旧价）· 先开拍卖行刷新行情/更新数据 · 实盘不含在途/挂单；差额不静默 0 成本；Journalator 为邮件时间。"):format(
+				snapshotText, snapshotAge)
+		end
+		Fit(w.note, note, 990)
+	end
 	if w.pageText then w.pageText:SetText(("第 %d / %d 页 · 筛选 %d / 关注 %d 种"):format(view.page, view.pages, #model.rows, model.counts.all)) end
 end
 

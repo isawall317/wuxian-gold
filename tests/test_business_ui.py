@@ -259,7 +259,7 @@ class BusinessUITests(unittest.TestCase):
     def assert_rebuilt_business_frame(self, window, old_frame):
         frame = window.businessFrame
         self.assertFalse(self.lua.eval("rawequalRef(...)", frame, old_frame))
-        self.assertEqual(window._businessVer, "0.24.0")
+        self.assertEqual(window._businessVer, "0.25.0")
         self.assertFalse(old_frame.IsShown(old_frame))
         self.assertIsNotNone(frame.inputLabels)
         self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
@@ -360,9 +360,9 @@ class BusinessStaticTests(unittest.TestCase):
                 source += handle.read()
         with io.open(os.path.join(ADDON, "WuxianCraft.toc"), encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.24.0"', source)
+        self.assertIn('UI_VER = "0.25.0"', source)
         self.assertNotIn('Label(f.saleDrawer, "记成交", 12, -10, 204, 250)', source)
-        self.assertIn("## Version: 0.24.0", toc)
+        self.assertIn("## Version: 0.25.0", toc)
         self.assertNotIn("−", source)
         self.assertLess(toc.index("Inventory.lua"), toc.index("Business.lua"))
         self.assertLess(toc.index("BusinessUI.lua"), toc.index("Workflow.lua"))

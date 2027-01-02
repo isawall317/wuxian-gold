@@ -123,7 +123,7 @@ class InventoryClarityTests(unittest.TestCase):
             self.row(4, "丁", physical=5, ledger=5, difference=0, holdingCost=1000,
                      costComplete=True, currentPrice=None, target=100),
             self.row(5, "戊", physical=5, ledger=5, difference=0, holdingCost=1000,
-                     costComplete=True, currentPrice=90, target=None),
+                     costComplete=True, currentPrice=90, target=None, weightedAverage=50),
         ]
         self.assertTrue(self.ns.Inventory.IsBuy(rows[0]))
         self.assertTrue(self.ns.Inventory.IsStockTodo(rows[0]))
@@ -137,13 +137,16 @@ class InventoryClarityTests(unittest.TestCase):
         self.assertTrue(self.ns.Inventory.IsCostUnknown(rows[2]))
         self.assertEqual(self.ns.Inventory.BuyLabel(self.ns.Inventory.BuySignal(rows[3])), "缺价")
         self.assertEqual(self.ns.Inventory.BuyLabel(self.ns.Inventory.BuySignal(rows[4])), "无目标")
+        self.assertEqual(self.ns.Inventory.BuyLabel(self.ns.Inventory.BuySignal(rows[1])), "无信号")
 
         self.install_rows(rows)
         frame = self.open_inventory()
         self.assertEqual(self.text(frame.chips["all"].GetFontString(frame.chips["all"])), "全部 5 ●")
         self.assertEqual(self.text(frame.chips["todo"].GetFontString(frame.chips["todo"])), "待核对 2")
-        self.assertEqual(self.text(frame.chips["buy"].GetFontString(frame.chips["buy"])), "可买 2")
+        self.assertEqual(self.text(frame.chips["lower"].GetFontString(frame.chips["lower"])), "可降本 2")
+        self.assertEqual(self.text(frame.chips["restock"].GetFontString(frame.chips["restock"])), "可补货 2")
         self.assertEqual(self.text(frame.chips["unknown"].GetFontString(frame.chips["unknown"])), "成本未知 2")
+        self.assertNotIn("可买", self.text(frame.chips["lower"].GetFontString(frame.chips["lower"])))
         self.assertIsNone(frame.kpis, "0.24.0 removes the 4 inventory KPI cards")
         self.assertIsNone(frame.conclusion, "0.24.0 removes the top conclusion bar")
         summary = self.text(self.ns.window.pageSummary)
@@ -166,11 +169,11 @@ class InventoryClarityTests(unittest.TestCase):
         self.assertIn("浮盈", tooltip)
         self.assertIn("实盘已观测 3/5 项", tooltip)
 
-        # 可买筛选按派生买入信号（现价≤目标），即使实盘未观测也必须 > 0。
-        self.click(frame.chips["buy"])
+        # 可降本筛选只按新鲜的现价<综合成本信号，即使实盘未观测也必须 > 0。
+        self.click(frame.chips["lower"])
         self.assertEqual(self.visible_ids(), [1, 3])
         self.assertEqual(self.ns.inventoryView.selected, 1)
-        self.assertEqual(self.text(frame.chips["buy"].GetFontString(frame.chips["buy"])), "可买 2 ●")
+        self.assertEqual(self.text(frame.chips["lower"].GetFontString(frame.chips["lower"])), "可降本 2 ●")
         self.lua.execute("GameTooltip.AddLine = function(...) end")
 
     def test_cost_judgement_lower_higher_equal_missing_and_unknown_average(self):
@@ -333,53 +336,54 @@ class InventoryClarityTests(unittest.TestCase):
         lotus = cells[13468]
         self.assertEqual(lotus["name"], "★黑莲花")
         self.assertEqual(lotus["nameFull"], "黑莲花")
-        self.assertEqual(lotus["badges"], "[观望] 待核对")
+        self.assertEqual(lotus["badges"], "[可降本][待核对]")
         self.assertEqual(lotus["qtyMain"], "台账 15 件")
         self.assertEqual(lotus["qtySub"], "实盘未观测·银行未载")
         self.assertEqual(lotus["costMain"], "9金50银97铜/件")
         self.assertEqual(lotus["costSub"], "占用 142金64银52铜")
         self.assertEqual(lotus["targetMain"], "7金67银19铜")
-        self.assertEqual(lotus["targetSub"], "低于综合成本 19%·可降本")
+        self.assertEqual(lotus["targetSub"], "自制·低于成本 19%·可降本")
         self.assertEqual(lotus["priceMain"], "8金54银")
-        self.assertEqual(lotus["priceSub"], "高于目标 11%")
+        self.assertEqual(lotus["priceSub"], "搜索·刚刚·高11%")
 
         vial = cells[13469]
-        self.assertEqual(vial["badges"], "[可买] 已盘")
+        self.assertEqual(vial["badges"], "[可补货][已盘]")
         self.assertEqual(vial["qtyMain"], "台账 26 件")
         self.assertEqual(vial["qtySub"], "实盘 26 · 平")
         self.assertEqual(vial["costMain"], "4银43铜/件")
         self.assertEqual(vial["costSub"], "占用 1金15银18铜")
         self.assertEqual(vial["targetMain"], "21银5铜")
-        self.assertEqual(vial["targetSub"], "高于综合成本 375%·追价抬成本")
+        self.assertEqual(vial["targetSub"], "自制·高于成本 375%·抬成本")
         self.assertEqual(vial["priceMain"], "4银43铜")
-        self.assertEqual(vial["priceSub"], "低于目标 79%")
+        self.assertEqual(vial["priceSub"], "搜索·刚刚·低79%")
 
         dream = cells[13470]
-        self.assertEqual(dream["badges"], "[可买] 已盘")
+        self.assertEqual(dream["badges"], "[补货·抬成本 3%][已盘]")
         self.assertEqual(dream["qtyMain"], "台账 397 件")
         self.assertEqual(dream["qtySub"], "实盘 397 · 平")
         self.assertEqual(dream["costMain"], "8银68铜/件")
         self.assertEqual(dream["costSub"], "占用 34金46银30铜")
         self.assertEqual(dream["targetMain"], "10银78铜")
-        self.assertEqual(dream["targetSub"], "高于综合成本 24%·追价抬成本")
+        self.assertEqual(dream["targetSub"], "自制·高于成本 24%·抬成本")
         self.assertEqual(dream["priceMain"], "8银98铜")
-        self.assertEqual(dream["priceSub"], "低于目标 17%")
+        self.assertEqual(dream["priceSub"], "搜索·刚刚·低17%")
 
         sun = cells[13471]
+        self.assertEqual(sun["badges"], "[可降本][可补货][已盘]")
         self.assertEqual(sun["qtyMain"], "台账 245 件")
         self.assertEqual(sun["qtySub"], "实盘 245 · 平")
         self.assertEqual(sun["costMain"], "5银84铜/件")
         self.assertEqual(sun["costSub"], "占用 14金31银56铜")
         self.assertEqual(sun["targetMain"], "13银31铜")
-        self.assertEqual(sun["targetSub"], "高于综合成本 128%·追价抬成本")
+        self.assertEqual(sun["targetSub"], "自制·高于成本 128%·抬成本")
         self.assertEqual(sun["priceMain"], "5银16铜")
-        self.assertEqual(sun["priceSub"], "低于目标 61%")
+        self.assertEqual(sun["priceSub"], "搜索·刚刚·低61%")
 
         conclusions = {row["itemID"]: self.ns.Inventory.RowConclusion(row) for row in sample}
-        self.assertEqual(conclusions[13468]["text"], "观望 · 待核对(实盘未观测·银行未载)")
-        self.assertEqual(conclusions[13469]["text"], "可买 · 现价低于目标 79% · 按目标买会抬高综合成本")
-        self.assertEqual(conclusions[13470]["text"], "可买 · 现价低于目标 17% · 按目标买会抬高综合成本")
-        self.assertEqual(conclusions[13471]["text"], "可买 · 现价低于目标 61% · 按目标买会抬高综合成本")
+        self.assertEqual(conclusions[13468]["text"], "可降本 10%（省 96银97铜） · 待核对(实盘未观测·银行未载)")
+        self.assertEqual(conclusions[13469]["text"], "可补货")
+        self.assertEqual(conclusions[13470]["text"], "补货·抬成本 3%")
+        self.assertEqual(conclusions[13471]["text"], "可降本 12%（省 68铜） · 可补货")
 
         # 原始报告行不被派生展示修改。
         self.assertEqual(sample[0]["weightedAverage"], 95096.8)
@@ -409,8 +413,8 @@ class InventoryClarityTests(unittest.TestCase):
         report = self.lua.table(items=self.lua.table(*rows))
         health = self.ns.Dashboard.InventoryHealth(report)
         buy = self.ns.Inventory.PageConclusion(report, health)
-        self.assertIn("2 种低于目标买价", buy["title"])
-        self.assertIn("其中 1 种低于综合成本可降本", buy["detail"])
+        self.assertIn("可降本 1 种", buy["title"])
+        self.assertIn("可降本 1 · 可补货 2", buy["detail"])
 
         todo_rows = [
             self.row(1, name="待核对甲", physical=None, difference=None, currentPrice=90, target=110,
@@ -421,7 +425,7 @@ class InventoryClarityTests(unittest.TestCase):
         todo_report = self.lua.table(items=self.lua.table(*todo_rows))
         todo = self.ns.Inventory.PageConclusion(todo_report, self.ns.Dashboard.InventoryHealth(todo_report))
         self.assertIn("建议先核对 2 种实盘", todo["title"])
-        self.assertIn("可买 2（可降本 1）", todo["detail"])
+        self.assertIn("可降本 1 · 可补货 2", todo["detail"])
         self.assertIn("首个：待核对甲", todo["detail"])
         self.assertIn("占用", todo["detail"])
 
@@ -433,15 +437,15 @@ class InventoryClarityTests(unittest.TestCase):
         incomplete = self.ns.Inventory.PageConclusion(
             incomplete_report, self.ns.Dashboard.InventoryHealth(incomplete_report))
         self.assertIn("成本未完整", incomplete["title"])
-        self.assertIn("可买 1（可降本 1）", incomplete["detail"])
+        self.assertIn("可降本 1 · 可补货 1", incomplete["detail"])
         self.assertIn("未知不按 0", incomplete["detail"])
 
         healthy_rows = [self.row(1, currentPrice=90, target=110, weightedAverage=150)]
         healthy_report = self.lua.table(items=self.lua.table(*healthy_rows))
         healthy = self.ns.Inventory.PageConclusion(
             healthy_report, self.ns.Dashboard.InventoryHealth(healthy_report))
-        self.assertIn("1 种低于目标买价", healthy["title"])
-        self.assertIn("其中 1 种低于综合成本可降本", healthy["detail"])
+        self.assertIn("可降本 1 种", healthy["title"])
+        self.assertIn("可降本 1 · 可补货 1", healthy["detail"])
 
     def test_sort_keys_paging_and_selection_cover_five_columns(self):
         rows = [
@@ -508,7 +512,7 @@ class InventoryClarityTests(unittest.TestCase):
             self.click(frame.headers[key])
             self.click(frame.headers[key])
             self.click(frame.sortReset)
-        for key in ("todo", "buy", "unknown", "all"):
+        for key in ("todo", "lower", "restock", "unknown", "all"):
             self.click(frame.chips[key])
         self.click(self.ns.window.next)
         self.click(self.ns.window.prev)

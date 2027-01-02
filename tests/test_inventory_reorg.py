@@ -131,8 +131,7 @@ class InventoryReorgTests(unittest.TestCase):
         todo = self.ns.Inventory.PageConclusion(report, health)
         self.assertIn("建议先核对 1 种实盘", todo["title"])
         self.assertEqual(todo["tone"], "warning")
-        self.assertIn("可买 2", todo["detail"])
-        self.assertIn("可降本 0", todo["detail"])
+        self.assertIn("可降本 0 · 可补货 2", todo["detail"])
 
         incomplete_report = self.lua.table(items=self.lua.table(
             self.row(1, holdingCost=None, knownCost=500, costComplete=False, status="成本未知", difference=0)))
@@ -144,21 +143,21 @@ class InventoryReorgTests(unittest.TestCase):
 
         buy_report = self.lua.table(items=self.lua.table(self.row(1), self.row(2)))
         buy = self.ns.Inventory.PageConclusion(buy_report, self.ns.Dashboard.InventoryHealth(buy_report))
-        self.assertIn("2 种低于目标买价", buy["title"])
-        self.assertIn("按目标买会抬高综合成本", buy["detail"])
+        self.assertIn("可补货 2 种", buy["title"])
+        self.assertIn("可降本 0 · 可补货 2", buy["detail"])
         self.assertIn("不自动购买", buy["detail"])
 
         lower_report = self.lua.table(items=self.lua.table(
             self.row(1, currentPrice=90, target=110, weightedAverage=150)))
         lower = self.ns.Inventory.PageConclusion(lower_report, self.ns.Dashboard.InventoryHealth(lower_report))
-        self.assertIn("1 种低于目标买价", lower["title"])
-        self.assertIn("其中 1 种低于综合成本可降本", lower["detail"])
+        self.assertIn("可降本 1 种", lower["title"])
+        self.assertIn("可降本 1 · 可补货 1", lower["detail"])
 
         healthy_report = self.lua.table(items=self.lua.table(self.row(1, status="不建议追价", currentPrice=200)))
         healthy = self.ns.Inventory.PageConclusion(healthy_report,
                                                     self.ns.Dashboard.InventoryHealth(healthy_report))
         self.assertIn("实盘与台账一致", healthy["title"])
-        self.assertIn("暂无待核对", healthy["title"])
+        self.assertIn("暂无机会信号", healthy["title"])
 
     def test_kpis_share_health_and_preserve_incomplete_and_zero_ledger(self):
         rows = [
@@ -192,15 +191,15 @@ class InventoryReorgTests(unittest.TestCase):
         matched = self.ns.Inventory.DecisionCells(self.row(1, physical=279, ledger=279, difference=0,
                                                            currentPrice=12, target=15))
         self.assertEqual(matched["name"], "原料")
-        self.assertEqual(matched["badges"], "[可买] 已盘")
+        self.assertEqual(matched["badges"], "[可降本][可补货][已盘]")
         self.assertEqual(matched["qtyMain"], "台账 279 件")
         self.assertEqual(matched["qtySub"], "实盘 279 · 平")
         self.assertEqual(matched["costMain"], "1银/件")
         self.assertEqual(matched["costSub"], "占用 10银")
         self.assertEqual(matched["targetMain"], "15铜")
-        self.assertEqual(matched["targetSub"], "低于综合成本 85%·可降本")
+        self.assertEqual(matched["targetSub"], "自制·低于成本 85%·可降本")
         self.assertEqual(matched["priceMain"], "12铜")
-        self.assertEqual(matched["priceSub"], "低于目标 20%")
+        self.assertEqual(matched["priceSub"], "搜索·刚刚·低20%")
         self.assertAlmostEqual(matched["relation"]["pct"], 20)
         self.assertAlmostEqual(matched["judgement"]["pct"], 85)
 
@@ -209,14 +208,14 @@ class InventoryReorgTests(unittest.TestCase):
                                                               status="实盘待观测"))
         self.assertEqual(unobserved["qtyMain"], "台账 279 件")
         self.assertEqual(unobserved["qtySub"], "实盘未观测·银行未载")
-        self.assertEqual(unobserved["badges"], "[可买] 待核对")
+        self.assertEqual(unobserved["badges"], "[可补货][待核对]")
         bare = self.ns.Inventory.DecisionCells(self.row(3, physical=None, ledger=279, difference=None))
         self.assertEqual(bare["qtySub"], "实盘未观测", "unobserved physical must never render as 0 or —/N")
         mismatch = self.ns.Inventory.DecisionCells(self.row(4, physical=281, ledger=279, difference=2,
                                                             status="待盘点", currentPrice=16, target=15))
         self.assertEqual(mismatch["qtySub"], "实盘 281 · 差 +2")
         self.assertEqual(mismatch["priceMain"], "16铜")
-        self.assertEqual(mismatch["priceSub"], "高于目标 7%")
+        self.assertEqual(mismatch["priceSub"], "搜索·刚刚·高7%")
         lower_diff = self.ns.Inventory.DecisionCells(self.row(5, physical=277, ledger=279, difference=-2))
         self.assertEqual(lower_diff["qtySub"], "实盘 277 · 差 -2")
 
@@ -227,31 +226,33 @@ class InventoryReorgTests(unittest.TestCase):
         self.assertEqual(unknown["costSub"], "占用未知")
         self.assertEqual(unknown["priceMain"], "缺价")
         self.assertEqual(unknown["priceSub"], "缺价")
-        self.assertIn("成本未知", unknown["badges"])
+        self.assertEqual(unknown["badges"], "[缺价][已盘][成本未知]")
         self.assertEqual(unknown["targetMain"], "15铜")
-        self.assertEqual(unknown["targetSub"], "低于综合成本 85%·可降本")
+        self.assertEqual(unknown["targetSub"], "自制·低于成本 85%·可降本")
 
         partial = self.ns.Inventory.DecisionCells(self.row(7, holdingCost=840, knownCost=840,
                                                            costComplete=False, unknownCostQuantity=1,
                                                            status="成本未知"))
+        self.assertEqual(partial["badges"], "[可补货][已盘][成本未知]")
         self.assertEqual(partial["costMain"], "部分未知")
         self.assertEqual(partial["costSub"], "占用 8银40铜")
         self.assertEqual(partial["targetMain"], "1银20铜")
-        self.assertEqual(partial["targetSub"], "高于综合成本 20%·追价抬成本")
+        self.assertEqual(partial["targetSub"], "自制·高于成本 20%·抬成本")
 
         missing = self.ns.Inventory.DecisionCells(self.row(8, craftCount=None, currentPrice=None, target=None,
                                                            status="缺价"))
-        self.assertEqual(missing["badges"], "[缺价] 已盘")
+        self.assertEqual(missing["badges"], "[缺价][已盘]")
         self.assertEqual(missing["targetMain"], "—")
         self.assertEqual(missing["targetSub"], "缺目标价")
         self.assertEqual(missing["priceMain"], "缺价")
-        self.assertEqual(missing["priceSub"], "无目标价")
+        self.assertEqual(missing["priceSub"], "缺价")
 
         no_cost = self.ns.Inventory.DecisionCells(self.row(9, weightedAverage=None, holdingCost=None,
                                                            knownCost=None, costComplete=False))
+        self.assertEqual(no_cost["badges"], "[可补货·成本未知][已盘][成本未知]")
         self.assertEqual(no_cost["costMain"], "成本未知")
         self.assertEqual(no_cost["costSub"], "占用未知")
-        self.assertEqual(no_cost["targetSub"], "成本未知，无法判断降本")
+        self.assertEqual(no_cost["targetSub"], "自制·成本未知·不判降本")
 
     def test_attention_order_is_stable_and_filters_have_exact_counts(self):
         rows = [
@@ -269,14 +270,18 @@ class InventoryReorgTests(unittest.TestCase):
         self.assertEqual([row.itemID for row in model["rows"].values()],
                          [6, 3, 2, 4, 7, 5, 1])
         self.assertEqual((model["counts"]["all"], model["counts"]["todo"],
-                          model["counts"]["buy"], model["counts"]["unknown"]), (7, 1, 4, 1))
+                          model["counts"]["restock"], model["counts"]["lower"],
+                          model["counts"]["unknown"]), (7, 1, 4, 0, 1))
         again = self.ns.Inventory.DecisionView(report, view, 10)
         self.assertEqual([row.itemID for row in again["rows"].values()],
                          [row.itemID for row in model["rows"].values()])
 
-        view.filter = "buy"
+        view.filter = "restock"
         buy = self.ns.Inventory.DecisionView(report, view, 10)
         self.assertEqual([row.itemID for row in buy["rows"].values()], [3, 2, 4, 7])
+        view.filter = "lower"
+        lower = self.ns.Inventory.DecisionView(report, view, 10)
+        self.assertEqual([row.itemID for row in lower["rows"].values()], [])
         view.filter = "todo"
         todo = self.ns.Inventory.DecisionView(report, view, 10)
         self.assertEqual([row.itemID for row in todo["rows"].values()], [3])
@@ -299,7 +304,7 @@ class InventoryReorgTests(unittest.TestCase):
         self.assertEqual(self.ns.inventoryView.selected, 1)
         self.assertEqual(self.visible_ids(), [1])
         self.assertEqual((self.lua.globals().searchCalls, self.lua.globals().chainCalls), (0, 0))
-        self.click(frame.chips["buy"])
+        self.click(frame.chips["lower"])
         self.assertIsNone(self.ns.inventoryView.selected)
         self.assertIn("没有符合当前筛选", self.text(frame.selectionSummary))
 
@@ -363,37 +368,39 @@ class InventoryReorgTests(unittest.TestCase):
     def test_row_conclusion_labels_cover_every_hover_state(self):
         cases = [
             (self.row(1, physical=None, difference=None, status="实盘待观测"),
-             "可买 · 现价低于目标 17% · 按目标买会抬高综合成本"),
+             "可补货 · 待核对(实盘未观测)"),
             (self.row(2, physical=None, difference=None, physicalReason="bank_component_not_loaded",
                       currentPrice=200, target=120),
-             "观望 · 待核对(实盘未观测·银行未载)"),
+             "无信号 · 待核对(实盘未观测·银行未载)"),
             (self.row(3, physical=12, ledger=10, difference=2, status="待盘点",
                       currentPrice=200, target=120),
-             "观望 · 待核对(差异 +2)"),
+             "无信号 · 待核对(差异 +2)"),
             (self.row(4, holdingCost=None, costComplete=False, status="成本未知",
                       currentPrice=200, target=120),
-             "观望 · 现价高于目标 67% · 成本未知"),
-            (self.row(5, currentPrice=None, target=None, status="缺价"), "缺价"),
+             "无信号 · 成本未知"),
+            (self.row(5, currentPrice=None, target=None, status="缺价"),
+             "缺价 · 先开拍卖行刷新行情"),
             (self.row(6, currentPrice=12, target=15, weightedAverage=100),
-             "可买 · 现价低于目标 20% · 按目标买可降低综合成本"),
+             "可降本 88%（省 88铜） · 可补货"),
             (self.row(7, currentPrice=16, target=15, status="不建议追价"),
-             "观望 · 现价高于目标 7% · 按目标买可降低综合成本"),
+             "可降本 84%（省 84铜）"),
             (self.row(8, currentPrice=300, target=250, weightedAverage=100, status="不建议追价"),
-             "观望 · 现价高于目标 20% · 按目标买会抬高综合成本"),
+             "无信号"),
             (self.row(9, physical=None, difference=None, currentPrice=200, target=120,
                       holdingCost=None, costComplete=False, status="实盘待观测"),
-             "观望 · 待核对(实盘未观测) · 成本未知"),
-            (self.row(10, weightedAverage=None, holdingCost=None, costComplete=False),
-             "可买 · 现价低于目标 17% · 成本未知，无法判断降本"),
+             "无信号 · 待核对(实盘未观测) · 成本未知"),
+            (self.row(10, currentPrice=200, target=120,
+                      weightedAverage=None, holdingCost=None, costComplete=False),
+             "无信号 · 成本未知"),
         ]
         for row, expected in cases:
             with self.subTest(expected=expected):
                 self.assertEqual(expected, self.ns.Inventory.RowConclusion(row)["text"])
-        self.assertEqual(self.ns.Inventory.RowConclusion(cases[3][0])["tone"], "critical")
-        self.assertEqual(self.ns.Inventory.RowConclusion(cases[6][0])["tone"], "critical")
+        self.assertEqual(self.ns.Inventory.RowConclusion(cases[3][0])["tone"], "warning")
+        self.assertEqual(self.ns.Inventory.RowConclusion(cases[7][0])["tone"], "warning")
         self.assertEqual(self.ns.Inventory.RowConclusion(cases[5][0])["tone"], "good")
         self.assertTrue(self.ns.Inventory.RowConclusion(cases[0][0])["signals"]["stockTodo"],
-                        "buy conclusion stays concise while the stock signal remains decoupled")
+                        "restock conclusion stays concise while the stock signal remains decoupled")
 
     def test_more_menu_is_explicit_and_closes_on_mode_change(self):
         frame = self.open_inventory()

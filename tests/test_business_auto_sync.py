@@ -44,7 +44,9 @@ class AutomaticSalesTests(unittest.TestCase):
                 return nil -- 真实客户端 After 无返回值。
             end
         ''')
-        self.lua.execute("testNow = 2000000; time = function() return testNow end")
+        self.lua.execute("""testNow = 2000000
+            time = function(value) if type(value) == "table" then return os.time(value) end return testNow end
+            date = function(fmt, at) if at == nil then at = testNow end return os.date(fmt, at) end""")
         load_addon(self.lua, ("WuxianCraft.lua", "Inventory.lua", "Business.lua"))
         self.ns = self.lua.globals().WoWBridgeNS["WuxianCraft"]
         self.lua.globals().ns = self.ns

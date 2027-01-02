@@ -75,18 +75,28 @@ class ChartPageTests(unittest.TestCase):
             knownProfit=net-cogs, profit=unknown == 0 and net-cogs or None,
             costComplete=unknown == 0)
 
-    def test_empty_today_has_conclusion_four_kpis_chart_and_clear_todo_empty_state(self):
+    def test_empty_today_has_three_blocks_and_explicit_empty_states(self):
         self.install_report([])
+        self.lua.execute("WuxianCraftData.rows = {}")
         self.command("today")
         frame = self.ns.window.todayFrame
-        self.assertEqual(len(frame.kpis), 4)
-        self.assertIsNotNone(frame.conclusion)
-        self.assertIsNotNone(frame.daily)
-        self.assertIn("暂无已记成交", self.text(frame.conclusion.title))
-        self.assertIn("等待自动同步", self.text(frame.conclusion.title))
-        self.assertIsNotNone(frame.todoEmpty)
-        self.assertIn("待复盘", self.text(frame.todos[4]))
-        self.assertNotIn("必须手工", self.text(frame.conclusion.detail))
+        self.assertEqual(len(frame.kpis), 3)
+        self.assertIsNone(frame.conclusion)
+        self.assertIsNone(frame.daily)
+        self.assertIn("今日机会", self.text(frame.oppTitle))
+        self.assertIn("行情快照", self.text(frame.snapshot))
+        self.assertIn("今日净回款", self.text(frame.kpis[1].title))
+        self.assertIn("覆盖 — · 暂无成交", self.text(frame.kpis[2].sub))
+        self.assertIn("暂无成交", self.text(frame.kpis[3].sub))
+        self.assertIsNotNone(frame.targetInput)
+        self.assertIsNotNone(frame.targetButton)
+        self.assertEqual(len(frame.todoRows), 3)
+        self.assertIn("实盘核对：已完成", self.text(frame.todoRows[1].label))
+        self.assertIn("成本覆盖", self.text(frame.todoRows[3].label))
+        self.assertTrue(frame.oppEmpty.IsShown(frame.oppEmpty))
+        self.assertIn("当前没有扣 5% 手续费后仍盈利的新鲜可信机会", self.text(frame.oppEmpty))
+        self.assertIn("快照时间", self.text(frame.oppEmpty))
+        self.assertNotIn("必须手工", self.text(frame.note))
 
     def test_business_expose_preserves_original_fields_but_hides_internal_generated_at(self):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
@@ -123,23 +133,27 @@ class ChartPageTests(unittest.TestCase):
         self.command("business")
         self.assertIn("125.0%", self.text(self.ns.window.businessFrame.moreSummaryLabel))
 
-    def test_today_uses_met_conclusion_after_sales_and_preserves_unknown_cost(self):
+    def test_today_progress_after_sales_preserves_unknown_cost_and_unknown_skus(self):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
         self.install_report([self.sale(start, 12500000, 5000000, 1)])
         self.command("today")
         frame = self.ns.window.todayFrame
-        self.assertIn("超额达标", self.text(frame.conclusion.title))
+        self.assertIn("今日净回款", self.text(frame.kpis[1].title))
         self.assertIn("125.0%", self.text(frame.kpis[1].sub))
+        self.assertIn("已超额", self.text(frame.kpis[1].sub))
         self.assertIn("成本未完整", self.text(frame.kpis[2].sub))
-        self.assertEqual(len(frame.todos), 4)
-        self.assertIn("优先", self.text(frame.todoEmpty))
-        self.assertIsNotNone(frame.todoButtons["business"])
+        self.assertIn("成本未完整", self.text(frame.kpis[3].sub))
+        self.assertEqual(len(frame.todoRows), 3)
+        self.assertIn("成本未知", self.text(frame.todoRows[3].label))
+        self.assertEqual(self.text(frame.todoRows[3].button), "去销售")
 
     def test_today_no_todo_has_a_real_empty_state(self):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
         self.install_report([self.sale(start, 1000, 400)])
         self.command("today")
-        self.assertIn("无待办", self.text(self.ns.window.todayFrame.todoEmpty))
+        frame = self.ns.window.todayFrame
+        self.assertIn("暂无待处理动作", self.text(frame.todoEmpty))
+        self.assertIn("可执行动作 0 项", self.text(frame.todoCount))
 
     def test_review_has_chart_evidence_and_explicit_empty_previous_period_and_sample(self):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
@@ -222,15 +236,18 @@ class ChartPageTests(unittest.TestCase):
         self.assertIn("在库剩余 1 批 / 2 件 · 已知成本 3银", tip)
         self.assertNotIn("缺价", summary + tip, "production reports never read the price table")
 
-    def test_today_inventory_estimate_distinguishes_missing_from_zero(self):
+    def test_today_progress_and_inventory_estimate_distinguish_missing_from_zero(self):
         self.install_report([], [self.lua.table(itemID=1, name="原料", knownCost=100,
             holdingCost=100, costComplete=True, physical=2, difference=0, conservativeValue=None,
             unknownCostQuantity=0, ledger=2, lots=self.lua.table())])
         self.command("today")
-        sub = self.text(self.ns.window.todayFrame.kpis[3].sub)
-        self.assertIn("估值 —", sub)
-        self.assertIn("缺价", sub)
-        self.assertNotIn("部分0铜", sub)
+        frame = self.ns.window.todayFrame
+        self.assertIn("今日成交", self.text(frame.kpis[3].title))
+        self.assertNotIn("部分0铜", self.text(frame.kpis[3].sub))
+        self.command("inventory")
+        tip = "\n".join(self.ns.window.pageSummaryTip.lines.values())
+        self.assertIn("保守估值 —", tip)
+        self.assertNotIn("部分0铜", tip)
 
     def test_inventory_health_uses_existing_light_report_and_preserves_table_origin(self):
         self.install_report([], [self.lua.table(itemID=1, name="原料", knownCost=100,
@@ -271,6 +288,8 @@ class ChartPageTests(unittest.TestCase):
         self.assertEqual(frame.rows[1]._points[1].y, -116)
 
     def test_craft_summary_reuses_eval_rows_and_adds_conservative_ratio_marks(self):
+        self.lua.execute("local it = WuxianCraftData.markets.horde.items[200]\n"
+                         "it.tv = 100000; it.qty = 100; it.tr = 90")
         self.command("craft")
         window = self.ns.window
         self.assertIsNotNone(window.craftSummary)
