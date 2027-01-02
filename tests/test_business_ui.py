@@ -243,7 +243,9 @@ class BusinessUITests(unittest.TestCase):
             if row.report:
                 self.assertLessEqual(self.rect(row)[2], drawer[0], "compact table must yield space to the drawer")
         self.assertIn("成本覆盖", frame.headers["coverage"].GetText(frame.headers["coverage"]))
-        self.assertNotIn("SKU 复盘", frame.summary.GetText(frame.summary))
+        self.assertIsNone(frame.summary, "0.24.0 moves today/7d/cumulative summary into 更多")
+        self.assertIsNotNone(frame.moreMenu)
+        self.assertIn("今日", frame.moreSummaryLabel.GetText(frame.moreSummaryLabel))
 
     def stale_business_frame(self):
         self.command("经营")
@@ -257,7 +259,7 @@ class BusinessUITests(unittest.TestCase):
     def assert_rebuilt_business_frame(self, window, old_frame):
         frame = window.businessFrame
         self.assertFalse(self.lua.eval("rawequalRef(...)", frame, old_frame))
-        self.assertEqual(window._businessVer, "0.23.0")
+        self.assertEqual(window._businessVer, "0.24.0")
         self.assertFalse(old_frame.IsShown(old_frame))
         self.assertIsNotNone(frame.inputLabels)
         self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
@@ -301,11 +303,13 @@ class BusinessUITests(unittest.TestCase):
         self.assertFalse(frame.saleDrawer.IsShown(frame.saleDrawer))
         row = frame.rows[1]
         self.assertIsNotNone(row.report)
-        expected = {"ah": "部落", "source": "手工", "operation": "first-after-empty", "note": "首笔"}
+        expected = {"ah": "部落", "source": "手工"}
         for key, text in expected.items():
             with self.subTest(column=key):
                 self.assertEqual(row.fs[key].GetText(row.fs[key]), text)
                 self.assertTrue(row.fs[key].IsShown(row.fs[key]))
+        self.assertIsNone(row.fs["operation"], "operation ID moves into the hover card")
+        self.assertIsNone(row.fs["note"], "note moves into the hover card")
         self.assertEqual(row._w, 994)
 
     def test_existing_rows_keep_compact_column_visibility_across_render_and_paging(self):
@@ -326,8 +330,10 @@ class BusinessUITests(unittest.TestCase):
                 if not row.report:
                     continue
                 self.assertEqual(row._w, 690)
-                for key in ("ah", "source", "operation", "note"):
+                for key in ("ah", "source"):
                     self.assertFalse(row.fs[key].IsShown(row.fs[key]))
+                self.assertIsNone(row.fs["operation"])
+                self.assertIsNone(row.fs["note"])
                 for key in ("time", "name", "quantity", "net", "cogs", "profit", "coverage"):
                     self.assertTrue(row.fs[key].IsShown(row.fs[key]))
         self.click(frame.closeButton)
@@ -354,9 +360,9 @@ class BusinessStaticTests(unittest.TestCase):
                 source += handle.read()
         with io.open(os.path.join(ADDON, "WuxianCraft.toc"), encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.23.0"', source)
+        self.assertIn('UI_VER = "0.24.0"', source)
         self.assertNotIn('Label(f.saleDrawer, "记成交", 12, -10, 204, 250)', source)
-        self.assertIn("## Version: 0.23.0", toc)
+        self.assertIn("## Version: 0.24.0", toc)
         self.assertNotIn("−", source)
         self.assertLess(toc.index("Inventory.lua"), toc.index("Business.lua"))
         self.assertLess(toc.index("BusinessUI.lua"), toc.index("Workflow.lua"))

@@ -121,7 +121,7 @@ class ChartPageTests(unittest.TestCase):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
         self.install_report([self.sale(start, 12500000, 5000000)])
         self.command("business")
-        self.assertIn("125.0%", self.text(self.ns.window.businessFrame.summary))
+        self.assertIn("125.0%", self.text(self.ns.window.businessFrame.moreSummaryLabel))
 
     def test_today_uses_met_conclusion_after_sales_and_preserves_unknown_cost(self):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
@@ -188,11 +188,14 @@ class ChartPageTests(unittest.TestCase):
         """)
         self.command("produce")
         frame = self.ns.window.produceFrame
-        self.assertEqual(self.text(frame.kpis[1].value), "0 次 · 0 件")
-        self.assertIn("累计2次", self.text(frame.kpis[1].sub))
-        self.assertEqual(self.text(frame.kpis[3].value), "—")
-        self.assertIn("未知1", self.text(frame.kpis[4].sub))
-        self.assertIn("3银", self.text(frame.kpis[4].value))
+        self.assertIsNone(frame.kpis, "0.24.0 removes the 4 production KPI cards")
+        summary = self.text(self.ns.window.pageSummary)
+        self.assertIn("近7日已知制作成本", summary)
+        self.assertIn("在库制作成本", summary)
+        self.assertIn("成本不完整", summary)
+        tip = "\n".join(self.ns.window.pageSummaryTip.lines.values())
+        self.assertIn("近7日 0 次 · 完整 0 / 未完整 0", tip)
+        self.assertIn("在库剩余 2 批 / 5 件 · 已知成本 3银 · 未完整 1 批", tip)
         visible = [row for row in frame.rows.values() if row.IsShown(row)]
         self.assertEqual(len(visible), 2, "manual lots stay excluded while all crafted lots remain visible")
 
@@ -208,11 +211,16 @@ class ChartPageTests(unittest.TestCase):
         """)
         self.command("produce")
         frame = self.ns.window.produceFrame
-        self.assertEqual(self.text(frame.kpis[3].value), "—")
-        self.assertIn("完整批次不足", self.text(frame.kpis[3].sub))
-        self.assertIn("未完整1", self.text(frame.kpis[2].sub))
-        self.assertEqual(self.text(frame.kpis[4].value), "3银")
-        self.assertNotIn("缺价", self.text(frame.kpis[3].sub), "production reports never read the price table")
+        self.assertIsNone(frame.kpis)
+        self.assertIsNone(frame.daily, "0.24.0 moves production charts to 复盘 · 生产")
+        summary = self.text(self.ns.window.pageSummary)
+        self.assertIn("近7日已知制作成本", summary)
+        self.assertIn("在库制作成本 3银", summary)
+        self.assertIn("成本不完整", summary)
+        tip = "\n".join(self.ns.window.pageSummaryTip.lines.values())
+        self.assertIn("近7日 1 次 · 完整 0 / 未完整 1", tip)
+        self.assertIn("在库剩余 1 批 / 2 件 · 已知成本 3银", tip)
+        self.assertNotIn("缺价", summary + tip, "production reports never read the price table")
 
     def test_today_inventory_estimate_distinguishes_missing_from_zero(self):
         self.install_report([], [self.lua.table(itemID=1, name="原料", knownCost=100,
@@ -235,22 +243,32 @@ class ChartPageTests(unittest.TestCase):
             lots=self.lua.table())])
         self.command("inventory")
         frame = self.ns.window.inventoryFrame
-        self.assertIsNotNone(frame.conclusion)
-        self.assertIn("库存占用", self.text(frame.kpis[2].title))
-        self.assertIn("可买", self.text(frame.kpis[3].title))
-        self.assertIn("待核对", self.text(frame.kpis[4].title))
-        self.assertEqual(frame.rows[1]._points[1].y, -174)
+        self.assertIsNone(frame.conclusion, "0.24.0 removes the inventory conclusion bar")
+        self.assertIsNone(frame.kpis, "0.24.0 removes the inventory KPI cards")
+        self.assertIn("库存 2 件", self.text(self.ns.window.pageSummary))
+        self.assertIn("占用", self.text(self.ns.window.pageSummary))
+        tip = "\n".join(self.ns.window.pageSummaryTip.lines.values())
+        for expected in ("成本覆盖", "已知占用", "保守估值", "浮盈"):
+            self.assertIn(expected, tip)
+        self.assertEqual(frame.rows[1]._points[1].y, -112)
 
     def test_sales_has_shared_daily_mini_chart_and_goal_progress_without_losing_controls(self):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
         self.install_report([self.sale(start, 10000000, 5000000)])
         self.command("business")
         frame = self.ns.window.businessFrame
-        self.assertIsNotNone(frame.daily)
-        self.assertIsNotNone(frame.goal)
+        self.assertIsNone(frame.daily, "0.24.0 removes the sales mini 7-day chart")
+        self.assertIsNone(frame.goal, "0.24.0 compresses goal progress into the summary/more panel")
+        self.assertIsNone(frame.summary, "0.24.0 removes the today/7d/cumulative summary bar")
         self.assertIsNotNone(frame.openSaleButton)
         self.assertIsNotNone(frame.importButton)
-        self.assertEqual(frame.rows[1]._points[1].y, -134)
+        self.assertIsNotNone(frame.moreButton)
+        self.assertIsNotNone(frame.moreMenu)
+        summary = self.text(self.ns.window.pageSummary)
+        self.assertIn("成交 1 笔", summary)
+        self.assertIn("净回款", summary)
+        self.assertIn("100.0%", self.text(frame.moreSummaryLabel))
+        self.assertEqual(frame.rows[1]._points[1].y, -116)
 
     def test_craft_summary_reuses_eval_rows_and_adds_conservative_ratio_marks(self):
         self.command("craft")

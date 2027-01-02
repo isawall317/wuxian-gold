@@ -431,9 +431,9 @@ class InventoryUXTests(unittest.TestCase):
 
     def assert_rebuilt_inventory_frame(self, window, old_frame):
         self.assertFalse(self.lua.eval("rawequalRef(...)", window.inventoryFrame, old_frame))
-        self.assertEqual(window._inventoryVer, "0.23.0")
+        self.assertEqual(window._inventoryVer, "0.24.0")
         self.assertFalse(old_frame.IsShown(old_frame))
-        self.assertEqual(len(window.inventoryFrame.rows), 10)
+        self.assertEqual(len(window.inventoryFrame.rows), 12)
 
     def test_apply_inventory_mode_rebuilds_a_stale_hot_loaded_frame(self):
         window, old_frame = self.stale_inventory_frame()
@@ -454,11 +454,11 @@ class InventoryUXTests(unittest.TestCase):
         self.assertEqual(point.x, 14)
         self.assertEqual(point.y, -471)
         self.assertEqual(status._w, 982)
-        self.assertEqual(len(frame.rows), 10)
+        self.assertEqual(len(frame.rows), 12)
         self.assertEqual(frame.rows[1]._h, 29.62)
         first_row_point = self.lua_values(frame.rows[1]._points)[0]
         second_row_point = self.lua_values(frame.rows[2]._points)[0]
-        self.assertEqual(first_row_point.y, -174)
+        self.assertEqual(first_row_point.y, -112)
         self.assertAlmostEqual(first_row_point.y - second_row_point.y, 29.62)
         self.assertEqual(len(list(frame.rows[1].sub.values())), 5,
                          "each row carries a main and sub line for all five columns")
@@ -507,10 +507,10 @@ class InventoryUXStaticTests(unittest.TestCase):
             main = handle.read()
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.23.0"', inventory)
-        self.assertIn('WINDOW_VER = "0.23.0"', main)
-        self.assertIn("## Version: 0.23.0", toc)
-        self.assertIn("0.23.0", toc.split("\n", 4)[2])
+        self.assertIn('UI_VER = "0.24.0"', inventory)
+        self.assertIn('WINDOW_VER = "0.24.0"', main)
+        self.assertIn("## Version: 0.24.0", toc)
+        self.assertIn("0.24.0", toc.split("\n", 4)[2])
         self.assertIn("function ns.ClickInventoryRow", inventory)
         click_source = inventory.split("function ns.ClickInventoryRow", 1)[1].split("\nfunction ", 1)[0]
         for forbidden in ("C_Timer", "OpenRecipe", "OpenTradeSkill", "CraftRecipe", "RecraftRecipe",

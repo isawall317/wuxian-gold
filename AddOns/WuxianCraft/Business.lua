@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.23.0：制作成本/历次记录纯派生与经营 FIFO 报告
+-- 无限千金（WuxianCraft）0.24.0：制作成本/历次记录纯派生与经营 FIFO 报告
 -- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
@@ -862,6 +862,7 @@ function ns.SyncAutomaticSales(trigger)
 	local text = ("自动同步：Journalator +%d · TSM +%d · 重复 %d · 跳过 %d%s"):format(
 		journalator.added or 0, tsm.added or 0, result.duplicates, result.skipped,
 		result.failed > 0 and (" · 失败 " .. tostring(result.failed)) or "")
+	ns.businessAutoSyncText = text
 	ns.businessStatus = text
 	if type(ns.SetBusinessStatus) == "function" then
 		ns.SetBusinessStatus(text, result.added > 0 and { 0.3, 0.95, 0.45 } or nil)
@@ -1221,7 +1222,7 @@ function Business.ProductionView(report, view)
 		end
 		return Tie(a, b)
 	end)
-	local total, pageSize = #decorated, 7
+	local total, pageSize = #decorated, math.max(1, math.floor(Finite(view.perPage) or 7))
 	local pageCount = math.max(1, math.ceil(total / pageSize))
 	local page = math.max(1, math.floor(Finite(view.page) or 1))
 	page = math.min(page, pageCount)

@@ -359,7 +359,7 @@ class IndustryMetricsTests(unittest.TestCase):
         self.assertIn("叶子", text)
         self.assertIn("当前在售 20", text)
         self.assertIn("成本占比", text)
-        self.assertEqual(len(self.ns.window["inventoryFrame"]["rows"]), 10)
+        self.assertEqual(len(self.ns.window["inventoryFrame"]["rows"]), 12)
         self.assertEqual(self.ns.window["_w"], 1010)
         self.assertEqual(self.ns.window["_h"], 546)
 
@@ -551,11 +551,11 @@ class IndustryMetricsTests(unittest.TestCase):
         self.assertEqual(exposed["ah"], "horde")
         self.assertEqual(exposed["item"]["pure"], 100)
         self.assertIsNone(self.lua.globals().exposes["chain_write"])
-        self.assertEqual(self.ns.window["_craftVer"], "0.23.0")
-        self.assertEqual(self.ns.window["_inventoryVer"], "0.23.0")
+        self.assertEqual(self.ns.window["_craftVer"], "0.24.0")
+        self.assertEqual(self.ns.window["_inventoryVer"], "0.24.0")
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn("## Version: 0.23.0", toc)
+        self.assertIn("## Version: 0.24.0", toc)
         self.assertLess(toc.index("WuxianCraft.lua"), toc.index("Inventory.lua"))
 
     def test_real_snapshot_converges_and_matches_prototype_landmarks(self):

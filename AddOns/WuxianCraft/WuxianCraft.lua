@@ -1,5 +1,5 @@
--- 无限千金（WuxianCraft）0.23.0：备料页清晰化与只读经营窗口
--- 0.23.0：备料页主表改 5 列主/副两行清晰信息、派生信号与单行结论 + 压缩 4 KPI；报告字段/数值与其他五页不变。
+-- 无限千金（WuxianCraft）0.24.0：统一窗口壳 + 功能页表格/按钮工作台 + 复盘生产子页签
+-- 0.24.0：移除全局双行经营状态条；统一页眉（短副标题/右下页面摘要/紧凑AH异常提示）与页脚；选品8列决策表+选中行操作条；销售9列流水+悬停卡；复盘新增经营/生产子页签（生产图表迁入）；无新增存档/事件/轮询/自动动作。
 -- 0.22.2：生产悬停卡原料成本条为数值栏留宽（label 150 / value 118），金额与占比不再截断；其他卡片保持默认 52/88。
 -- 0.22.1：修复生产投料把 operationID=0（含 <=0、空串与 "0"）当成有效操作键；一律视为缺失并回退同秒匹配。
 -- 0.22.0：生产页复用现有卡片池展示批次成本、投料构成与差异，不新增写库或自动动作。
@@ -107,12 +107,59 @@ end
 -- 铜钱紧凑显示（日利潜等大数）
 local function ShortMoney(c)
 	c = tonumber(c) or 0
-	local g = c / 10000
-	if g >= 1e8 then return ("%.1f亿金"):format(g / 1e8) end
-	if g >= 10000 then return ("%.1f万金"):format(g / 10000) end
-	if g >= 100 then return ("%d金"):format(math.floor(g + 0.5)) end
-	if g >= 1 then return ("%.1f金"):format(g) end
+	local sign = c < 0 and "-" or ""
+	local g = math.abs(c) / 10000
+	if g >= 1e8 then return ("%s%.1f亿金"):format(sign, g / 1e8) end
+	if g >= 10000 then return ("%s%.1f万金"):format(sign, g / 10000) end
+	if g >= 100 then return ("%s%d金"):format(sign, math.floor(g + 0.5)) end
+	if g >= 1 then return ("%s%.1f金"):format(sign, g) end
 	return MoneyStr(c)
+end
+
+-- 单元格用紧凑金额：默认优先完整 MoneyStr，仅当列宽不足时缩短大数/角分，关键数值绝不用「…」截断。
+local function TightMoney(value, bare)
+	if value == nil then return "—" end
+	local c = tonumber(value) or 0
+	local sign = c < 0 and "-" or ""
+	local av = math.abs(c)
+	local gold = av / 10000
+	if gold >= 1e8 then return ("%s%.1f%s"):format(sign, gold / 1e8, bare and "亿" or "亿金") end
+	if gold >= 1e4 then return ("%s%.1f%s"):format(sign, gold / 1e4, bare and "万" or "万金") end
+	if gold >= 100 then return ("%s%d%s"):format(sign, math.floor(gold + 0.5), bare and "" or "金") end
+	if gold >= 1 then return ("%s%.1f%s"):format(sign, gold, bare and "" or "金") end
+	if av >= 100 then return ("%s%.1f%s"):format(sign, av / 100, bare and "" or "银") end
+	return ("%s%d%s"):format(sign, math.floor(av + 0.5), bare and "" or "铜")
+end
+
+local function TightQty(n)
+	n = tonumber(n) or 0
+	local sign = n < 0 and "-" or ""
+	local av = math.abs(n)
+	if av >= 1e8 then return ("%s%.1f亿"):format(sign, av / 1e8) end
+	if av >= 1e4 then return ("%s%.1f万"):format(sign, av / 1e4) end
+	return tostring(n)
+end
+
+local function TightPct(v)
+	if v == nil then return "—" end
+	local n = tonumber(v) or 0
+	local sign = n < 0 and "-" or ""
+	local av = math.abs(n)
+	if av >= 1e8 then return ("%s%.1f亿%%"):format(sign, av / 1e8) end
+	if av >= 1e4 then return ("%s%.0f万%%"):format(sign, av / 1e4) end
+	if av >= 100 then return ("%s%d%%"):format(sign, math.floor(av + 0.5)) end
+	if av >= 10 then return ("%s%.0f%%"):format(sign, av) end
+	return ("%s%.1f%%"):format(sign, av)
+end
+
+local function FitCellText(fs, width, full, compact, ultra)
+	full = tostring(full or "")
+	fs:SetText(full)
+	local function over()
+		return (fs.GetStringWidth and fs:GetStringWidth(fs) or 0) > width
+	end
+	if over() and compact then fs:SetText(tostring(compact)) end
+	if over() and ultra then fs:SetText(tostring(ultra)) end
 end
 
 -- 保守日利列只有 72px：金额压缩到固定短格式，尾部才放得下试单次数。
@@ -2106,18 +2153,21 @@ end
 
 -- ============================ 窗口 ============================
 local ROWS_PER_PAGE = 15
--- 列宽按实测文本最大宽 + 10px 间距排（窗口 1010 宽）；避免列与列文字相碰
-local COL = { name = 14, cost = 174, price = 268, profit = 362, roi = 456, qty = 528, trend = 588,
-	active = 722, consDaily = 860, src = 942 }
-local COL_W = { name = 150, cost = 84, price = 84, profit = 84, roi = 62, qty = 50, trend = 124,
-	active = 128, consDaily = 72 }
+-- 0.24.0 制造表 8 个决策列：物品|成本|售价|利润|利润率|在售|活跃|保守日利；趋势/价源/公式进悬停卡。
+local CRAFT_FIELDS = { "name", "cost", "price", "profit", "roi", "qty", "active", "consDaily" }
+local CRAFT_FIELD = {}
+for _, key in ipairs(CRAFT_FIELDS) do CRAFT_FIELD[key] = true end
+local COL = { name = 14, cost = 156, price = 272, profit = 388, roi = 514, qty = 588, active = 650,
+	consDaily = 800, trend = 990, src = 990 }
+local COL_W = { name = 130, cost = 108, price = 108, profit = 118, roi = 66, qty = 54, active = 140,
+	consDaily = 190, trend = 60 }
 local HEADER_Y = -116
 local ROW_START_Y = -138
 local ROW_PITCH = 23
 -- 商人页复用相同行/格，只有分组含义改变；位置在同一列内不重叠。
-local VENDOR_COL = { name = 14, cost = 166, price = 296, profit = 426, padding = 556,
-	units = 686, consDaily = 816, batch = 934 }
-local VENDOR_W = { name = 142, cost = 120, price = 120, profit = 120, padding = 120,
+local VENDOR_COL = { name = 14, cost = 134, price = 262, profit = 390, padding = 518,
+	units = 686, consDaily = 814, batch = 930 }
+local VENDOR_W = { name = 112, cost = 120, price = 120, profit = 120, padding = 160,
 	units = 120, consDaily = 108, batch = 68 }
 local VENDOR_FIELDS = { name = "name", cost = "cost", price = "price", profit = "profit",
 	padding = "qty", units = "trend", consDaily = "active", batch = "consDaily" }
@@ -2316,6 +2366,35 @@ function ns.ShowRowTooltip(row, e, pm)
 		return fs
 	end
 
+	-- 长名称完整显示：按真实字体测宽自动换行，避免悬停卡里仍被省略号截断。
+	local function FullLines(text, col)
+		text = tostring(text or "")
+		if text == "" then return end
+		local m = c.measure
+		SetFS(m, fonts.body)
+		local lines, start, i = {}, 1, 1
+		local n = #text
+		while i <= n do
+			local b = string.byte(text, i)
+			local step = 1
+			if b then
+				if b >= 240 then step = 4 elseif b >= 224 then step = 3 elseif b >= 192 then step = 2 end
+			end
+			local nextI = i + step
+			m:SetText(string.sub(text, start, nextI - 1))
+			if (m:GetStringWidth() or 0) > CARD_INNER and i > start then
+				lines[#lines + 1] = string.sub(text, start, i - 1)
+				start = i
+			end
+			i = nextI
+		end
+		if start <= n then lines[#lines + 1] = string.sub(text, start) end
+		for _, lineText in ipairs(lines) do
+			T(CARD_PAD, y, CARD_INNER, fonts.body, col or C_TEXT, lineText)
+			y = y - 18
+		end
+	end
+
 	local function sep(yy, a)
 		c._si = c._si + 1
 		local t = c.seps[c._si]
@@ -2437,6 +2516,151 @@ function ns.ShowRowTooltip(row, e, pm)
 		end
 	end
 
+	if e.sale then
+		-- 成交流水悬停卡：只读展示全部原始字段与口径，不搜索、不交易、不写库。
+		local sale = e.sale
+		local num = FiniteNumber
+		local function money(v)
+			v = num(v)
+			return v ~= nil and MoneyStr(v) or "—"
+		end
+		local function shortMoney(v)
+			v = num(v)
+			return v ~= nil and ShortMoney(v) or "—"
+		end
+		local item = nil
+		if ns.GetInventoryItem then
+			local okItem, value = pcall(ns.GetInventoryItem, sale.itemID)
+			if okItem and type(value) == "table" then item = value end
+		end
+		item = item or {}
+		local fullName = item.name or ItemName(sale.itemID)
+		local qty = num(sale.quantity) or 0
+		local unknown = num(sale.unknownQuantity) or 0
+		local complete = sale.costComplete == true
+		local coverage = qty > 0 and ((qty - unknown) / qty * 100) or nil
+		local sourceLabel = sale.source == "journalator" and "导入" or sale.source == "tsm" and "TSM*" or "手工"
+		local badges = { ColorHex(complete and GREEN or ORANGE) .. (complete and "[成本完整]|r" or "[成本未知]|r") }
+		badges[#badges + 1] = ColorHex(GREY) .. "[" .. sourceLabel .. "]|r"
+		c.badges:SetText(table.concat(badges, " "))
+		c.badges:ClearAllPoints(); c.badges:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, -15)
+		local badgeWidth = c.badges:GetStringWidth() or 0
+		local titleWidth = math.max(60, CARD_INNER - badgeWidth - 12)
+		c.title:SetWidth(titleWidth)
+		local titleText = Fits(c, fonts.title, fullName, titleWidth)
+		c.title:SetText(titleText)
+		c.title:SetTextColor(QualityColor(item.quality or 1))
+		if titleText ~= fullName then FullLines(fullName, C_TEXT) end
+		local gross, fee, net, knownCOGS, profit = sale.gross, sale.fee, sale.net, sale.knownCOGS, sale.profit
+		if gross == nil and net ~= nil and fee ~= nil then gross = (num(net) or 0) + (num(fee) or 0) end
+		local function adaptiveMetric(x, yy, width, font, col, full, compact)
+			local fs = T(x, yy, width, font, col, full)
+			if compact and compact ~= full and fs.GetText and fs:GetText(fs) ~= full then
+				fs:SetText(Fits(c, font, compact, width))
+			end
+			return fs
+		end
+		local function tileMetric(x, width, label, value, sub, col, valueCompact, subCompact)
+			tile(x, y, width, 64, col)
+			T(x + 10, y - 8, width - 20, fonts.small, C_DIM, label)
+			adaptiveMetric(x + 10, y - 22, width - 20, fonts.huge, col, value, valueCompact)
+			adaptiveMetric(x + 10, y - 50, width - 20, fonts.small, col, sub, subCompact)
+		end
+		local tileW, gap = 142, 10
+		local profitColor = complete and ((num(profit) or 0) >= 0 and GREEN or RED) or ORANGE
+		tileMetric(CARD_PAD, tileW, "净回款", money(net), "手续费 " .. money(fee), C_TEXT,
+			shortMoney(net), "手续费 " .. shortMoney(fee))
+		tileMetric(CARD_PAD + tileW + gap, tileW, "已匹配成本", money(knownCOGS),
+			"成本覆盖 " .. (coverage and ("%.1f%%"):format(coverage) or "—"), complete and C_TEXT or ORANGE,
+			shortMoney(knownCOGS), nil)
+		tileMetric(CARD_PAD + 2 * (tileW + gap), CARD_INNER - 2 * (tileW + gap), "实现利润",
+			complete and money(profit) or "—", complete and "成本完整" or "成本未知不按0", profitColor,
+			complete and shortMoney(profit) or "—", nil)
+		y = y - 68
+
+		section("成交明细")
+		local function line(label, value, color)
+			T(CARD_PAD, y, 104, fonts.small, C_FAINT, label)
+			T(CARD_PAD + 108, y, CARD_INNER - 108, fonts.body, color or C_TEXT, value)
+			y = y - 18
+		end
+		local fullTime = "—"
+		if sale.time ~= nil then
+			local okTime, value = pcall(date, "%Y-%m-%d %H:%M", sale.time)
+			if okTime and value then fullTime = tostring(value) end
+		end
+		line("时间", fullTime)
+		line("物品 / 数量", ("#%s × %s"):format(tostring(sale.itemID or "—"), tostring(qty)))
+		local function pairLine(label, full, compact, color)
+			local lw = 104
+			local vx, vw = CARD_PAD + 108, CARD_INNER - 108
+			T(CARD_PAD, y, lw, fonts.small, C_FAINT, label)
+			local fs = T(vx, y, vw, fonts.body, color or C_TEXT, full)
+			if compact and compact ~= full and fs.GetText and fs:GetText(fs) ~= full then
+				fs:SetText(Fits(c, fonts.body, compact, vw))
+			end
+			y = y - 18
+		end
+		pairLine("总价 / 手续费", money(gross) .. " / " .. money(fee),
+			shortMoney(gross) .. " / " .. shortMoney(fee))
+		line("净回款", money(net))
+		pairLine("已匹配成本", money(knownCOGS) .. (complete and "" or ("（未知 %d 件）"):format(unknown)),
+			complete and shortMoney(knownCOGS) or (shortMoney(knownCOGS) .. ("（未知%d件）"):format(unknown)),
+			complete and C_TEXT or ORANGE)
+		pairLine("实现利润", complete and money(profit) or "—（成本未知）",
+			complete and shortMoney(profit) or "—（成本未知）", profitColor)
+		if not complete then line("已知利润", money(sale.knownProfit) .. " · 成本未知不按0", ORANGE) end
+		line("成本覆盖", coverage and ("%.1f%% · 已知 %d / 共 %d 件"):format(coverage, qty - unknown, qty) or "—")
+		local ahName = AH_LABEL[sale.ah] or tostring(sale.ah or "—")
+		local ahNote = sale.ahInferred and "（角色阵营推断）" or (sale.ahSource == "character_faction" and "（角色阵营）" or "")
+		line("AH / 来源", ahName .. ahNote .. " · " .. sourceLabel)
+		line("操作ID", tostring(sale.operationID or "—"))
+		local feeShort = sale.feeSource == "tsm_inferred" and "TSM 净额反推"
+			or sale.feeSource == "journalator_consignment" and "Journalator 寄售费"
+			or sale.feeSource == "actual" and "实际输入"
+			or sale.feeSource == "estimated_rate" and ("按费率 %.1f%% 估算"):format((tonumber(sale.feeRate) or 0.05) * 100)
+			or tostring(sale.feeSource or "—")
+		line("手续费口径", feeShort, sale.source == "tsm" and ORANGE or C_DIM)
+		local feeExplain
+		if sale.feeSource == "tsm_inferred" or sale.source == "tsm" then
+			feeExplain = ("TSM* 推导：手续费按费率 %.1f%% 由 TSM 净额反推%s；AH 按角色阵营推断。")
+				:format((tonumber(sale.feeRate) or 0.05) * 100,
+					sale.tsmUnitNet ~= nil and ("（TSM 单价净额 " .. money(sale.tsmUnitNet) .. "）") or "")
+		elseif sale.feeSource == "journalator_consignment" or sale.source == "journalator" then
+			feeExplain = "Journalator 导入：寄售手续费与 AH 取导入证据值。"
+		elseif sale.feeSource == "actual" then
+			feeExplain = "手续费为记账时输入的实际费。"
+		elseif sale.feeSource == "estimated_rate" then
+			feeExplain = ("手续费按数据费率 %.1f%% 估算。"):format((tonumber(sale.feeRate) or 0.05) * 100)
+		else
+			feeExplain = "手续费口径未注明；按记录值显示。"
+		end
+		local noteText = type(sale.note) == "string" and sale.note or ""
+		local foot = (noteText ~= "" and ("备注：" .. noteText .. " · ") or "") .. feeExplain
+			.. " 未知成本不按0；押金/上架费未计；未知成本时利润显示—。"
+		c.foot:SetText(foot)
+		for i = c._ti + 1, #c.texts do c.texts[i].fs:Hide() end
+		for i = c._bi + 1, #c.bars do
+			local b = c.bars[i]
+			b.track:Hide(); b.fill:Hide(); b.lbl:Hide(); b.val:Hide()
+		end
+		for i = c._si + 1, #c.seps do c.seps[i]:Hide() end
+		for i = c._spi + 1, #c.sparks do c.sparks[i]:Hide() end
+		for i = c._tli + 1, #c.tiles do c.tiles[i].bg:Hide(); c.tiles[i].accent:Hide() end
+		for i = c._tki + 1, #c.ticks do c.ticks[i]:Hide() end
+		for i = c._sti + 1, #c.stripes do c.stripes[i]:Hide() end
+		c.foot:ClearAllPoints()
+		c.foot:SetPoint("TOPLEFT", c, "TOPLEFT", CARD_PAD, y - 4)
+		local footHeight = c.foot:GetStringHeight() or 0
+		if footHeight <= 0 then footHeight = 24 end
+		y = y - 4 - footHeight
+		c:SetSize(CARD_W, -y + 4)
+		c:ClearAllPoints()
+		c:SetPoint("TOPLEFT", row, "TOPRIGHT", 10, 14)
+		c:Show()
+		return
+	end
+
 	if e.productionRun then
 		-- 生产记录分支只消费报告快照；不写库、不搜索、不打开制作面板，也不触发库存/产业链计算。
 		local run = e.productionRun
@@ -2459,8 +2683,11 @@ function ns.ShowRowTooltip(row, e, pm)
 		local badgeWidth = c.badges:GetStringWidth() or 0
 		local titleWidth = math.max(60, CARD_INNER - badgeWidth - 12)
 		c.title:SetWidth(titleWidth)
-		c.title:SetText(Fits(c, fonts.title, run.name or ("物品 #" .. tostring(run.itemID or "—")), titleWidth))
+		local runName = run.name or ("物品 #" .. tostring(run.itemID or "—"))
+		local runTitle = Fits(c, fonts.title, runName, titleWidth)
+		c.title:SetText(runTitle)
 		c.title:SetTextColor(QualityColor(run.quality or 1))
+		if runTitle ~= runName then FullLines(runName, { QualityColor(run.quality or 1) }) end
 		local rowConclusion = ns.Business and ns.Business.ProductionRowConclusion
 			and ns.Business.ProductionRowConclusion(run, e.previousRun)
 			or { text = "制作记录 · 成本口径见下方", tone = "net" }
@@ -2836,8 +3063,11 @@ function ns.ShowRowTooltip(row, e, pm)
 		c.badges:SetPoint("TOPRIGHT", c, "TOPRIGHT", -CARD_PAD, -15)
 		local bw = c.badges:GetStringWidth() or 0
 		c.title:SetWidth(math.max(60, CARD_INNER - bw - 12))
-		c.title:SetText(Fits(c, fonts.title, e.name or "?", CARD_INNER - bw - 12))
+		local vendorFullName = e.name or "?"
+		local vendorTitle = Fits(c, fonts.title, vendorFullName, CARD_INNER - bw - 12)
+		c.title:SetText(vendorTitle)
 		c.title:SetTextColor(QualityColor(e.q or 1))
+		if vendorTitle ~= vendorFullName then FullLines(vendorFullName, { QualityColor(e.q or 1) }) end
 		local tw = 219
 		tile(CARD_PAD, y, tw, 64, rc)
 		T(CARD_PAD + 12, y - 9, tw - 24, fonts.small, C_DIM, "贴边后单件净利")
@@ -2882,8 +3112,33 @@ function ns.ShowRowTooltip(row, e, pm)
 				e.rank or 0, e.stockDays and ("%.3f"):format(e.stockDays) or "—"), C_FAINT)
 		line(e.reason and ("低可信/风险说明：" .. e.reason) or "风险由净利、最低安全垫和成交可信度共同决定",
 			(e.lowConfidence or e.risk == "red") and ORANGE or C_FAINT)
+		local vah = NormalizeAH(e.ah) or GetSelectedAH()
+		local vhist = HistoryOf(e.item, vah)
+		local vtrend = vhist and #vhist >= 2 and TrendOf(e.item, vah) or nil
+		section("趋势 / 历史", ("最近 %d/%d 次"):format(vhist and #vhist or 0, HIST_MAX))
+		if not vhist or #vhist == 0 then
+			line("暂无同拍卖行历史同步；本次为 " .. (e.source == "measured" and "实测" or "估算")
+				.. " · " .. AgeStr(e.observedAt or now), C_FAINT)
+		elseif not vtrend then
+			local last = vhist[#vhist]
+			line(("历史 1 次 · 最近同步 %s · 价 %s · 在售 %s；样本不足不判趋势")
+				:format(AgeStr(e.observedAt or now),
+					(last.p or 0) > 0 and MoneyStr(last.p) or "无挂单", tostring(last.q or 0)), C_FAINT)
+		else
+			local lp = vtrend.latest and vtrend.latest.p or 0
+			line(("最新价 %s · 在售 %d 件 · 较上次 价%s / 量%s")
+				:format(lp > 0 and MoneyStr(lp) or "无挂单", vtrend.latest and vtrend.latest.q or 0,
+					vtrend.priceChg and ShortPct(vtrend.priceChg) or "—",
+					vtrend.qtyChg and ShortPct(vtrend.qtyChg) or "—"), C_FAINT)
+			line(("较前%d次均 %s / %s · 区间 %s · 涨%d/跌%d")
+				:format(vtrend.n,
+					vtrend.priceVsAvg and ShortPct(vtrend.priceVsAvg) or "—",
+					vtrend.qtyVsAvg and ShortPct(vtrend.qtyVsAvg) or "—",
+					(vtrend.pmin and vtrend.pmax) and (MoneyStr(vtrend.pmin) .. " ~ " .. MoneyStr(vtrend.pmax)) or "—",
+					vtrend.ups or 0, vtrend.downs or 0), C_FAINT)
+		end
 		section("商人套利 · 风险说明")
-		line("首批只验证成交，不是满仓、复利或承诺收益。点击行仅搜索 AH，不打开制作面板。", C_FAINT)
+		line("首批只验证成交，不是满仓、复利或承诺收益。选中行后点「拍卖行搜索」；不自动搜索、不打开制作面板。", C_FAINT)
 		c.foot:SetText("押金/上架费/撤单损耗未计，咕咕成交为外部估算；首批仅用于验证成交。")
 		for i = c._ti + 1, #c.texts do c.texts[i].fs:Hide() end
 		for i = c._bi + 1, #c.bars do
@@ -2921,9 +3176,12 @@ function ns.ShowRowTooltip(row, e, pm)
 	local bw = c.badges:GetStringWidth() or 0
 	local titleMax = CARD_INNER - bw - 12
 	c.title:SetWidth(math.max(60, titleMax))
-	c.title:SetText(Fits(c, fonts.title, r.name or "?", titleMax))
+	local craftFullName = r.name or "?"
+	local craftTitle = Fits(c, fonts.title, craftFullName, titleMax)
+	c.title:SetText(craftTitle)
 	local cr, cg, cb = QualityColor(r.q or 1)
 	c.title:SetTextColor(cr, cg, cb)
+	if craftTitle ~= craftFullName then FullLines(craftFullName, { cr, cg, cb }) end
 
 	-- ① 核心结论（两个并列指标块）
 	local profit = e.profit or 0
@@ -3439,6 +3697,162 @@ function ns.ClickVendorRow(_, e)
 	return ok, why
 end
 
+-- 0.24.0 选品行选中与操作条：点击行只选中/高亮，不触发搜索、不打开制作面板；
+-- 受保护/外部调用只放在操作条按钮的真实 OnClick 回调里。
+local function PickKey(mode, e)
+	if not e then return nil end
+	if mode == "vendor" then return "v:" .. tostring(e.item) end
+	local r = e.r or {}
+	return "c:" .. tostring(r.sk or "") .. ":" .. tostring(r.sp or "") .. ":" .. tostring(r.item or "")
+end
+
+local function IsUnresolvedName(raw)
+	return type(raw) ~= "string" or raw == "" or raw:match("^物品%s*#%s*%d+$") ~= nil
+end
+
+local function PickName(mode, e)
+	if not e then return nil, nil end
+	local id = mode == "vendor" and e.item or (e.r and e.r.item)
+	local raw = mode == "vendor" and e.name or (e.r and e.r.name)
+	if IsUnresolvedName(raw) then
+		local resolved = ItemName(id)
+		if type(resolved) == "string" and not IsUnresolvedName(resolved) then raw = resolved end
+	end
+	if IsUnresolvedName(raw) then return nil, id end
+	return raw, id
+end
+
+local function SearchPickSelection(mode)
+	if mode ~= "craft" and mode ~= "vendor" then return end
+	local w = ns.window
+	if not w or not ns.pickSelection or not ns.pickSelection[mode] or not w.pickSelectedEval then return end
+	local name, id = PickName(mode, w.pickSelectedEval)
+	if not name then
+		Print(("物品名称尚未解析：#%s 暂未搜索；请先查看该物品或稍后名称加载后再点"):format(tostring(id or "?")))
+		return
+	end
+	local ok, why = SearchInAH(name)
+	if not ok then
+		if why == "ah_closed" then
+			if mode == "vendor" then Print("拍卖行没打开：打开后再点「拍卖行搜索」")
+			else Print(("拍卖行没打开：打开拍卖行后再点「拍卖行搜索」，可搜索「%s」"):format(name)) end
+		elseif why == "ah_fail" or why == "ah_mode_failed" then
+			Print(("拍卖行搜索没触发：「%s」"):format(name))
+		end
+	end
+end
+
+local function OpenPickRecipeSelection()
+	local w = ns.window
+	if not w or not ns.pickSelection or not ns.pickSelection.craft or not w.pickSelectedEval then return end
+	local r = w.pickSelectedEval.r
+	if not r then return end
+	local sp = tonumber(r.sp) or 0
+	local sk = tonumber(r.sk) or 0
+	if sp <= 0 then
+		Print(("「%s」没有配方 ID，制作面板里选不到"):format(r.name or "?"))
+		return
+	end
+	if not w.pickSelectedEval.known then
+		Print(("「%s」还没学会（或没学这个专业），制作面板里选不到"):format(r.name or "?"))
+		return
+	end
+	local ok, why = OpenCraftRecipe(sk, sp)
+	if not ok then
+		if why == "not_learned" then
+			Print(("「%s」还没学会（或没学这个专业），制作面板里选不到"):format(r.name or "?"))
+		elseif why == "open_failed" or why == "no_api" or why == "no_recipe" then
+			Print(("打开制作面板失败：「%s」"):format(r.name or "?"))
+		end
+	end
+end
+
+ns.pickSelection = ns.pickSelection or { craft = nil, vendor = nil }
+
+function ns.ClearPickSelection(mode)
+	local sel = ns.pickSelection
+	if not sel then return end
+	if mode == "craft" or mode == "vendor" then sel[mode] = nil else sel.craft, sel.vendor = nil, nil end
+	local w = ns.window
+	if not w then return end
+	for _, row in ipairs(w.rows or {}) do
+		if row.selected then
+			row.selected = false
+			if row.selBg then row.selBg:Hide() end
+		end
+	end
+	w.pickSelectedEval = nil
+	if ns.UpdatePickActionBar then ns.UpdatePickActionBar() end
+end
+
+function ns.UpdatePickActionBar()
+	local w = ns.window
+	if not w or not w.pickActionBar then return end
+	local mode = (ns.mode == "craft" or ns.mode == "vendor") and ns.mode or nil
+	local sel = ns.pickSelection
+	local eval = w.pickSelectedEval
+	local active = mode and sel and sel[mode] and eval and PickKey(mode, eval) == sel[mode]
+	if not active then
+		if w.pickSearchButton and w.pickSearchButton.Disable then w.pickSearchButton:Disable() end
+		if w.pickRecipeButton and w.pickRecipeButton.Disable then w.pickRecipeButton:Disable() end
+		if w.pickSelectionLabel then w.pickSelectionLabel:SetText("") end
+		w.pickSelectionFullName = nil
+		if w.pickActionBar.labelHit then w.pickActionBar.labelHit:Hide() end
+		w.pickActionBar:Hide()
+		return
+	end
+	local craft = mode == "craft"
+	local name = PickName(mode, eval) or "?"
+	local labelWidth = craft and 96 or 146
+	local searchX = craft and 106 or 152
+	w.pickSelectionLabel:SetWidth(labelWidth)
+	FitText(w.pickSelectionLabel, "已选：" .. name, labelWidth)
+	w.pickSelectionLabel:Show()
+	w.pickSelectionFullName = name
+	if w.pickActionBar.labelHit then
+		w.pickActionBar.labelHit:ClearAllPoints()
+		w.pickActionBar.labelHit:SetPoint("TOPLEFT", w.pickActionBar, "TOPLEFT", 2, -1)
+		w.pickActionBar.labelHit:SetSize(labelWidth, 20)
+		w.pickActionBar.labelHit:Show()
+	end
+	w.pickSearchButton:ClearAllPoints()
+	w.pickSearchButton:SetPoint("TOPLEFT", w.pickActionBar, "TOPLEFT", searchX, -1)
+	w.pickSearchButton:Show()
+	if w.pickSearchButton.Enable then w.pickSearchButton:Enable() end
+	if craft then
+		w.pickRecipeButton:ClearAllPoints()
+		w.pickRecipeButton:SetPoint("TOPLEFT", w.pickActionBar, "TOPLEFT", 198, -1)
+		w.pickRecipeButton:Show()
+		if w.pickRecipeButton.Enable then w.pickRecipeButton:Enable() end
+	else
+		w.pickRecipeButton:Hide()
+		if w.pickRecipeButton.Disable then w.pickRecipeButton:Disable() end
+	end
+	w.pickActionBar:Show()
+end
+
+local function SelectPickRow(row)
+	local w = ns.window
+	if not w or not row or not row.eval or not row.pickKey then return end
+	local mode = row.vendor and "vendor" or "craft"
+	if ns.mode ~= mode then return end
+	ns.pickSelection = ns.pickSelection or {}
+	if ns.pickSelection[mode] == row.pickKey then
+		ns.ClearPickSelection(mode)
+		return
+	end
+	for _, other in ipairs(w.rows or {}) do
+		local selected = other == row
+		other.selected = selected
+		if other.selBg then if selected then other.selBg:Show() else other.selBg:Hide() end end
+	end
+	ns.pickSelection[mode] = row.pickKey
+	w.pickSelectedEval = row.eval
+	GameTooltip:Hide()
+	if ns.HideRowCard then ns.HideRowCard() end
+	ns.UpdatePickActionBar()
+end
+
 function ns.SetMode(mode)
 	mode = MODE_ALIAS[mode] or mode
 	ns.mode = MODE_VALID[mode] and mode or "today"
@@ -3446,6 +3860,8 @@ function ns.SetMode(mode)
 	local w = ns.window
 	if not w then return end
 	if ns.HideRowCard then ns.HideRowCard() end
+	if ns.ClearPickSelection then ns.ClearPickSelection() end
+	if ns.SetPageSummary then ns.SetPageSummary(nil) end
 	local craft = ns.mode == "craft"
 	local vendor = ns.mode == "vendor"
 	for modeName, b in pairs(w.modeButtons or {}) do
@@ -3457,9 +3873,6 @@ function ns.SetMode(mode)
 	end
 	for _, h in pairs(w.headers or {}) do
 		if craft then h:Show() else h:Hide() end
-	end
-	if w.srcHeader then
-		if craft then w.srcHeader:Show() else w.srcHeader:Hide() end
 	end
 	for _, item in ipairs(w.vendorControls or {}) do
 		if vendor then item:Show() else item:Hide() end
@@ -3476,7 +3889,7 @@ function ns.SetMode(mode)
 	for _, row in ipairs(w.rows or {}) do
 		for key, fs in pairs(row.fs or {}) do
 			fs:ClearAllPoints()
-			if craft then
+			if craft and CRAFT_FIELD[key] then
 				fs:SetPoint("LEFT", row, "LEFT", COL[key] - 8, 0)
 				fs:SetWidth(COL_W[key] or 60)
 				fs:Show()
@@ -3486,6 +3899,7 @@ function ns.SetMode(mode)
 		end
 		if not (craft or vendor) then row:Hide() end
 		if row.consBar and not craft then row.consBar:Hide() end
+		if row.selBg and not (craft or vendor) then row.selBg:Hide() end
 	end
 	if ns.ApplyInventoryMode then ns.ApplyInventoryMode(w, ns.mode == "inventory") end
 	if ns.ApplyBusinessMode then ns.ApplyBusinessMode(w, ns.mode == "business") end
@@ -3494,13 +3908,28 @@ function ns.SetMode(mode)
 	for _, item in ipairs({ w.prev, w.next, w.pageText, w.note }) do
 		if item then if paged then item:Show() else item:Hide() end end
 	end
-	if w.craftSummary then if craft then w.craftSummary:Show() else w.craftSummary:Hide() end end
-	if w.sub then if craft then w.sub:Hide() else w.sub:Show() end end
+	if w.sub then w.sub:Show() end
+	if ns.UpdatePickActionBar then ns.UpdatePickActionBar() end
 	if ns.RenderAHSelector then ns.RenderAHSelector() end
 	if w:IsShown() then ns.Render() end
 end
 
-local WINDOW_VER = "0.23.0"
+function ns.SetPageSummary(text, tip)
+	local w = ns.window
+	if not w or not w.pageSummary then return end
+	w.pageSummaryTip = tip
+	if text and text ~= "" then
+		FitText(w.pageSummary, text, 540)
+		w.pageSummary:Show()
+		if w.pageSummaryHit then w.pageSummaryHit:Show() end
+	else
+		w.pageSummary:SetText("")
+		w.pageSummary:Hide()
+		if w.pageSummaryHit then w.pageSummaryHit:Hide() end
+	end
+end
+
+local WINDOW_VER = "0.24.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -3556,24 +3985,48 @@ local function MakeWindow()
 		end)
 	end
 
+	-- 0.24.0 统一页眉：短功能副标题（左 270）+ 紧凑 AH 异常提示（中 160）+ 页面摘要（右 540）。
 	local sub = w.sub or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
 	sub:ClearAllPoints()
-	sub:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -40)
-	sub:SetPoint("TOPRIGHT", w, "TOPRIGHT", -14, -40)
+	sub:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -25)
 	sub:SetJustifyH("LEFT")
-	sub:SetWidth(982)
+	sub:SetWidth(270)
 	sub:SetTextColor(0.78, 0.78, 0.78)
 	sub:SetText("")
 	w.sub = sub
-	local craftSummary = w.craftSummary or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-	craftSummary:ClearAllPoints()
-	craftSummary:SetPoint("TOPLEFT", w, "TOPLEFT", 14, -40)
-	craftSummary:SetWidth(982)
-	craftSummary:SetJustifyH("LEFT")
-	craftSummary:SetTextColor(0.78, 0.78, 0.78)
-	craftSummary:SetText("")
-	craftSummary:Hide()
-	w.craftSummary = craftSummary
+	local ahHint = w.ahHint or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+	ahHint:ClearAllPoints()
+	ahHint:SetPoint("TOPLEFT", w, "TOPLEFT", 290, -25)
+	ahHint:SetWidth(160)
+	ahHint:SetJustifyH("RIGHT")
+	ahHint:SetTextColor(1, 0.75, 0.3)
+	ahHint:SetText("")
+	ahHint:Hide()
+	w.ahHint = ahHint
+	local pageSummary = w.pageSummary or w:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+	pageSummary:ClearAllPoints()
+	pageSummary:SetPoint("TOPRIGHT", w, "TOPRIGHT", -14, -25)
+	pageSummary:SetWidth(540)
+	pageSummary:SetJustifyH("RIGHT")
+	pageSummary:SetTextColor(0.78, 0.78, 0.78)
+	pageSummary:SetText("")
+	pageSummary:Hide()
+	w.pageSummary = pageSummary
+	w.craftSummary = pageSummary
+	local summaryHit = CreateFrame("Button", nil, w)
+	summaryHit:SetSize(540, 18)
+	summaryHit:SetPoint("TOPRIGHT", w, "TOPRIGHT", -14, -25)
+	summaryHit:Hide()
+	summaryHit:SetScript("OnEnter", function(self)
+		local tip = w.pageSummaryTip
+		if not tip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:AddLine(tip.title or "页面摘要", 1, 0.82, 0.25)
+		for _, line in ipairs(tip.lines or {}) do GameTooltip:AddLine(line, 0.85, 0.85, 0.85, true) end
+		GameTooltip:Show()
+	end)
+	summaryHit:SetScript("OnLeave", function() GameTooltip:Hide() end)
+	w.pageSummaryHit = summaryHit
 	w.modeButtons = {}
 	-- 六阶段与标题、AH 选择器各占固定区间；阶段点击只切界面。
 	for _, spec in ipairs({ { "today", "今日经营", 214, 70 }, { "pick", "选品", 290, 58 },
@@ -3604,6 +4057,7 @@ local function MakeWindow()
 				local row = math.floor((i - 1) / 7)
 				b:SetPoint("TOPLEFT", w.tabBar, "TOPLEFT", col * 76, -row * 26)
 				b:SetScript("OnClick", function()
+					if ns.ClearPickSelection then ns.ClearPickSelection("craft") end
 					ns.view.prof = p.sk
 					ns.view.page = 1
 					ns.Render()
@@ -3626,6 +4080,7 @@ local function MakeWindow()
 		cb:SetSize(20, 20)
 		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -56)
 		cb:SetScript("OnClick", function(self)
+			if ns.ClearPickSelection then ns.ClearPickSelection("craft") end
 			ns.view.onlyProfit = self:GetChecked() == true
 			ns.view.page = 1
 			ns.Render()
@@ -3644,6 +4099,7 @@ local function MakeWindow()
 		cb:SetSize(20, 20)
 		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -124, -56)
 		cb:SetScript("OnClick", function(self)
+			if ns.ClearPickSelection then ns.ClearPickSelection("craft") end
 			ns.view.onlyActive = self:GetChecked() == true
 			ns.view.page = 1
 			ns.Render()
@@ -3662,6 +4118,7 @@ local function MakeWindow()
 		cb:SetSize(20, 20)
 		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -226, -56)
 		cb:SetScript("OnClick", function(self)
+			if ns.ClearPickSelection then ns.ClearPickSelection("craft") end
 			ns.view.onlyMine = self:GetChecked() == true
 			ns.view.page = 1
 			ns.Render()
@@ -3680,6 +4137,7 @@ local function MakeWindow()
 		cb:SetSize(20, 20)
 		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -24, -82)
 		cb:SetScript("OnClick", function(self)
+			if ns.ClearPickSelection then ns.ClearPickSelection("craft") end
 			ns.view.onlyTrial = self:GetChecked() == true
 			ns.view.page = 1
 			ns.Render()
@@ -3727,6 +4185,7 @@ local function MakeWindow()
 				return
 			end
 			cache.vendorEval = nil
+			if ns.ClearPickSelection then ns.ClearPickSelection("vendor") end
 			ns.Render()
 		end)
 		w.vendorSettings[key] = box
@@ -3748,6 +4207,7 @@ local function MakeWindow()
 		cb:SetSize(20, 20)
 		cb:SetPoint("TOPLEFT", w, "TOPLEFT", x, -82)
 		cb:SetScript("OnClick", function(self)
+			if ns.ClearPickSelection then ns.ClearPickSelection("vendor") end
 			ns.vendorView[key] = self:GetChecked() == true
 			ns.vendorView.page = 1
 			ns.Render()
@@ -3760,11 +4220,11 @@ local function MakeWindow()
 		w.vendorControls[#w.vendorControls + 1] = cb
 	end
 	w.vendorHeaders = {}
-	for _, spec in ipairs({ { "name", "物品(估/实·限)", 14, 142, 0 },
-		{ "cost", "折后/原价", 166, 120, 0 }, { "price", "最低/贴边", 296, 120, 0 },
-		{ "profit", "单件净利", 426, 64, 0 }, { "roi", "ROI", 494, 52, 0 },
-		{ "padding", "保本/安全垫%", 556, 120, 0 }, { "units", "保守日销/在售", 686, 120, 0 },
-		{ "consDaily", "保守日利", 816, 108, 0 }, { "batch", "批量风险", 934, 68, 0 } }) do
+	for _, spec in ipairs({ { "name", "物品(估/实·限)", 14, 112, 0 },
+		{ "cost", "折后/原价", 134, 120, 0 }, { "price", "最低/贴边", 262, 120, 0 },
+		{ "profit", "单件净利", 390, 64, 0 }, { "roi", "ROI", 458, 52, 0 },
+		{ "padding", "保本/安全垫%", 518, 160, 0 }, { "units", "保守日销/在售", 686, 120, 0 },
+		{ "consDaily", "保守日利", 814, 108, 0 }, { "batch", "批量风险", 930, 68, 0 } }) do
 		local key, text, x, width = spec[1], spec[2], spec[3], spec[4]
 		local h = CreateFrame("Button", nil, w)
 		h:SetSize(width, 18)
@@ -3774,6 +4234,7 @@ local function MakeWindow()
 		FitText(h.fs, text, width)
 		if key ~= "batch" then
 			h:SetScript("OnClick", function()
+				if ns.ClearPickSelection then ns.ClearPickSelection("vendor") end
 				if ns.vendorView.sort == key then ns.vendorView.desc = not ns.vendorView.desc
 				else ns.vendorView.sort, ns.vendorView.desc = key, key ~= "name" end
 				ns.vendorView.page = 1
@@ -3783,9 +4244,9 @@ local function MakeWindow()
 		w.vendorHeaders[key] = h
 	end
 
-	-- 表头（可点击排序）
+	-- 表头（8 个决策列，可点击排序；趋势/价源/公式进悬停卡）
 	w.headers = w.headers or {}
-	for _, key in ipairs({ "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "consDaily" }) do
+	for _, key in ipairs(CRAFT_FIELDS) do
 		local h = w.headers[key]
 		if not h then
 			h = CreateFrame("Button", nil, w)
@@ -3796,6 +4257,7 @@ local function MakeWindow()
 			h.fs = fs
 			h.fs:SetText(SORT_LABELS[key])
 			h:SetScript("OnClick", function()
+				if ns.ClearPickSelection then ns.ClearPickSelection("craft") end
 				local view = ns.view
 				if view.sort == key then
 					view.desc = not view.desc
@@ -3811,17 +4273,12 @@ local function MakeWindow()
 			w.headers[key] = h
 		end
 	end
-	if not w.srcHeader then
-		local fs = w:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		fs:SetPoint("TOPLEFT", w, "TOPLEFT", COL.src, HEADER_Y)
-		fs:SetText("价源")
-		fs:SetTextColor(0.85, 0.85, 0.85)
-		w.srcHeader = fs
-	end
+	-- 旧版价源表头不再显示（vendor 使用自己的 vendorHeaders）。
+	if w.srcHeader and w.srcHeader.Hide then w.srcHeader:Hide() end
 
-	-- 数据行
+	-- 数据行（trend 仅作为商人套利单元格复用，不在制造表显示）
 	w.rows = w.rows or {}
-	local fieldOf = { "name", "cost", "price", "profit", "roi", "qty", "trend", "active", "consDaily", "src" }
+	local fieldOf = { "name", "cost", "price", "profit", "roi", "qty", "active", "consDaily", "trend" }
 	for i = 1, ROWS_PER_PAGE do
 		local row = w.rows[i]
 		if not row then
@@ -3832,6 +4289,10 @@ local function MakeWindow()
 			row.bg:SetAllPoints()
 			row.bg:SetColorTexture(1, 1, 1, 0.08)
 			row.bg:Hide()
+			row.selBg = row.selBg or row:CreateTexture(nil, "BACKGROUND", nil, 1)
+			row.selBg:SetAllPoints()
+			row.selBg:SetColorTexture(0.25, 0.42, 0.65, 0.30)
+			row.selBg:Hide()
 			row.fs = {}
 			for _, key in ipairs(fieldOf) do
 				local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -3843,6 +4304,13 @@ local function MakeWindow()
 				if self.eval then
 					self.bg:Show()
 					ns.ShowRowTooltip(self, self.eval, ns._pm)
+					if self.nameTruncated and self.nameFull and self.nameFull ~= "" then
+						local quality = self.eval.r and self.eval.r.q or self.eval.q or 1
+						local qr, qg, qb = QualityColor(quality)
+						GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+						GameTooltip:AddLine(self.nameFull, qr, qg, qb, true)
+						GameTooltip:Show()
+					end
 				end
 			end)
 			row:SetScript("OnLeave", function(self)
@@ -3852,16 +4320,82 @@ local function MakeWindow()
 			end)
 			w.rows[i] = row
 		end
-		-- 点击条目：拍卖行搜索产物 + 打开制作面板选中配方（0.9.2；旧行也补上脚本）
+		-- 0.24.0：行点击只选中/高亮并显示选中行操作条，不触发搜索或制作面板。
 		row.consBar = row.consBar or row:CreateTexture(nil, "BACKGROUND")
 		row.consBar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", COL.consDaily - 8, 0)
-		row.consBar:SetSize(0, 2)
+		row.consBar:SetSize(0, 1)
 		row.consBar:SetColorTexture(0.098, 0.620, 0.439, 1)
 		row.consBar:Hide()
 		row:SetScript("OnClick", function(self)
-			if ns.mode == "vendor" then ns.ClickVendorRow(self, self.eval)
-			elseif self.eval then ns.ClickRow(self, self.eval) end
+			if self.eval and self.pickKey then SelectPickRow(self) end
 		end)
+	end
+
+	-- 选中行操作条（选品两子页共用；无选中行隐藏且按钮禁用；受保护调用只在按钮 OnClick）
+	if not w.pickActionBar then
+		local bar = CreateFrame("Frame", nil, w)
+		bar:SetPoint("TOPLEFT", w, "TOPLEFT", 552, -82)
+		bar:SetSize(270, 22)
+		bar.bg = bar:CreateTexture(nil, "BACKGROUND")
+		bar.bg:SetAllPoints()
+		bar.bg:SetColorTexture(0.10, 0.13, 0.18, 0.90)
+		local label = bar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		label:SetPoint("LEFT", bar, "LEFT", 4, 0)
+		label:SetWidth(146)
+		label:SetJustifyH("LEFT")
+		label:SetWordWrap(false)
+		label:SetTextColor(0.92, 0.94, 0.96)
+		bar.label = label
+		local labelHit = CreateFrame("Button", nil, bar)
+		labelHit:SetPoint("TOPLEFT", bar, "TOPLEFT", 2, -1)
+		labelHit:SetSize(146, 20)
+		labelHit:SetScript("OnEnter", function(self)
+			local text = ns.window and ns.window.pickSelectionFullName
+			if not text then return end
+			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+			GameTooltip:AddLine(text, 0.92, 0.94, 0.96, true)
+			GameTooltip:Show()
+		end)
+		labelHit:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		labelHit:Hide()
+		bar.labelHit = labelHit
+		local search = CreateFrame("Button", nil, bar, "UIPanelButtonTemplate")
+		search:SetSize(88, 20)
+		search:SetPoint("TOPLEFT", bar, "TOPLEFT", 106, -1)
+		search:SetText("拍卖行搜索")
+		if search.Disable then search:Disable() end
+		search:SetScript("OnClick", function()
+			SearchPickSelection(ns.mode)
+		end)
+		search:SetScript("OnEnter", function(self)
+			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+			GameTooltip:AddLine("在已打开的拍卖行搜索选中物品", 0.85, 0.85, 0.85, true)
+			GameTooltip:AddLine("未打开拍卖行时只提示，不自动打开；不打开制作面板。", 0.7, 0.7, 0.7, true)
+			GameTooltip:Show()
+		end)
+		search:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		bar.search = search
+		local recipe = CreateFrame("Button", nil, bar, "UIPanelButtonTemplate")
+		recipe:SetSize(62, 20)
+		recipe:SetPoint("TOPLEFT", bar, "TOPLEFT", 198, -1)
+		recipe:SetText("看配方")
+		if recipe.Disable then recipe:Disable() end
+		recipe:SetScript("OnClick", function()
+			OpenPickRecipeSelection()
+		end)
+		recipe:SetScript("OnEnter", function(self)
+			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+			GameTooltip:AddLine("打开制作面板并选中选中行配方", 0.85, 0.85, 0.85, true)
+			GameTooltip:AddLine("已学配方才会打开；未学/缺配方 ID 只提示。", 0.7, 0.7, 0.7, true)
+			GameTooltip:Show()
+		end)
+		recipe:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		bar.recipe = recipe
+		bar:Hide()
+		w.pickActionBar = bar
+		w.pickSelectionLabel = label
+		w.pickSearchButton = search
+		w.pickRecipeButton = recipe
 	end
 
 	-- 翻页
@@ -3875,6 +4409,7 @@ local function MakeWindow()
 				or (ns.mode == "inventory" and ns.inventoryView)
 				or (ns.mode == "business" and ns.businessView) or ns.view
 			if view.page > 1 then
+				if ns.ClearPickSelection then ns.ClearPickSelection(ns.mode) end
 				view.page = view.page - 1
 				ns.Render()
 			end
@@ -3891,6 +4426,7 @@ local function MakeWindow()
 				or (ns.mode == "inventory" and ns.inventoryView)
 				or (ns.mode == "business" and ns.businessView) or ns.view
 			if view.page < (view.pages or 1) then
+				if ns.ClearPickSelection then ns.ClearPickSelection(ns.mode) end
 				view.page = view.page + 1
 				ns.Render()
 			end
@@ -3939,6 +4475,22 @@ function ns.RenderAHSelector()
 			if ah == selected then fs:SetTextColor(1, 0.82, 0) else fs:SetTextColor(1, 1, 1) end
 		end
 	end
+	if w.ahHint then
+		local info = ns.auctionHouse or ns.DetectAuctionHouse()
+		local hint = ""
+		if info and info.source == "fallback" then
+			hint = info.ah and ("⚠位置未知·回退" .. AH_LABEL[info.ah]) or "⚠位置未知·无阵营"
+		elseif not info or info.source == "unknown" or not info.ah then
+			hint = "⚠拍卖行未识别"
+		end
+		if hint ~= "" then
+			FitText(w.ahHint, hint, 160)
+			w.ahHint:Show()
+		else
+			w.ahHint:SetText("")
+			w.ahHint:Hide()
+		end
+	end
 end
 
 function ns.RenderHeaders()
@@ -3985,26 +4537,54 @@ function VendorMoney(v)
 end
 
 local function FillVendorRow(row, e)
-	local function put(col, text, color)
+	local function put(col, text, color, compact, ultra)
 		local fs = row.fs[VENDOR_FIELDS[col]]
 		color = color or GREY
 		fs:ClearAllPoints()
 		fs:SetPoint("LEFT", row, "LEFT", VENDOR_COL[col] - 8, 0)
 		fs:SetWidth(VENDOR_W[col])
-		FitText(fs, text, VENDOR_W[col])
+		if col == "name" then
+			FitText(fs, text, VENDOR_W[col])
+		else
+			FitCellText(fs, VENDOR_W[col], text, compact, ultra)
+		end
 		fs:SetTextColor(color[1], color[2], color[3])
 		fs:Show()
 	end
+	local function pair(a, b, prefix)
+		local p = prefix or ""
+		return VendorMoney(a) .. "/" .. p .. VendorMoney(b),
+			TightMoney(a) .. "/" .. p .. TightMoney(b),
+			TightMoney(a, true) .. "/" .. p .. TightMoney(b, true)
+	end
 	local cr, cg, cb = QualityColor(e.q or 1)
 	local stockMark = e.source ~= "measured" and "估算·未测" or (e.limited and "实测·限量" or "实测·不限量")
-	put("name", ("%s(%d) %s"):format(e.name, e.stack, stockMark), { cr, cg, cb })
-	put("cost", VendorMoney(e.cost) .. "/原" .. VendorMoney(e.original))
-	put("price", e.price > 0 and (VendorMoney(e.price) .. "/" .. VendorMoney(e.edge)) or "—/—", GREY)
+	row.nameFull = e.name or ""
+	local fullNameText = ("%s(%d) %s"):format(e.name, e.stack, stockMark)
+	put("name", fullNameText, { cr, cg, cb })
+	row.nameTruncated = row.fs.name.GetText(row.fs.name) ~= fullNameText
+	local cf, cc, cu = pair(e.cost, e.original, "原")
+	put("cost", cf, nil, cc, cu)
+	if e.price > 0 then
+		local pf, pc, pu = pair(e.price, e.edge)
+		put("price", pf, GREY, pc, pu)
+	else
+		put("price", "—/—", GREY)
+	end
 	local profitCol = e.profit and e.profit > 0 and GREEN or RED
-	put("profit", VendorMoney(e.profit) .. "/" .. (e.roi and ("%.1f%%"):format(e.roi) or "—"), profitCol)
-	local padText = e.padding ~= nil and ((e.padding >= 0 and "+" or "") .. VendorMoney(e.padding)) or "—"
-	put("padding", VendorMoney(e.breakEven) .. "/" .. padText
-		.. (e.paddingPct and ("(%.1f%%)"):format(e.paddingPct) or ""), profitCol)
+	local roiFull = e.roi and ("%.1f%%"):format(e.roi) or "—"
+	local roiTight = e.roi and (math.abs(e.roi) >= 1e4 and ("%.1f万%%"):format(e.roi / 1e4) or roiFull) or "—"
+	put("profit", VendorMoney(e.profit) .. "/" .. roiFull, profitCol,
+		TightMoney(e.profit) .. "/" .. roiTight, TightMoney(e.profit, true) .. "/" .. roiTight)
+	local padSign = e.padding ~= nil and (e.padding >= 0 and "+" or "") or ""
+	local padFull = e.padding ~= nil and (padSign .. VendorMoney(e.padding)) or "—"
+	local padCompact = e.padding ~= nil and (padSign .. TightMoney(e.padding)) or "—"
+	local padBare = e.padding ~= nil and (padSign .. TightMoney(e.padding, true)) or "—"
+	local pctFull = e.paddingPct and ("(%.1f%%)"):format(e.paddingPct) or ""
+	local pctTight = e.paddingPct and ("(" .. TightPct(e.paddingPct) .. ")") or ""
+	put("padding", VendorMoney(e.breakEven) .. "/" .. padFull .. pctFull, profitCol,
+		TightMoney(e.breakEven) .. "/" .. padCompact .. pctFull,
+		TightMoney(e.breakEven, true) .. "/" .. padBare .. pctTight)
 	put("units", (e.units and ShortQty(e.units) or "—") .. "/" .. ShortQty(e.qty))
 	put("consDaily", e.daily and ShortMoney(e.daily) or "—", e.daily and GREEN or GREY)
 	local riskCol, riskName = RED, "红"
@@ -4023,9 +4603,21 @@ local function RenderVendor(w)
 	for key, cb in pairs(w.vendorFilters) do cb:SetChecked(ns.vendorView[key] == true) end
 	local eval = ns.GetVendorEval(pm, settings, ah)
 	local sum = eval.summary
-	FitText(w.sub, (IdentityText() .. " · 可做 %d/%d · 保守日利 %s · 首批占用 %s · 可信容量 %s · 日操作 %.1f组 · 距1000G %s")
-		:format(sum.doable, sum.total, ShortMoney(sum.daily), ShortMoney(sum.occupied),
-			ShortMoney(sum.capacity), sum.dailyGroups, ShortMoney(sum.gap)), 770)
+	FitText(w.sub, "选品 · 商人套利", 270)
+	if ns.SetPageSummary then
+		ns.SetPageSummary(("可做 %d/%d · 保守日利 %s · 首批占用 %s"):format(
+				sum.doable, sum.total, ShortMoney(sum.daily), ShortMoney(sum.occupied)), {
+			title = "商人套利摘要",
+			lines = {
+				("可信容量 %s · 日操作 %.1f组 · 距1000G %s"):format(
+					ShortMoney(sum.capacity), sum.dailyGroups or 0, ShortMoney(sum.gap)),
+				("实测 %d/%d · 首批仅验证成交，不自动购买；选中行后点「拍卖行搜索」。"):format(
+					sum.measured or 0, sum.total),
+				"首批只验证成交，不是满仓、复利或承诺收益；押金/上架费/撤单损耗未计。",
+				IdentityText(),
+			},
+		})
+	end
 	for key, h in pairs(w.vendorHeaders) do
 		if h.fs then
 			if ns.vendorView.sort == key then h.fs:SetTextColor(1, 0.82, 0) else h.fs:SetTextColor(0.80, 0.80, 0.80) end
@@ -4036,10 +4628,15 @@ local function RenderVendor(w)
 	view.pages = math.max(1, math.ceil(#rows / ROWS_PER_PAGE))
 	view.page = math.max(1, math.min(view.pages, view.page or 1))
 	local first = (view.page - 1) * ROWS_PER_PAGE
+	local selKey = ns.pickSelection and ns.pickSelection.vendor
+	local visible = {}
+	local selectedEval = nil
 	for i = 1, ROWS_PER_PAGE do
 		local row = w.rows[i]
 		local e = rows[first + i]
-		row.eval, row.vendor = e, true
+		row.eval, row.vendor = e, e and true or nil
+		row.pickKey = e and PickKey("vendor", e) or nil
+		row.selected = false
 		row:Show()
 		for _, fs in pairs(row.fs) do
 			fs:Hide()
@@ -4047,14 +4644,28 @@ local function RenderVendor(w)
 		end
 		if row.consBar then row.consBar:Hide() end
 		if not e then
-			row.eval, row.vendor = nil, nil
+			row.eval, row.vendor, row.pickKey = nil, nil, nil
+			if row.selBg then row.selBg:Hide() end
 			row:Hide()
 		else
 			FillVendorRow(row, e)
+			if selKey and row.pickKey == selKey then
+				row.selected = true
+				selectedEval = e
+				if row.selBg then row.selBg:Show() else row.selBg = nil end
+			elseif row.selBg then row.selBg:Hide() end
+			visible[row.pickKey] = true
 		end
 	end
+	if selKey and not visible[selKey] then
+		ns.pickSelection.vendor = nil
+		w.pickSelectedEval = nil
+	elseif selectedEval then
+		w.pickSelectedEval = selectedEval
+	end
+	if ns.UpdatePickActionBar then ns.UpdatePickActionBar() end
 	local source = sum.measured > 0 and ("实测 %d/%d"):format(sum.measured, sum.total) or "种子待实测"
-	FitText(w.note, ("商人 %d 种（%s）· 首批仅验证成交，不自动购买；点击已在AH打开的行可搜索"):format(sum.total, source), 990)
+	FitText(w.note, ("商人 %d 种（%s）· 首批仅验证成交，不自动购买；选中行后点「拍卖行搜索」"):format(sum.total, source), 990)
 	w.pageText:SetText(("第 %d / %d 页 · 显示 %d 种"):format(view.page, view.pages, #rows))
 end
 
@@ -4065,7 +4676,6 @@ function ns.Render(force)
 	local reports = {}
 	if ns.HideRowCard then ns.HideRowCard() end
 	if ns.RenderAHSelector then ns.RenderAHSelector() end
-	if ns.RenderWorkflowStatus then ns.RenderWorkflowStatus(w, reports) end
 	if ns.mode == "today" or ns.mode == "produce" or ns.mode == "review" then
 		if ns.RenderWorkflow then ns.RenderWorkflow(w, reports) end
 		return
@@ -4073,6 +4683,7 @@ function ns.Render(force)
 	local d = EnsureData()
 	if not d then
 		w.sub:SetText("没有数据：在电脑上运行 skills/wuxian-craft/build_craft.py 生成 WuxianCraft_Data.lua 后重载")
+		if ns.SetPageSummary then ns.SetPageSummary(nil) end
 		return
 	end
 	if ns.mode == "inventory" then
@@ -4101,6 +4712,7 @@ function ns.Render(force)
 	local rows, all = Filtered(ev)
 	local view = ns.view
 	local now = time()
+	if view.sort == "trend" or view.sort == "src" then view.sort, view.desc = "profit", true end
 
 	local profName = tostring(view.prof or "")
 	for _, p in ipairs(cache.profs or {}) do
@@ -4119,18 +4731,31 @@ function ns.Render(force)
 	local srcInfo = #parts > 0 and table.concat(parts, " · ") or ("咕咕 " .. tostring(pm.observed or "未抓"))
 	local histN = SyncCount(GetDB(), pm.ah)
 	local craftSummary = ns.Dashboard and ns.Dashboard.CraftSummary and ns.Dashboard.CraftSummary(all) or { maxDaily = 0 }
-	local bestText = ""
+	local bestText, summaryText = "", "暂无盈利配方"
 	if craftSummary.profitBest then
 		local best = craftSummary.profitBest
 		bestText = ("最赚 %s · 单件利 %s · 保守日利 %s · 利润率 %s · 可试 %s件 ｜ ")
 			:format(best.r and best.r.name or "—", MoneyStr(best.profit),
 				best.consDaily and ShortMoney(best.consDaily) or "—",
 				ShortPct(best.roi), tostring(best.trialItems or "—"))
+		summaryText = ("最赚 %s · 保守日利 %s · 可试 %s件"):format(
+			best.r and best.r.name or "—", best.consDaily and ShortMoney(best.consDaily) or "—",
+			tostring(best.trialItems or "—"))
 	end
 	local craftMeta = (IdentityText() .. " · %s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
 		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total)
-	FitText(w.sub, craftMeta, 770)
-	if w.craftSummary then FitText(w.craftSummary, bestText .. craftMeta, 982) end
+	FitText(w.sub, "选品 · 制造配方 · " .. profName, 270)
+	if ns.SetPageSummary then
+		ns.SetPageSummary(summaryText, {
+			title = "选品摘要",
+			lines = {
+				bestText .. craftMeta,
+				"当前表 8 列：物品|成本|售价|利润|利润率|在售|活跃|保守日利；趋势/价源/公式/原料见悬停卡。",
+				"点击行只选中并高亮，再用操作条「拍卖行搜索」或「看配方」；不自动搜索/打开制作面板。",
+				("保守日利为可信估算；可试单最多%d件。"):format(TRIAL_MAX),
+			},
+		})
+	end
 
 	for _, t in ipairs(w.tabs) do
 		local f = t and t:GetFontString()
@@ -4149,26 +4774,31 @@ function ns.Render(force)
 	view.pages = pages
 
 	local first = (view.page - 1) * ROWS_PER_PAGE
+	local selKey = ns.pickSelection and ns.pickSelection.craft
+	local visible = {}
+	local selectedEval = nil
 	for i = 1, ROWS_PER_PAGE do
 		local row = w.rows[i]
 		local e = rows[first + i]
 		row.eval, row.vendor = e, nil
+		row.pickKey = e and PickKey("craft", e) or nil
+		row.selected = false
 		local fs = row.fs
-		if not fs.src then
-			fs.src = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-			fs.src:SetPoint("LEFT", row, "LEFT", COL.src - 8, 0)
-			fs.src:SetWidth(60)
-		end
 		if not e then
 			row:Hide()
 			if row.consBar then row.consBar:Hide() end
+			if row.selBg then row.selBg:Hide() end
 			for _, cell in pairs(fs) do cell:SetText("") end
 		else
 			row:Show()
-			for _, cell in pairs(fs) do cell:Show() end
+			for key, cell in pairs(fs) do
+				if CRAFT_FIELD[key] then cell:Show() else cell:Hide() end
+			end
 			local r = e.r
 			local cr, cg, cb = QualityColor(r.q or 1)
-			fs.name:SetText(FitText(fs.name, r.name or "", COL.cost - COL.name - 6))
+			local fullName = r.name or ""
+			local shownName = FitText(fs.name, fullName, COL_W.name)
+			row.nameFull, row.nameTruncated = fullName, shownName ~= fullName
 			fs.name:SetTextColor(cr, cg, cb)
 			if e.bad then
 				fs.cost:SetText("?"); fs.cost:SetTextColor(0.85, 0.85, 0.85)
@@ -4177,21 +4807,20 @@ function ns.Render(force)
 				fs.roi:SetText("?"); fs.roi:SetTextColor(RED[1], RED[2], RED[3])
 				fs.qty:SetText("?"); fs.qty:SetTextColor(0.85, 0.85, 0.85)
 			else
-				fs.cost:SetText(MoneyStr(e.cost))
+				FitCellText(fs.cost, COL_W.cost, MoneyStr(e.cost), TightMoney(e.cost))
 				fs.cost:SetTextColor(0.85, 0.85, 0.85)
-				fs.price:SetText(MoneyStr(e.price))
+				FitCellText(fs.price, COL_W.price, MoneyStr(e.price), TightMoney(e.price))
 				fs.price:SetTextColor(1, 1, 1)
 				local pr = e.profit or 0
 				local pc = pr > 0 and GREEN or RED
-				fs.profit:SetText(MoneyStr(pr))
+				FitCellText(fs.profit, COL_W.profit, MoneyStr(pr), TightMoney(pr))
 				fs.profit:SetTextColor(pc[1], pc[2], pc[3])
-				fs.roi:SetText(ShortPct(e.roi or 0))
+				local roiText = ShortPct(e.roi or 0)
+				FitCellText(fs.roi, COL_W.roi, roiText, roiText)
 				fs.roi:SetTextColor(pc[1], pc[2], pc[3])
-				fs.qty:SetText(tostring(e.qty or 0))
+				FitCellText(fs.qty, COL_W.qty, tostring(e.qty or 0), TightQty(e.qty or 0))
 				fs.qty:SetTextColor(0.85, 0.85, 0.85)
 			end
-			fs.trend:SetText(TrendCellText(e.tr))
-			fs.trend:SetTextColor(1, 1, 1)
 			if e.active and e.active > 0 then
 				local atxt = "成" .. ShortQty(e.active)
 				if e.actDays then atxt = atxt .. " 库" .. DaysStr(e.actDays) end
@@ -4214,12 +4843,14 @@ function ns.Render(force)
 			else
 				consTxt, consCol = ConservativeCellText(nil, e.trial), e.lowConfidence and RED or GREY
 			end
-			fs.consDaily:SetText(FitText(fs.consDaily, consTxt, COL.src - COL.consDaily - 10))
+			fs.consDaily:SetText(consTxt)
 			fs.consDaily:SetTextColor(consCol[1], consCol[2], consCol[3])
-			local sl, sc = RowSource(e, now)
-			local scol = SRC_COLOR[sc] or GREY
-			fs.src:SetText(sl)
-			fs.src:SetTextColor(scol[1], scol[2], scol[3])
+			visible[row.pickKey] = true
+			if selKey and row.pickKey == selKey then
+				row.selected = true
+				selectedEval = e
+				if row.selBg then row.selBg:Show() end
+			elseif row.selBg then row.selBg:Hide() end
 		end
 		if row.consBar then
 			local ratio = e and (craftSummary.maxDaily or 0) > 0 and (tonumber(e.consDaily) or 0) / craftSummary.maxDaily or 0
@@ -4228,10 +4859,17 @@ function ns.Render(force)
 		end
 		if row.bg then row.bg:Hide() end
 	end
+	if selKey and not visible[selKey] then
+		ns.pickSelection.craft = nil
+		w.pickSelectedEval = nil
+	elseif selectedEval then
+		w.pickSelectedEval = selectedEval
+	end
+	if ns.UpdatePickActionBar then ns.UpdatePickActionBar() end
 
 	w.pageText:SetText(("第 %d / %d 页"):format(view.page, pages))
-	w.note:SetText(("排序：%s %s · 显示 %d / %d 条 · 保守日利只给可信估算 · 可试单最多%d件 · 悬停看公式 · 点条目=拍卖行搜索+制作面板"):format(
-		SORT_LABELS[view.sort] or tostring(view.sort), SortDirText(view.sort, view.desc), #rows, total, TRIAL_MAX))
+	FitText(w.note, ("排序：%s %s · 显示 %d / %d 条 · 保守日利只给可信估算 · 可试单最多%d件 · 悬停看公式/趋势/价源 · 选中行后用操作条"):format(
+		SORT_LABELS[view.sort] or tostring(view.sort), SortDirText(view.sort, view.desc), #rows, total, TRIAL_MAX), 990)
 	ns.RenderHeaders()
 end
 
@@ -4245,6 +4883,7 @@ local function ToggleWindow(show)
 	else
 		GameTooltip:Hide()
 		if ns.HideRowCard then ns.HideRowCard() end
+		if ns.ClearPickSelection then ns.ClearPickSelection() end
 		if ns.CloseInventoryTransient then ns.CloseInventoryTransient() end
 		w:Hide()
 	end

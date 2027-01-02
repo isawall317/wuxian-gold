@@ -1,12 +1,16 @@
--- 无限千金（WuxianCraft）0.23.0：生产页图表化历次记录与共享经营驾驶舱
+-- 无限千金（WuxianCraft）0.24.0：统一窗口壳、生产/复盘分页与经营驾驶舱
 -- 自动销售同步只写销售/库存流水；流程页仍只读取现有经营/库存报告，不生成生产计划，不触发交易或制作。
 local addonName, ns = ...
-local UI_VER = "0.23.0"
+local UI_VER = "0.24.0"
 local TARGET_COPPER = 10000000
 local STAGE = {
 	today = { "todayFrame", "今日经营 · 从现有账目看下一步" },
-	produce = { "produceFrame", "生产 · 仅展示已归档的真实制作批次" },
-	review = { "reviewFrame", "复盘 · 今日 / 7日 / 累计 / SKU / 库龄周转" },
+	produce = { "produceFrame", "生产 · 已归档制作批次" },
+	review = { "reviewFrame", "复盘 · 经营 / 生产" },
+}
+local REVIEW_TABS = {
+	{ "business", "经营", 616 },
+	{ "production", "生产", 704 },
 }
 
 local function Fit(fs, text, width)
@@ -67,9 +71,31 @@ ns.DashboardUI = DashboardUI
 local function ShortMoney(value)
 	value = tonumber(value) or 0
 	local gold = value / 10000
+	if math.abs(gold) >= 1e8 then return ("%.1f亿金"):format(gold / 1e8) end
 	if math.abs(gold) >= 10000 then return ("%.1f万金"):format(gold / 10000) end
 	if math.abs(gold) >= 100 then return ("%d金"):format(math.floor(gold + 0.5)) end
 	return Money(value)
+end
+
+local function ShortMoneyBare(value)
+	value = tonumber(value) or 0
+	local sign = value < 0 and "-" or ""
+	local gold = math.abs(value) / 10000
+	if gold >= 1e8 then return ("%s%.1f亿"):format(sign, gold / 1e8) end
+	if gold >= 1e4 then return ("%s%.1f万"):format(sign, gold / 1e4) end
+	if gold >= 100 then return ("%s%d金"):format(sign, math.floor(gold + 0.5)) end
+	if gold >= 1 then return ("%s%.1f金"):format(sign, gold) end
+	return Money(value)
+end
+
+local function FitChartText(fs, full, compact, width)
+	full = tostring(full or "")
+	compact = tostring(compact or full)
+	fs:SetText(full)
+	local function widthOf() return fs.GetStringWidth and fs:GetStringWidth(fs) or 0 end
+	if width and width > 0 and widthOf() > width then fs:SetText(compact) end
+	if width and width > 0 and widthOf() > width then Fit(fs, fs:GetText(fs), width) end
+	return fs
 end
 
 local function ChartLabel(parent, text, x, y, width, color)
@@ -487,7 +513,7 @@ function DashboardUI.DailyCostBars(parent, x, y, width, height)
 					math.max(1, slot - 6), maximum > 0 and value / maximum * plotHeight or 0)
 				row.value:Show(); row.date:Show()
 				row.value:ClearAllPoints(); row.value:SetPoint("TOPLEFT", self, "TOPLEFT", x0, -31); row.value:SetWidth(slot - 4)
-				Fit(row.value, ShortMoney(value), slot - 4)
+				FitChartText(row.value, ShortMoney(value), ShortMoneyBare(value), slot - 4)
 				row.date:ClearAllPoints(); row.date:SetPoint("TOPLEFT", self, "TOPLEFT", x0, -dateY); row.date:SetWidth(slot - 4)
 				Fit(row.date, day.label or "—", slot - 4)
 				row.hit:ClearAllPoints(); row.hit:SetPoint("TOPLEFT", self, "TOPLEFT", x0, -plotTop)
@@ -498,8 +524,13 @@ function DashboardUI.DailyCostBars(parent, x, y, width, height)
 				row.bar:Hide(); row.value:Hide(); row.date:Hide(); row.hit:Hide()
 			end
 		end
-		Fit(self.subtitle, ("合计%s · 日均%s · 最高%s · 完整%d/未完整%d")
-			:format(Money(model.knownCost), Money(model.average), Money(model.highest), model.complete or 0, model.incomplete or 0), width)
+		local subFull = ("合计%s · 日均%s · 最高%s · 完整%d/未完整%d")
+			:format(ShortMoney(model.knownCost), ShortMoney(model.average), ShortMoney(model.highest),
+				model.complete or 0, model.incomplete or 0)
+		local subCompact = ("合计%s · 日均%s · 最高%s · 完整%d/未完整%d")
+			:format(ShortMoneyBare(model.knownCost), ShortMoneyBare(model.average), ShortMoneyBare(model.highest),
+				model.complete or 0, model.incomplete or 0)
+		FitChartText(self.subtitle, subFull, subCompact, width)
 		if count == 0 then self.empty:Show() else self.empty:Hide() end
 	end
 	chart:Render({})
@@ -540,7 +571,8 @@ function DashboardUI.CostMixBars(parent, x, y, width, height)
 				Fit(slot.label, row.name or ("#" .. tostring(row.itemID or "")), labelWidth)
 				slot.label:ClearAllPoints(); slot.label:SetPoint("TOPLEFT", self, "TOPLEFT", 0, -rowY); slot.label:SetWidth(labelWidth)
 				PlaceTexture(slot.bar, self, labelWidth + 8, rowY + 3, maximum > 0 and value / maximum * barWidth or 0, 7)
-				Fit(slot.value, ("%s · %s"):format(Money(value), Percent(row.sharePct)), valueWidth)
+				FitChartText(slot.value, ("%s · %s"):format(ShortMoney(value), Percent(row.sharePct)),
+					("%s · %s"):format(ShortMoneyBare(value), Percent(row.sharePct)), valueWidth)
 				slot.value:ClearAllPoints(); slot.value:SetPoint("TOPLEFT", self, "TOPLEFT", width - valueWidth, -rowY); slot.value:SetWidth(valueWidth)
 				slot.hit:ClearAllPoints(); slot.hit:SetPoint("TOPLEFT", self, "TOPLEFT", 0, -rowY)
 				slot.hit:SetSize(width, pitch); slot.hit:Show()
@@ -550,8 +582,11 @@ function DashboardUI.CostMixBars(parent, x, y, width, height)
 				slot.label:Hide(); slot.bar:Hide(); slot.value:Hide(); slot.hit:Hide()
 			end
 		end
-		Fit(self.subtitle, ("近7日已知原料成本 %s · 完整 %d 笔 · 缺成本 %d 笔")
-			:format(Money(model.knownCost), model.completeCount or 0, model.incompleteCount or 0), width)
+		local mixSubFull = ("近7日已知原料成本 %s · 完整 %d 笔 · 缺成本 %d 笔")
+			:format(ShortMoney(model.knownCost), model.completeCount or 0, model.incompleteCount or 0)
+		local mixSubCompact = ("近7日已知原料成本 %s · 完整 %d 笔 · 缺成本 %d 笔")
+			:format(ShortMoneyBare(model.knownCost), model.completeCount or 0, model.incompleteCount or 0)
+		FitChartText(self.subtitle, mixSubFull, mixSubCompact, width)
 		if #rows == 0 then self.empty:Show() else self.empty:Hide() end
 	end
 	chart:Render({})
@@ -635,7 +670,7 @@ local PRODUCTION_COL = {
 	remaining = { key = "remaining", title = "剩余/产出", x = 867, w = 103, sortable = true },
 }
 local PRODUCTION_COLUMNS = { "time", "name", "quantity", "unitCost", "totalCost", "status", "remaining" }
-local PRODUCTION_ROWS = 7
+local PRODUCTION_ROWS = 12
 
 local function ProductionButton(f, text, x, y, width, onClick)
 	local button = Button(f, text, x, y, width, onClick)
@@ -644,7 +679,11 @@ local function ProductionButton(f, text, x, y, width, onClick)
 end
 
 local function SetProductionEnabled(button, enabled)
-	if enabled then button:Enable() else button:Disable() end
+	if enabled then
+		if button.Enable then button:Enable() else button._enabled = true end
+	else
+		if button.Disable then button:Disable() else button._enabled = false end
+	end
 	local fs = button:GetFontString()
 	if fs then
 		if enabled then fs:SetTextColor(1, 1, 1) else fs:SetTextColor(0.42, 0.42, 0.42) end
@@ -655,21 +694,13 @@ local function MakeProduce()
 	local f = Page("produceFrame")
 	local state = type(ns.productionView) == "table" and ns.productionView or { filter = "all", sort = "time", desc = true, page = 1 }
 	ns.productionView = state
-	f.conclusion = DashboardUI.Conclusion(f, 16, -56, 850)
-	f.title = f.conclusion.title
-	f.pickButton = ProductionButton(f, "去选品", 876, -58, 114, function() ns.SetMode("craft") end)
-	f.kpis = {}
-	for index = 1, 4 do f.kpis[index] = DashboardUI.Metric(f, 16 + (index - 1) * 246, -96, 230, 58) end
-	f.daily = DashboardUI.DailyCostBars(f, 16, -162, 470, 122)
-	f.mix = DashboardUI.CostMixBars(f, 502, -162, 492, 122)
-
 	f.chips = {}
 	for _, spec in ipairs({
 		{ "all", "全部", 16, 104 }, { "recent", "近7日", 126, 112 },
 		{ "incomplete", "未完整", 244, 120 }, { "instock", "在库", 370, 104 },
 	}) do
 		local key, title, x, width = spec[1], spec[2], spec[3], spec[4]
-		local chip = ProductionButton(f, title, x, -286, width, function()
+		local chip = ProductionButton(f, title, x, -44, width, function()
 			ns.productionView.filter, ns.productionView.page = key, 1
 			if ns.HideRowCard then ns.HideRowCard() end
 			ns.Render()
@@ -677,19 +708,20 @@ local function MakeProduce()
 		chip.title, chip.fitWidth = title, width - 10
 		f.chips[key] = chip
 	end
-	f.sortReset = ProductionButton(f, "回到最新", 486, -286, 92, function()
+	f.sortReset = ProductionButton(f, "回到最新", 486, -44, 92, function()
 		ns.productionView.sort, ns.productionView.desc, ns.productionView.page = "time", true, 1
 		if ns.HideRowCard then ns.HideRowCard() end
 		ns.Render()
 	end)
-	f.prev = ProductionButton(f, "‹ 上一页", 744, -286, 80, function()
+	f.pickButton = ProductionButton(f, "去选品", 590, -44, 100, function() ns.SetMode("craft") end)
+	f.prev = ProductionButton(f, "‹ 上一页", 744, -44, 80, function()
 		ns.productionView.page = math.max(1, (tonumber(ns.productionView.page) or 1) - 1)
 		if ns.HideRowCard then ns.HideRowCard() end
 		ns.Render()
 	end)
-	f.pageText = Label(f, nil, "1/1", 830, -289, 70, { 0.92, 0.94, 0.96 })
+	f.pageText = Label(f, nil, "1/1", 830, -47, 70, { 0.92, 0.94, 0.96 })
 	f.pageText:SetJustifyH("CENTER")
-	f.next = ProductionButton(f, "下一页 ›", 906, -286, 84, function()
+	f.next = ProductionButton(f, "下一页 ›", 906, -44, 84, function()
 		ns.productionView.page = (tonumber(ns.productionView.page) or 1) + 1
 		if ns.HideRowCard then ns.HideRowCard() end
 		ns.Render()
@@ -700,7 +732,7 @@ local function MakeProduce()
 		local spec = PRODUCTION_COL[key]
 		local header = CreateFrame("Button", nil, f)
 		header:SetSize(spec.w, 18)
-		header:SetPoint("TOPLEFT", f, "TOPLEFT", 16 + spec.x, -306)
+		header:SetPoint("TOPLEFT", f, "TOPLEFT", 16 + spec.x, -68)
 		header.spec = spec
 		header.fs = header:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		header.fs:SetPoint("LEFT", header, "LEFT", 0, 0)
@@ -722,8 +754,8 @@ local function MakeProduce()
 	f.rows = {}
 	for index = 1, PRODUCTION_ROWS do
 		local row = CreateFrame("Button", nil, f)
-		row:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -326 - (index - 1) * 18)
-		row:SetSize(970, 18)
+		row:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -90 - (index - 1) * 28)
+		row:SetSize(970, 24)
 		row.bg = row:CreateTexture(nil, "BACKGROUND")
 		row.bg:SetAllPoints(); row.bg:SetColorTexture(1, 1, 1, 0.08); row.bg:Hide()
 		row.fs = {}
@@ -749,7 +781,7 @@ local function MakeProduce()
 		row:Hide()
 		f.rows[index] = row
 	end
-	f.empty = Label(f, "empty", "暂无制作记录 · 首次制作完成后自动归档", 24, -352, 940, CHART.warning)
+	f.empty = Label(f, "empty", "暂无制作记录 · 首次制作完成后自动归档", 24, -94, 940, CHART.warning)
 	f.empty:Hide()
 	f.note = Label(f, "note", "只读归档 · 制作完成自动入账；成本按消耗批次FIFO；未完整不计单件趋势/不按0；在库仅剩余批次；仅当前角色；0.15.0前无记录。", 20, -462, 970)
 	f.status = Label(f, "status", "—", 20, -480, 970)
@@ -773,6 +805,17 @@ local function MakeReview()
 	f.quality = Label(f, "quality", "数据质量 · —", 20, -430, 970, { 1, 0.75, 0.3 })
 	f.note = Label(f, "note", "SKU / 库龄/周转只读；实现利润=净回款-已匹配FIFO成本；未知成本不按0；押金/上架费未计；TSM 手续费与 AH 为推导值。", 20, -452, 970)
 	f.status = Label(f, "status", "近7自然日与滚动7日分开；周转至少需要跨3个自然日样本；未知字段显示 —。", 20, -474, 970)
+
+	local panel = CreateFrame("Frame", nil, f)
+	panel:SetAllPoints(f)
+	panel.dashboard = true
+	panel:Hide()
+	f.productionPanel = panel
+	f.productionSummary = Label(panel, "productionSummary", "—", 20, -56, 970, { 0.92, 0.88, 0.72 })
+	f.productionDaily = DashboardUI.DailyCostBars(panel, 16, -84, 470, 160)
+	f.productionMix = DashboardUI.CostMixBars(panel, 502, -84, 492, 160)
+	f.productionNote = Label(panel, "productionNote", "只读归档 · 制作完成自动入账；成本按消耗批次FIFO；未完整不计单件趋势/不按0；在库仅剩余批次；仅当前角色；0.15.0前无记录。", 20, -452, 970)
+	f.productionStatus = Label(panel, "productionStatus", "—", 20, -474, 970)
 	return f
 end
 
@@ -787,24 +830,78 @@ local function MakePickTabs(w)
 	end
 end
 
+local function MakeReviewTabs(w)
+	w.reviewTabs = {}
+	for _, spec in ipairs(REVIEW_TABS) do
+		local key, text, x = spec[1], spec[2], spec[3]
+		local b = Button(w, text, x, -4, 82, function() ns.SetReviewTab(key) end)
+		b:SetSize(82, 20)
+		w.reviewTabs[key] = b
+	end
+end
+
 function ns.MakeWorkflowUI(w)
 	if not w or w._workflowVer == UI_VER then return end
 	if w.todayFrame and w.todayFrame.Hide then w.todayFrame:Hide() end
 	if w.produceFrame and w.produceFrame.Hide then w.produceFrame:Hide() end
 	if w.reviewFrame and w.reviewFrame.Hide then w.reviewFrame:Hide() end
-	-- 热加载重建时隐藏旧版状态条与选品子签，避免新版窗口留下重复控件。
+	-- 热加载重建时隐藏旧版状态条与子签，避免新版窗口留下重复控件。
 	if w.workflowStatus and w.workflowStatus.Hide then w.workflowStatus:Hide() end
-	if type(w.pickTabs) == "table" then
-		for _, button in pairs(w.pickTabs) do
-			if button and button.Hide then button:Hide() end
+	for _, key in ipairs({ "pickTabs", "reviewTabs" }) do
+		if type(w[key]) == "table" then
+			for _, button in pairs(w[key]) do
+				if button and button.Hide then button:Hide() end
+			end
 		end
 	end
 	w._workflowVer = UI_VER
-	w.workflowStatus = Label(w, nil, "—", 14, -25, 982, { 0.92, 0.88, 0.72 })
 	MakeToday()
 	MakeProduce()
 	MakeReview()
 	MakePickTabs(w)
+	MakeReviewTabs(w)
+end
+
+local function ReviewTabValue()
+	return ns.reviewTab == "production" and "production" or "business"
+end
+
+function ns.SetReviewTab(tab)
+	local normalized = tab == "production" and "production" or "business"
+	if ns.reviewTab == normalized then return end
+	ns.reviewTab = normalized
+	if ns.HideRowCard then ns.HideRowCard() end
+	if ns.window and ns.window.IsShown and ns.window:IsShown() and ns.mode == "review" then ns.Render() end
+end
+
+local function ToggleReviewPanel(f, production)
+	if production then
+		f.conclusion:Hide()
+		for _, kpi in ipairs(f.kpis) do kpi:Hide() end
+		f.daily:Hide()
+		f.composition:Hide()
+		f.coverage:Hide()
+		for _, label in ipairs(f.summaries) do label:Hide() end
+		f.ranking:Hide()
+		f.age:Hide()
+		f.quality:Hide()
+		f.note:Hide()
+		f.status:Hide()
+		f.productionPanel:Show()
+	else
+		f.conclusion:Show()
+		for _, kpi in ipairs(f.kpis) do kpi:Show() end
+		f.daily:Show()
+		f.composition:Show()
+		f.coverage:Show()
+		for _, label in ipairs(f.summaries) do label:Show() end
+		f.ranking:Show()
+		f.age:Show()
+		f.quality:Show()
+		f.note:Show()
+		f.status:Show()
+		f.productionPanel:Hide()
+	end
 end
 
 function ns.ApplyWorkflowMode(w, mode)
@@ -814,11 +911,20 @@ function ns.ApplyWorkflowMode(w, mode)
 		if mode == key then frame:Show() else frame:Hide() end
 	end
 	local picking = mode == "craft" or mode == "vendor"
-	for key, button in pairs(w.pickTabs) do
+	for key, button in pairs(w.pickTabs or {}) do
 		if picking then button:Show() else button:Hide() end
 		local fs = button:GetFontString()
 		if fs then
 			if key == mode then fs:SetTextColor(1, 0.82, 0) else fs:SetTextColor(1, 1, 1) end
+		end
+	end
+	local reviewing = mode == "review"
+	local active = ReviewTabValue()
+	for key, button in pairs(w.reviewTabs or {}) do
+		if reviewing then button:Show() else button:Hide() end
+		local fs = button:GetFontString()
+		if fs then
+			if key == active then fs:SetTextColor(1, 0.82, 0) else fs:SetTextColor(1, 1, 1) end
 		end
 	end
 end
@@ -835,7 +941,7 @@ local function GetReports(reports)
 	end
 	local inventory = reports and reports.inventory
 	if not inventory then
-		-- 状态栏与库存首屏只需要成本/实盘/批次字段；产业链留到单行悬停按需补齐。
+		-- 今日/复盘经营/库存首屏只需要成本/实盘/批次字段；产业链留到单行悬停按需补齐。
 		inventory = ns.GetInventoryReadOnlyReport and ns.GetInventoryReadOnlyReport({ skipChain = true })
 			or (ns.GetInventoryReport and ns.GetInventoryReport()) or { items = {} }
 		inventory = type(inventory) == "table" and inventory or { items = {} }
@@ -899,7 +1005,7 @@ function Dashboard.CraftSummary(evaluations)
 		if not row.bad and (not out.profitBest or (tonumber(row.profit) or -math.huge) > (tonumber(out.profitBest.profit) or -math.huge)) then
 			out.profitBest = row
 		end
-		if not row.bad and row.consDaily and (not out.dailyBest or row.consDaily > (out.dailyBest.consDaily or -math.huge)) then out.dailyBest = row end
+		if not row.bad and row.consDaily and (not out.dailyBest or row.consDaily > (tonumber(out.dailyBest.consDaily) or -math.huge)) then out.dailyBest = row end
 		out.maxDaily = math.max(out.maxDaily, tonumber(row.consDaily) or 0)
 	end
 	return out
@@ -921,18 +1027,15 @@ local function QualityCount(business, inventory)
 	return count
 end
 
-function ns.RenderWorkflowStatus(w, reports)
+-- 0.24.0：全局双行状态条已移除；保留旧入口为兼容空操作，仅隐藏旧版控件，不再构建报告。
+function ns.RenderWorkflowStatus(w)
 	if not w then return end
 	if w._workflowVer ~= UI_VER then ns.MakeWorkflowUI(w) end
-	local business, inventory = GetReports(reports)
-	local today = business.today or {}
-	local stock = InventorySummary(inventory)
-	local profit = today.costComplete and ("完整利润 " .. Money(today.profit))
-		or ("已知利润 " .. Money(today.knownProfit) .. " · 成本未完整")
-	local occupied = "库存占用 已知" .. Money(stock.knownCost) .. (stock.incomplete and " · 成本未完整" or "")
-	local todos = stock.stockTodos + QualityCount(business, inventory)
-	Fit(w.workflowStatus, ("今日净回款 %s / 目标1000金 ｜ %s ｜ %s ｜ 待办 %d")
-		:format(Money(today.net), profit, occupied, todos), 982)
+	if w.workflowStatus and w.workflowStatus.Hide then w.workflowStatus:Hide() end
+end
+
+local function SetSummary(text, tip)
+	if ns.SetPageSummary then ns.SetPageSummary(text, tip) end
 end
 
 local function RenderToday(f, business, inventory)
@@ -974,26 +1077,50 @@ local function RenderToday(f, business, inventory)
 			or "优先：去复盘检查未知成本、无销售数据或周转样本。"), 970)
 end
 
-local PRODUCTION_KPI_TITLES = { "近7日制作", "近7日已知成本", "单件成本趋势", "在库制作成本" }
 local PRODUCTION_CHIP_KEYS = { "all", "recent", "incomplete", "instock" }
+local PRODUCTION_NOTE = "只读归档 · 制作完成自动入账；成本按消耗批次FIFO；未完整不计单件趋势/不按0；在库仅剩余批次；仅当前角色；0.15.0前无记录。"
 
-local function ProductionCell(fs, text, width, color)
+local function ProductionCell(fs, text, width, color, compact)
+	text = tostring(text or "")
+	fs:SetText(text)
+	if compact and (fs.GetStringWidth and fs:GetStringWidth(fs) or 0) > width then
+		fs:SetText(tostring(compact))
+	end
+	if (fs.GetStringWidth and fs:GetStringWidth(fs) or 0) > width then Fit(fs, fs:GetText(fs), width) end
+	local tone = color or CHART.text
+	fs:SetTextColor(tone[1], tone[2], tone[3])
+	fs:Show()
+end
+
+local function ProductionNameCell(fs, text, width, color)
 	Fit(fs, text, width)
 	local tone = color or CHART.text
 	fs:SetTextColor(tone[1], tone[2], tone[3])
 	fs:Show()
 end
 
+local function CompactCount(n)
+	n = tonumber(n) or 0
+	local sign = n < 0 and "-" or ""
+	local av = math.abs(n)
+	if av >= 1e12 then return ("%s%.0f万亿"):format(sign, av / 1e12) end
+	if av >= 1e8 then return ("%s%.0f亿"):format(sign, av / 1e8) end
+	if av >= 1e4 then return ("%s%.0f万"):format(sign, av / 1e4) end
+	return tostring(n)
+end
+
 local function ProductionUnitText(run)
-	if not run.costComplete then return "—", CHART.warning end
-	local text = Money(run.unitCost)
+	if not run.costComplete then return "—", "—", CHART.warning end
+	local full = Money(run.unitCost)
+	local compact = ShortMoney(run.unitCost)
 	if run.changePct ~= nil then
 		local arrow = run.changeDirection == "down" and "↓" or run.changeDirection == "up" and "↑" or "→"
-		text = text .. " " .. ("%s%.1f%%"):format(arrow, math.abs(run.changePct))
+		local suffix = (" %s%.1f%%"):format(arrow, math.abs(run.changePct))
+		full, compact = full .. suffix, compact .. suffix
 	end
 	local tone = run.changeDirection == "down" and CHART.good
 		or run.changeDirection == "up" and CHART.serious or CHART.text
-	return text, tone
+	return full, compact, tone
 end
 
 local function ProductionStatusText(run)
@@ -1003,23 +1130,39 @@ local function ProductionStatusText(run)
 	return text
 end
 
+local function SummaryMoney(value)
+	if math.abs(tonumber(value) or 0) >= 1e12 then return ShortMoney(value) end
+	return Money(value)
+end
+
+local function ProductionSummaryLine(metric)
+	local incomplete = (metric.recent.incomplete or 0) > 0 or (metric.instock.unknownCount or 0) > 0
+	return ("近7日已知制作成本 %s · 在库制作成本 %s%s"):format(
+		SummaryMoney(metric.recent.knownCost), SummaryMoney(metric.instock.knownCost),
+		incomplete and " · 成本不完整" or "")
+end
+
 local function RenderProduce(f)
 	local report = ns.GetProductionReadOnlyReport and ns.GetProductionReadOnlyReport() or ns.Business.ProductionReport({}, time())
 	local state = type(ns.productionView) == "table" and ns.productionView or { filter = "all", sort = "time", desc = true, page = 1 }
-	local view = ns.Business.ProductionView(report, state)
+	local view = ns.Business.ProductionView(report, { filter = state.filter, sort = state.sort, desc = state.desc,
+		page = state.page, perPage = PRODUCTION_ROWS })
 	state.filter, state.sort, state.desc, state.page = view.filter, view.sort, view.desc, view.page
 	ns.productionView = state
 	if ns.HideRowCard then ns.HideRowCard() end
 
-	f.conclusion:Render(ns.Business.ProductionConclusion(report, report.generatedAt))
 	local metric = ns.Business.ProductionMetric(report)
-	local kpis = ns.Business.ProductionKPIs(report, report.generatedAt)
-	for index = 1, 4 do
-		kpis[index].title = PRODUCTION_KPI_TITLES[index]
-		f.kpis[index]:Render(kpis[index])
-	end
-	f.daily:Render(ns.Business.ProductionDaily(report, report.generatedAt))
-	f.mix:Render(ns.Business.ProductionMix(report, report.generatedAt))
+	SetSummary(ProductionSummaryLine(metric), {
+		title = "生产摘要",
+		lines = {
+			("近7日 %d 次 · 完整 %d / 未完整 %d · 已知成本 %s"):format(
+				metric.recent.count, metric.recent.complete, metric.recent.incomplete, Money(metric.recent.knownCost)),
+			("在库剩余 %d 批 / %d 件 · 已知成本 %s%s"):format(
+				metric.instock.count, metric.instock.quantity, Money(metric.instock.knownCost),
+				(metric.instock.unknownCount or 0) > 0 and (" · 未完整 %d 批"):format(metric.instock.unknownCount) or ""),
+			"只读归档 · 成本按消耗批次FIFO；生产图表与原料 Top5 已移至「复盘 · 生产」。",
+		},
+	})
 
 	for _, key in ipairs(PRODUCTION_CHIP_KEYS) do
 		local chip = f.chips[key]
@@ -1039,16 +1182,21 @@ local function RenderProduce(f)
 		if run then
 			row.productionRun = run.run
 			ProductionCell(row.fs.time, Stamp(run.time), PRODUCTION_COL.time.w)
-			ProductionCell(row.fs.name, run.name, PRODUCTION_COL.name.w, run.quality == 2 and CHART.good or nil)
-			ProductionCell(row.fs.quantity, "×" .. tostring(run.quantity), PRODUCTION_COL.quantity.w)
-			local unitText, unitTone = ProductionUnitText(run)
-			ProductionCell(row.fs.unitCost, unitText, PRODUCTION_COL.unitCost.w, unitTone)
+			ProductionNameCell(row.fs.name, run.name, PRODUCTION_COL.name.w, run.quality == 2 and CHART.good or nil)
+			ProductionCell(row.fs.quantity, "×" .. tostring(run.quantity), PRODUCTION_COL.quantity.w, nil,
+				CompactCount(run.quantity))
+			local unitText, unitCompact, unitTone = ProductionUnitText(run)
+			ProductionCell(row.fs.unitCost, unitText, PRODUCTION_COL.unitCost.w, unitTone, unitCompact)
 			local totalText = run.costComplete and Money(run.knownCost)
 				or ("已知 " .. Money(run.knownCost) .. " · 未完整")
-			ProductionCell(row.fs.totalCost, totalText, PRODUCTION_COL.totalCost.w, run.costComplete and nil or CHART.warning)
+			local totalCompact = run.costComplete and ShortMoney(run.knownCost)
+				or ("已知 " .. ShortMoney(run.knownCost) .. " · 未完整")
+			ProductionCell(row.fs.totalCost, totalText, PRODUCTION_COL.totalCost.w,
+				run.costComplete and nil or CHART.warning, totalCompact)
 			ProductionCell(row.fs.status, ProductionStatusText(run), PRODUCTION_COL.status.w,
 				run.costComplete and CHART.good or CHART.warning)
-			ProductionCell(row.fs.remaining, ("%s/%s"):format(run.remaining, run.quantity), PRODUCTION_COL.remaining.w)
+			ProductionCell(row.fs.remaining, ("%s/%s"):format(run.remaining, run.quantity), PRODUCTION_COL.remaining.w, nil,
+				("%s/%s"):format(CompactCount(run.remaining), CompactCount(run.quantity)))
 			row.bg:Hide(); row:Show()
 		else
 			row.productionRun = nil
@@ -1059,12 +1207,13 @@ local function RenderProduce(f)
 	if view.total == 0 then
 		Fit(f.empty, view.emptyText or "暂无制作记录", 940); f.empty:Show()
 	else f.empty:Hide() end
-	Fit(f.note, "只读归档 · 制作完成自动入账；成本按消耗批次FIFO；未完整不计单件趋势/不按0；在库仅剩余批次；仅当前角色；0.15.0前无记录。", 970)
+	Fit(f.note, PRODUCTION_NOTE, 970)
 	Fit(f.status, ("显示 %d / %d 次 · 近7日 %d 次 · 未完整 %d 次 · 第 %d/%d 页")
 		:format(#view.rows, view.allTotal, metric.recent.count, metric.total.incomplete, view.page, view.pageCount), 970)
 end
 
 local function RenderReview(f, business, inventory)
+	ToggleReviewPanel(f, false)
 	local calendar = ns.Business.CalendarReport(business.sales, business.generatedAt or time(), 7)
 	local composition = ns.Business.ProfitComposition(business.sales)
 	local ranking = ns.Business.SKUProfitRanking(business.skus, 6)
@@ -1130,17 +1279,50 @@ local function RenderReview(f, business, inventory)
 	Fit(f.quality, "数据质量 · " .. (#quality > 0 and table.concat(quality, "；") or "未发现当前报告可识别的数据质量问题"), 970)
 end
 
+local function RenderReviewProduction(f)
+	ToggleReviewPanel(f, true)
+	local report = ns.GetProductionReadOnlyReport and ns.GetProductionReadOnlyReport() or ns.Business.ProductionReport({}, time())
+	local metric = ns.Business.ProductionMetric(report)
+	Fit(f.productionSummary, ProductionSummaryLine(metric), 970)
+	f.productionDaily:Render(ns.Business.ProductionDaily(report, report.generatedAt))
+	f.productionMix:Render(ns.Business.ProductionMix(report, report.generatedAt))
+	Fit(f.productionNote, PRODUCTION_NOTE, 970)
+	Fit(f.productionStatus, ("只读生产报告 · 近7日 %d 次 · 未完整 %d 次 · 在库 %d 批 · 图表与原料 Top5 沿用 0.22.0 归档口径")
+		:format(metric.recent.count, metric.total.incomplete, metric.instock.count), 970)
+end
+
 function ns.RenderWorkflow(w, reports)
 	if not w or w._workflowVer ~= UI_VER then ns.MakeWorkflowUI(w) end
 	local key = ns.mode
 	local config = STAGE[key]
 	if not config then return end
 	local frame = w[config[1]]
-	Fit(w.sub, config[2], 982)
-	local business, inventory = GetReports(reports)
-	if key == "today" then RenderToday(frame, business, inventory)
-	elseif key == "produce" then RenderProduce(frame, business, inventory)
-	elseif key == "review" then RenderReview(frame, business, inventory) end
+	if key == "today" then
+		Fit(w.sub, config[2], 270)
+		SetSummary(nil)
+		local business, inventory = GetReports(reports)
+		RenderToday(frame, business, inventory)
+	elseif key == "produce" then
+		Fit(w.sub, config[2], 270)
+		RenderProduce(frame)
+	elseif key == "review" then
+		local active = ReviewTabValue()
+		for tab, button in pairs(w.reviewTabs or {}) do
+			local fs = button:GetFontString()
+			if fs then
+				if tab == active then fs:SetTextColor(1, 0.82, 0) else fs:SetTextColor(1, 1, 1) end
+			end
+		end
+		SetSummary(nil)
+		if active == "production" then
+			Fit(w.sub, "复盘 · 生产", 270)
+			RenderReviewProduction(frame)
+		else
+			Fit(w.sub, "复盘 · 经营", 270)
+			local business, inventory = GetReports(reports)
+			RenderReview(frame, business, inventory)
+		end
+	end
 end
 
 if ns.window then

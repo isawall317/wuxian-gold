@@ -94,12 +94,19 @@ class WorkflowCockpitTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.command(command)
                 window = self.ns.window
-                controls = [("title", window.title), ("sub", window.sub), ("status", window.workflowStatus)]
+                controls = [("title", window.title), ("sub", window.sub)]
+                if window.pageSummary and window.pageSummary.IsShown(window.pageSummary):
+                    controls.append(("summary", window.pageSummary))
+                if window.ahHint and window.ahHint.IsShown(window.ahHint):
+                    controls.append(("ahHint", window.ahHint))
                 controls += [("stage:" + key, window.modeButtons[key])
                              for key in ("today", "pick", "inventory", "produce", "business", "review")]
                 controls += [("ah:" + key, window.ahButtons[key]) for key in ("horde", "alliance", "neutral")]
                 if self.ns.mode in ("craft", "vendor"):
                     controls += [("pick:" + key, button) for key, button in window.pickTabs.items()]
+                if self.ns.mode == "review":
+                    controls += [("review:" + key, button) for key, button in window.reviewTabs.items()]
+                self.assertIsNone(window.workflowStatus, "0.24.0 removes the global two-line status bar")
                 outer = self.rect(window)
                 self.assertEqual((outer[2] - outer[0], outer[3] - outer[1]), (1010, 546))
                 rectangles = []
@@ -160,7 +167,7 @@ class WorkflowCockpitTests(unittest.TestCase):
         self.assertTrue(window.tabBar.IsShown(window.tabBar))
         self.command("备料")
         self.assertTrue(window.inventoryFrame.IsShown(window.inventoryFrame))
-        self.assertEqual(window.inventoryInputs["watch"]._points[1].y, -110)
+        self.assertEqual(window.inventoryInputs["watch"]._points[1].y, -44)
 
     def test_empty_today_and_production_do_not_invent_counts(self):
         self.command("today")
@@ -204,9 +211,12 @@ class WorkflowCockpitTests(unittest.TestCase):
             with self.subTest(entry=entry):
                 self.command("选品")
                 window = self.ns.window
-                old_status = window.workflowStatus
+                window.workflowStatus = None
+                self.assertIsNone(window.workflowStatus)
+                old_status = self.lua.eval("CreateFrame('Frame', nil, ns.window)")
+                window.workflowStatus = old_status
                 old_tabs = window.pickTabs
-                old_status.Show(old_status)
+                old_status:Show()
                 for button in self.values(old_tabs):
                     button.Show(button)
                 window._workflowVer = "0.18.0"
@@ -219,7 +229,7 @@ class WorkflowCockpitTests(unittest.TestCase):
                 self.assertFalse(old_status.IsShown(old_status))
                 for button in self.values(old_tabs):
                     self.assertFalse(button.IsShown(button))
-                self.assertEqual(window._workflowVer, "0.23.0")
+                self.assertEqual(window._workflowVer, "0.24.0")
 
     def test_status_and_workflow_pages_never_initialize_saved_variables(self):
         for command in ("今日", "生产", "复盘"):
@@ -254,13 +264,9 @@ class WorkflowCockpitTests(unittest.TestCase):
         self.lua.globals().inventoryFixture = inventory
         self.lua.execute("ns.GetBusinessReadOnlyReport = function() return businessFixture end; ns.GetInventoryReadOnlyReport = function() return inventoryFixture end")
         self.command("today")
-        status = self.ns.window.workflowStatus.GetText(self.ns.window.workflowStatus)
-        self.assertIn("今日净回款", status)
-        self.assertIn("目标1000金", status)
-        self.assertIn("已知利润", status)
-        self.assertIn("成本未完整", status)
-        self.assertIn("库存占用 已知", status)
-        self.assertNotIn("利润 0", status)
+        self.assertIsNone(self.ns.window.workflowStatus, "global status bar removed in 0.24.0")
+        self.assertFalse(self.ns.window.pageSummary.IsShown(self.ns.window.pageSummary),
+                         "today keeps its own KPIs and does not add a global two-line status bar")
         self.command("review")
         frame = self.ns.window.reviewFrame
         text = self.text(frame)

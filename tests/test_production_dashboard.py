@@ -588,7 +588,7 @@ class ProductionWorkflowTests(unittest.TestCase):
                 return ("01-%02d"):format(day)
             end
             local lots, entries = {}, {}
-            for index = 1, 9 do
+            for index = 1, 15 do
                 local complete = index ~= 2
                 lots[index] = {id=index,itemID=200,quantity=2,remaining=index==3 and 0 or 1,
                     time=testNow-index*60,source="crafted",unitCost=complete and 100 or nil,
@@ -614,7 +614,7 @@ class ProductionWorkflowTests(unittest.TestCase):
     def test_production_ui_filters_sorts_paginates_and_shows_all_history(self):
         self.command("生产")
         frame = self.ns.window.produceFrame
-        self.assertEqual(len(frame.rows), 7)
+        self.assertEqual(len(frame.rows), 12)
         self.assertEqual(len(list(frame.chips.values())), 4)
         self.assertEqual(frame.pageText.GetText(frame.pageText), "1/2")
         self.assertEqual(frame.rows[1].productionRun["id"], 1)

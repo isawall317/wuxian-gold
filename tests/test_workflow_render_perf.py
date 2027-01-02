@@ -68,33 +68,39 @@ class RenderReportReuseTests(unittest.TestCase):
 
     def test_workflow_render_builds_each_read_only_report_once_and_expires_context(self):
         self.command("今日")
-        for command in ("today", "produce", "review"):
+        expected = {
+            "today": (1, 1),
+            "produce": (0, 0),
+            "review": (1, 1),
+        }
+        for command, (business_count, inventory_count) in expected.items():
             with self.subTest(mode=command):
                 self.command(command)
                 self.reset_calls()
                 self.ns.Render(True)
-                self.assertEqual(self.calls("businessReadOnly"), 1)
-                self.assertEqual(self.calls("inventoryLight"), 1)
+                self.assertEqual(self.calls("businessReadOnly"), business_count)
+                self.assertEqual(self.calls("inventoryLight"), inventory_count)
                 self.assertEqual(self.calls("inventoryReadOnly"), 0)
                 self.assertEqual(self.calls("business"), 0)
                 self.assertEqual(self.calls("inventory"), 0)
-                status = self.ns.window.workflowStatus.GetText(self.ns.window.workflowStatus)
-                self.assertIn("今日净回款", status)
+                self.assertIsNone(self.ns.window.workflowStatus,
+                                  "0.24.0 has no global two-line status bar")
                 self.ns.Render(True)
-                self.assertEqual(self.calls("businessReadOnly"), 2,
+                self.assertEqual(self.calls("businessReadOnly"), business_count * 2,
                                  "a later Render must not reuse a stale cross-event report")
-                self.assertEqual(self.calls("inventoryLight"), 2)
+                self.assertEqual(self.calls("inventoryLight"), inventory_count * 2)
 
     def test_non_inventory_modes_never_build_the_full_chain(self):
         self.command("今日")
-        for command in ("今日", "produce", "review", "销售"):
+        expected = {"今日": 1, "produce": 0, "review": 1, "销售": 0, "选品": 0}
+        for command, inventory_count in expected.items():
             with self.subTest(mode=command):
                 self.command(command)
                 self.reset_calls()
                 self.ns.Render(True)
                 self.assertEqual(self.calls("chain"), 0,
-                                 "非库存页面与状态栏不得触发完整产业链计算")
-                self.assertEqual(self.calls("inventoryLight"), 1)
+                                 "非库存页面不得触发完整产业链计算")
+                self.assertEqual(self.calls("inventoryLight"), inventory_count)
                 self.assertEqual(self.calls("inventoryReadOnly"), 0)
                 self.assertEqual(self.calls("inventory"), 0)
 
@@ -132,26 +138,19 @@ class RenderReportReuseTests(unittest.TestCase):
 
     def test_inventory_and_business_status_reuse_their_page_reports(self):
         cases = (
-            ("备料", "inventory", "inventoryLight"),
-            ("销售", "business", "businessReadOnly"),
+            ("备料", "inventoryLight", 1, "businessReadOnly", 0, "business", 0),
+            ("销售", "inventoryLight", 0, "businessReadOnly", 0, "business", 1),
         )
-        for command, page_key, read_only_key in cases:
+        for command, inv_key, inv_count, biz_ro_key, biz_ro_count, biz_key, biz_count in cases:
             with self.subTest(mode=command):
                 self.command(command)
                 self.reset_calls()
                 self.ns.Render(True)
-                if page_key == "inventory":
-                    self.assertEqual(self.calls("inventory"), 0)
-                    self.assertEqual(self.calls(read_only_key), 1)
-                    self.assertEqual(self.calls("businessReadOnly"), 1)
-                    self.assertEqual(self.calls("business"), 0)
-                    self.assertEqual(self.calls("chain"), 0)
-                else:
-                    self.assertEqual(self.calls(page_key), 1)
-                    self.assertEqual(self.calls(read_only_key), 0)
-                    self.assertEqual(self.calls("inventoryLight"), 1)
-                    self.assertEqual(self.calls("inventory"), 0)
-                    self.assertEqual(self.calls("businessReadOnly"), 0)
+                self.assertEqual(self.calls("inventory"), 0)
+                self.assertEqual(self.calls(inv_key), inv_count)
+                self.assertEqual(self.calls(biz_ro_key), biz_ro_count)
+                self.assertEqual(self.calls(biz_key), biz_count)
+                self.assertEqual(self.calls("chain"), 0)
 
     def test_set_mode_performs_one_report_round(self):
         self.command("今日")
@@ -163,6 +162,13 @@ class RenderReportReuseTests(unittest.TestCase):
         self.assertEqual(self.calls("business"), 0)
         self.assertEqual(self.calls("inventory"), 0)
         self.assertEqual(self.calls("chain"), 0)
+        self.ns.SetReviewTab("production")
+        self.reset_calls()
+        self.ns.Render(True)
+        self.assertEqual(self.calls("businessReadOnly"), 0,
+                         "复盘·生产子页只读取生产归档，不额外构建经营/库存报告")
+        self.assertEqual(self.calls("inventoryLight"), 0)
+        self.ns.SetReviewTab("business")
     def test_main_hot_reload_rebuilds_a_0_18_0_window_and_reports_once(self):
         self.command("今日")
         old_window = self.ns.window
@@ -172,7 +178,7 @@ class RenderReportReuseTests(unittest.TestCase):
             self.lua.execute(handle.read(), "WuxianCraft", self.ns)
         self.assertFalse(self.lua.eval("rawequalRef(...)", old_window, self.ns.window))
         self.assertFalse(old_window.IsShown(old_window))
-        self.assertEqual(self.ns.window._craftVer, "0.23.0")
+        self.assertEqual(self.ns.window._craftVer, "0.24.0")
         self.reset_calls()
         self.ns.Render(True)
         self.assertEqual(self.calls("businessReadOnly"), 1)
