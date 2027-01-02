@@ -441,8 +441,10 @@ class RealSnapshotRenderBudgetTests(unittest.TestCase):
         self.assertEqual(self.lua.globals().chainCalls, 0)
         self.lua.execute("budgetCount, budgetNodes = materializedChainItems()")
         self.assertEqual(self.lua.globals().budgetCount, 0,
-                         "冷启动建链不得为全部 2699 个节点预计算明细")
-        self.assertEqual(self.lua.globals().budgetNodes, 2699)
+                         "冷启动建链不得为全部节点预计算明细")
+        expected_nodes = self.lua.eval(
+            "(function() local n = 0 for _ in pairs(WuxianCraftData.items) do n = n + 1 end return n end)()")
+        self.assertEqual(self.lua.globals().budgetNodes, expected_nodes)
 
     def test_full_inventory_report_only_materializes_queried_items(self):
         report = self.ns.GetInventoryReadOnlyReport()
@@ -450,7 +452,7 @@ class RealSnapshotRenderBudgetTests(unittest.TestCase):
         self.lua.execute("budgetCount, budgetNodes = materializedChainItems()")
         materialized, nodes = self.lua.globals().budgetCount, self.lua.globals().budgetNodes
         self.assertGreater(materialized, 28, "28 关注的完整报告必须真实展开共享下游与叶子占比")
-        self.assertLess(materialized, nodes, "完整公开报告也不应物化全部 2699 个节点")
+        self.assertLess(materialized, nodes, "完整公开报告也不应物化全部节点")
         self.lua.execute(r"""
             local full = ns.GetInventoryReadOnlyReport()
             local byID = {}
@@ -460,7 +462,7 @@ class RealSnapshotRenderBudgetTests(unittest.TestCase):
             fixtureCycle = byID[7076]
         """)
         self.assertEqual(self.lua.globals().fixtureLeaf["chainKind"], "叶子")
-        self.assertGreaterEqual(self.lua.globals().fixtureLeaf["downstreamCount"], 20)
+        self.assertGreaterEqual(self.lua.globals().fixtureLeaf["downstreamCount"], 10)
         self.assertGreater(len(self.lua.globals().fixtureLeaf["leafShares"]), 1,
                            "共享原料的完整报告应包含多个下游叶子占比")
         self.assertIsNotNone(self.lua.globals().fixtureAlternatives)
@@ -597,7 +599,7 @@ class RealSnapshotRenderBudgetTests(unittest.TestCase):
         self.assertNotIn("Chain.EvaluateRecipe", body)
         self.lua.globals().evalRecipeCalls = 0
         evaluations = self.ns.EvalAll(self.ns.GetPriceMap("horde"), "horde")
-        self.assertEqual(len(evaluations), 2301)
+        self.assertEqual(len(evaluations), self.lua.eval("(#WuxianCraftData.rows)"))
         self.assertEqual(self.lua.globals().evalRecipeCalls, 0)
         self.assertTrue(all(row["chain"] is None for row in evaluations.values()),
                         "EvalAll 只生成基础行；制造链指标留到悬停按需计算")

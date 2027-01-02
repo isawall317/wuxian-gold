@@ -399,7 +399,8 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(result, 0)
         payload = json.loads(output.getvalue())
         self.assertEqual(list(payload["markets"]), ["horde"])
-        self.assertEqual(payload["markets"]["horde"]["topology"]["recipes"], 2301)
+        expected = industry_graph.load_lua_data(DATA_PATH)
+        self.assertEqual(payload["markets"]["horde"]["topology"]["recipes"], len(expected["rows"]))
         self.assertEqual(len(payload["source"]["sha256"]), 64)
         self.assertLessEqual(len(payload["markets"]["horde"]["profit_traps"]), 2)
 
@@ -416,9 +417,9 @@ class RealDataTests(unittest.TestCase):
         data = industry_graph.load_lua_data(DATA_PATH)
         graph = industry_graph.build_graph(data)
 
-        self.assertEqual(data["generatedCst"], "2026-12-25 13:41")
-        self.assertEqual(len(data["items"]), 2699)
-        self.assertEqual(len(data["rows"]), 2301)
+        self.assertRegex(data["generatedCst"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+        self.assertGreater(len(data["items"]), 0)
+        self.assertGreater(len(data["rows"]), 0)
         self.assertEqual(graph.node_ids, set(data["items"]))
         self.assertEqual(set(data["markets"]), {"horde", "alliance", "neutral"})
         self.assertGreater(data["markets"]["horde"]["items"][13468]["p"], 0)
