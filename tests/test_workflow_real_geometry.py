@@ -317,17 +317,21 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
     def assert_inventory_table_cells(self, frame, outer):
         rectangles = []
         for row in self.values(frame.rows):
-            for key, text in row.fs.items():
-                if not self.effectively_visible(text):
-                    continue
-                rect = self.rect(text)
-                self.assertGreaterEqual(rect[0], outer[0] - .01, "inventory cell left")
-                self.assertGreaterEqual(rect[1], outer[1] - .01, "inventory cell top")
-                self.assertLessEqual(rect[2], outer[2] + .01, "inventory cell right")
-                self.assertLessEqual(rect[3], outer[3] + .01, "inventory cell bottom")
-                self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) + .01,
-                                     "inventory %s cell: %s" % (key, text.GetText(text)))
-                rectangles.append((key, rect))
+            collections = [row.fs]
+            if row.sub is not None:
+                collections.append(row.sub)
+            for collection in collections:
+                for key, text in collection.items():
+                    if not self.effectively_visible(text):
+                        continue
+                    rect = self.rect(text)
+                    self.assertGreaterEqual(rect[0], outer[0] - .01, "inventory cell left")
+                    self.assertGreaterEqual(rect[1], outer[1] - .01, "inventory cell top")
+                    self.assertLessEqual(rect[2], outer[2] + .01, "inventory cell right")
+                    self.assertLessEqual(rect[3], outer[3] + .01, "inventory cell bottom")
+                    self.assertLessEqual(float(text.GetStringWidth(text)), float(text._w) + .01,
+                                         "inventory %s cell: %s" % (key, text.GetText(text)))
+                    rectangles.append((key, rect))
         for header in self.values(frame.headers):
             if not self.effectively_visible(header):
                 continue
@@ -393,13 +397,16 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                     self.assertEqual(window.inventoryInputs["ah"]._points[1].x, 74)
                     self.assertEqual(window.inventoryInputs["ah"]._w, 206)
                     self.assertEqual(window.inventoryCursorButton._w, 184)
-                    self.assertEqual(len(frame.rows), 12)
+                    self.assertEqual(len(frame.rows), 10)
                     self.assertFalse(frame.inventoryDrawer.IsShown(frame.inventoryDrawer))
                     widths = {text.GetText(text): text._w for text in self.values(self.lua.globals().uiFontStrings)
                               if self.same(text._parent, frame)}
                     self.assertEqual(widths["添加原料"], 64)
-                    self.assertEqual(frame.kpis[2].title.GetText(frame.kpis[2].title), "保守估值/浮盈")
-                    self.assertEqual(frame.kpis[2].title._w, 220)
+                    self.assertEqual(frame.kpis[1].title.GetText(frame.kpis[1].title), "库存数量")
+                    self.assertEqual(frame.kpis[2].title.GetText(frame.kpis[2].title), "库存占用")
+                    self.assertEqual(frame.kpis[3].title.GetText(frame.kpis[3].title), "可买")
+                    self.assertEqual(frame.kpis[4].title.GetText(frame.kpis[4].title), "待核对")
+                    self.assertEqual(frame.kpis[2].title._w, 74)
                     self.assert_inventory_table_cells(frame, outer)
                 elif mode == "vendor":
                     self.assertEqual(window.vendorHeaders["batch"]._w, 68)
@@ -427,8 +434,10 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         frame = self.ns.window.inventoryFrame
         self.assertTrue(self.ns.OpenInventoryDrawer("purchase"))
         self.assertTrue(frame.compact)
-        for key in ("price", "craft", "holding"):
+        for key in ("target", "price"):
             self.assertFalse(frame.headers[key].IsShown(frame.headers[key]))
+        for key in ("name", "qty", "cost"):
+            self.assertTrue(frame.headers[key].IsShown(frame.headers[key]))
 
         for overlay in ("drawer", "menu"):
             with self.subTest(overlay=overlay):
@@ -500,17 +509,235 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
     def test_inventory_sort_headers_fit_arrows_with_real_font(self):
         self.command("备料")
         frame = self.ns.window.inventoryFrame
-        craft = frame.headers["craft"]
+        self.assertEqual([frame.headers[key].fs.GetText(frame.headers[key].fs)
+                          for key in ("name", "qty", "cost", "target", "price")],
+                         ["原料", "库存数量", "综合成本", "目标买价", "当前价"])
+        target = frame.headers["target"]
         for suffix in (" ↑", " ↓"):
-            with self.subTest(header="craft", suffix=suffix):
-                craft.GetScript(craft, "OnClick")(craft)
-                self.assertEqual(craft.fs.GetText(craft.fs), "可做" + suffix)
-                self.assertLessEqual(float(craft.fs.GetStringWidth(craft.fs)), 60)
+            with self.subTest(header="target", suffix=suffix):
+                target.GetScript(target, "OnClick")(target)
+                self.assertEqual(target.fs.GetText(target.fs), "目标买价" + suffix)
+                self.assertLessEqual(float(target.fs.GetStringWidth(target.fs)), float(target._w))
         for key, header in frame.headers.items():
             with self.subTest(header=key):
                 header.GetScript(header, "OnClick")(header)
                 self.assertNotIn("…", header.fs.GetText(header.fs))
                 self.assertLessEqual(float(header.fs.GetStringWidth(header.fs)), float(header._w))
+
+    def test_inventory_five_column_sample_rows_and_large_values_fit_real_font(self):
+        self.command("备料")
+        self.lua.execute(r"""
+            longInventoryName = "黑莲花·非常长的原料名称用于验证五列主表名称列在真实字体下安全截断并可悬停查看完整名称"
+            longUnknownName = "另一个很长很长的未知原料名称用于验证缺价成本未知同时展示时徽标互不遮挡"
+            local function item(itemID, name, fields)
+                local row = {
+                    itemID = itemID, name = name, quality = 1, pinned = false,
+                    physicalComplete = true, components = {}, lots = {}, reasons = {},
+                    targets = { targetRate = 0.10 }, valuation = {},
+                }
+                for key, value in pairs(fields) do row[key] = value end
+                return row
+            end
+            inventorySampleFixture = { items = {
+                item(13468, "黑莲花", {
+                    quality = 4, pinned = true, ledger = 15, physical = nil, difference = nil,
+                    physicalComplete = false, knownCost = 1426452, holdingCost = 1426452,
+                    costComplete = true, unknownCostQuantity = 0, weightedAverage = 95096.8,
+                    currentPrice = 85400, target = 76719.4, targetSource = "craft", craftCount = 3,
+                    status = "实盘待观测", physicalReason = "bank_component_not_loaded",
+                    conservativeValue = 800000,
+                }),
+                item(13469, "水晶瓶", {
+                    ledger = 26, physical = 26, difference = 0, knownCost = 11518,
+                    holdingCost = 11518, costComplete = true, unknownCostQuantity = 0,
+                    weightedAverage = 443, currentPrice = 443, target = 2105.3,
+                    targetSource = "craft", craftCount = 2, status = "可买/偏低",
+                    conservativeValue = 12000,
+                }),
+                item(13470, "梦叶草", {
+                    ledger = 397, physical = 397, difference = 0, knownCost = 344630,
+                    holdingCost = 344630, costComplete = true, unknownCostQuantity = 0,
+                    weightedAverage = 868.0856, currentPrice = 898, target = 1077.9535,
+                    targetSource = "craft", craftCount = 4, status = "可买/偏低",
+                    conservativeValue = 360000,
+                }),
+                item(13471, "太阳草", {
+                    ledger = 245, physical = 245, difference = 0, knownCost = 143156,
+                    holdingCost = 143156, costComplete = true, unknownCostQuantity = 0,
+                    weightedAverage = 584.31, currentPrice = 516, target = 1330.665,
+                    targetSource = "craft", craftCount = 5, status = "可买/偏低",
+                    conservativeValue = 150000,
+                }),
+                item(13472, longInventoryName, {
+                    quality = 4, ledger = 123456788, physical = 123456789, difference = 1,
+                    knownCost = 1234567890123, holdingCost = 1234567890123, costComplete = true,
+                    unknownCostQuantity = 0, weightedAverage = 987654321, currentPrice = 987654321,
+                    target = 1185185185.2, targetSource = "craft", craftCount = 123456789,
+                    status = "待盘点", conservativeValue = 1300000000000,
+                }),
+                item(13473, longUnknownName, {
+                    ledger = 0, physical = nil, difference = nil, physicalComplete = false,
+                    knownCost = 0, holdingCost = nil, costComplete = false,
+                    unknownCostQuantity = 0, weightedAverage = nil, currentPrice = nil,
+                    target = nil, targetSource = "none", craftCount = 0, status = "实盘待观测",
+                    conservativeValue = nil,
+                }),
+                item(13474, "原料甲", {
+                    ledger = 1, physical = 1, difference = 0, knownCost = 1000,
+                    holdingCost = 1000, costComplete = true, unknownCostQuantity = 0,
+                    weightedAverage = 100, currentPrice = 90, target = 110,
+                    targetSource = "craft", craftCount = 1, status = "可买/偏低",
+                    conservativeValue = 1500,
+                }),
+                item(13475, "原料乙", {
+                    ledger = 1, physical = 1, difference = 0, knownCost = 1000,
+                    holdingCost = 1000, costComplete = true, unknownCostQuantity = 0,
+                    weightedAverage = 100, currentPrice = 90, target = 110,
+                    targetSource = "craft", craftCount = 1, status = "可买/偏低",
+                    conservativeValue = 1500,
+                }),
+                item(13476, "原料丙", {
+                    ledger = 1, physical = 1, difference = 0, knownCost = 1000,
+                    holdingCost = 1000, costComplete = true, unknownCostQuantity = 0,
+                    weightedAverage = 100, currentPrice = 90, target = 110,
+                    targetSource = "craft", craftCount = 1, status = "可买/偏低",
+                    conservativeValue = 1500,
+                }),
+                item(13477, "原料丁", {
+                    ledger = 1, physical = 1, difference = 0, knownCost = 1000,
+                    holdingCost = 1000, costComplete = true, unknownCostQuantity = 0,
+                    weightedAverage = 100, currentPrice = 90, target = 110,
+                    targetSource = "craft", craftCount = 1, status = "可买/偏低",
+                    conservativeValue = 1500,
+                }),
+            } }
+            ns.GetInventoryReadOnlyReport = function() return inventorySampleFixture end
+        """)
+        self.ns.Render(True)
+        frame = self.ns.window.inventoryFrame
+        headers = [frame.headers[key].fs.GetText(frame.headers[key].fs)
+                   for key in ("name", "qty", "cost", "target", "price")]
+        self.assertEqual(headers, ["原料", "库存数量", "综合成本", "目标买价", "当前价"])
+        rows = {}
+        for index in range(1, len(frame.rows) + 1):
+            row = frame.rows[index]
+            if row.report is not None:
+                rows[row.report.itemID] = row
+        self.assertEqual(sorted(rows), [13468, 13469, 13470, 13471, 13472, 13473, 13474, 13475, 13476, 13477])
+
+        def cells(row):
+            return ({key: row.fs[key].GetText(row.fs[key]) for key in ("name", "qty", "cost", "target", "price")},
+                    {key: row.sub[key].GetText(row.sub[key]) for key in ("name", "qty", "cost", "target", "price")})
+
+        main, sub = cells(rows[13468])
+        self.assertEqual(main, {"name": "★黑莲花", "qty": "台账 15 件", "cost": "9金50银97铜/件",
+                                "target": "7金67银19铜", "price": "8金54银"})
+        self.assertEqual(sub, {"name": "[观望] 待核对", "qty": "实盘未观测·银行未载",
+                               "cost": "占用 142金64银52铜", "target": "低于综合成本 19%·可降本",
+                               "price": "高于目标 11%"})
+        self.assertFalse(rows[13468].nameTruncated)
+        self.assertEqual(rows[13468].nameFull, "黑莲花")
+
+        main, sub = cells(rows[13469])
+        self.assertEqual(main, {"name": "水晶瓶", "qty": "台账 26 件", "cost": "4银43铜/件",
+                                "target": "21银5铜", "price": "4银43铜"})
+        self.assertEqual(sub, {"name": "[可买] 已盘", "qty": "实盘 26 · 平",
+                               "cost": "占用 1金15银18铜", "target": "高于综合成本 375%·追价抬成本",
+                               "price": "低于目标 79%"})
+
+        main, sub = cells(rows[13470])
+        self.assertEqual(main, {"name": "梦叶草", "qty": "台账 397 件", "cost": "8银68铜/件",
+                                "target": "10银78铜", "price": "8银98铜"})
+        self.assertEqual(sub, {"name": "[可买] 已盘", "qty": "实盘 397 · 平",
+                               "cost": "占用 34金46银30铜", "target": "高于综合成本 24%·追价抬成本",
+                               "price": "低于目标 17%"})
+
+        main, sub = cells(rows[13471])
+        self.assertEqual(main, {"name": "太阳草", "qty": "台账 245 件", "cost": "5银84铜/件",
+                                "target": "13银31铜", "price": "5银16铜"})
+        self.assertEqual(sub, {"name": "[可买] 已盘", "qty": "实盘 245 · 平",
+                               "cost": "占用 14金31银56铜", "target": "高于综合成本 128%·追价抬成本",
+                               "price": "低于目标 61%"})
+
+        main, sub = cells(rows[13472])
+        self.assertTrue(main["name"].startswith("黑莲花") and main["name"].endswith("…"))
+        self.assertTrue(rows[13472].nameTruncated)
+        self.assertEqual(rows[13472].nameFull, "黑莲花·非常长的原料名称用于验证五列主表名称列在真实字体下安全截断并可悬停查看完整名称")
+        self.assertEqual(sub["name"], "[可买] 待核对")
+        self.assertEqual(main["qty"], "台账 1.2亿 件")
+        self.assertEqual(sub["qty"], "实盘 1.2亿 · 差 +1")
+        self.assertEqual(main["cost"], "9.9万金/件")
+        self.assertEqual(sub["cost"], "占用 1.2亿金")
+        self.assertEqual(main["target"], "11.9万金")
+        self.assertEqual(sub["target"], "高于综合成本 20%·追价抬成本")
+        self.assertEqual(main["price"], "9.9万金")
+        self.assertEqual(sub["price"], "低于目标 17%")
+
+        main, sub = cells(rows[13473])
+        self.assertTrue(main["name"].endswith("…"))
+        self.assertEqual(sub["name"], "[缺价] 待核对 成本未知")
+        self.assertEqual(main["qty"], "台账 0 件")
+        self.assertEqual(sub["qty"], "实盘未观测")
+        self.assertEqual(main["cost"], "成本未知")
+        self.assertEqual(sub["cost"], "占用未知")
+        self.assertEqual(main["target"], "—")
+        self.assertEqual(sub["target"], "成本未知，无法判断降本")
+        self.assertEqual(main["price"], "缺价")
+        self.assertEqual(sub["price"], "无目标价")
+
+        for item_id, row in rows.items():
+            main, sub = cells(row)
+            for key in ("qty", "cost", "target", "price"):
+                for text in (main[key], sub[key]):
+                    self.assertNotIn("…", text, "key numeric cell truncated: %s/%s" % (item_id, key))
+
+        outer = self.rect(self.ns.window)
+        self.assert_inventory_table_cells(frame, outer)
+        controls = self.controls("inventory")
+        rectangles = []
+        for name, obj in controls:
+            rect = self.rect(obj)
+            self.assertGreaterEqual(rect[0], outer[0] - .01, name)
+            self.assertGreaterEqual(rect[1], outer[1] - .01, name)
+            self.assertLessEqual(rect[2], outer[2] + .01, name)
+            self.assertLessEqual(rect[3], outer[3] + .01, name)
+            rectangles.append((name, rect))
+        collisions = []
+        for index, (first_name, first) in enumerate(rectangles):
+            for second_name, second in rectangles[index + 1:]:
+                if self.overlap(first, second):
+                    collisions.append((first_name, second_name))
+        self.assertEqual(collisions, [])
+        self.assert_complete_static_text("inventory")
+
+        # 悬停被截断的长名称行：显示完整名称（不依赖卡片），未截断行不弹额外提示。
+        self.lua.globals().nameTooltipLines = self.lua.table()
+        self.lua.execute(r"""
+            ns.ShowRowTooltip = function() end
+            GameTooltip.AddLine = function(self, text, ...)
+                nameTooltipLines[#nameTooltipLines + 1] = text
+            end
+            local frame = ns.window.inventoryFrame
+            for _, row in ipairs(frame.rows) do
+                if row.report and row.report.itemID == 13472 then
+                    row.GetScript(row, "OnEnter")(row)
+                    row.GetScript(row, "OnLeave")(row)
+                end
+            end
+        """)
+        lines = list(self.lua.globals().nameTooltipLines.values())
+        self.assertIn("黑莲花·非常长的原料名称用于验证五列主表名称列在真实字体下安全截断并可悬停查看完整名称", lines)
+        self.lua.globals().nameTooltipLines = self.lua.table()
+        self.lua.execute(r"""
+            local frame = ns.window.inventoryFrame
+            for _, row in ipairs(frame.rows) do
+                if row.report and row.report.itemID == 13468 then
+                    row.GetScript(row, "OnEnter")(row)
+                    row.GetScript(row, "OnLeave")(row)
+                end
+            end
+        """)
+        self.assertEqual(list(self.lua.globals().nameTooltipLines.values()), [])
 
     def test_inventory_drawer_hints_fit_with_real_font_margin(self):
         self.command("备料")

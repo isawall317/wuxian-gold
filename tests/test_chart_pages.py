@@ -236,9 +236,10 @@ class ChartPageTests(unittest.TestCase):
         self.command("inventory")
         frame = self.ns.window.inventoryFrame
         self.assertIsNotNone(frame.conclusion)
-        self.assertIn("保守估值", self.text(frame.kpis[2].title))
-        self.assertIn("成本覆盖", self.text(frame.kpis[3].title))
-        self.assertEqual(frame.rows[1]._points[1].y, -228)
+        self.assertIn("库存占用", self.text(frame.kpis[2].title))
+        self.assertIn("可买", self.text(frame.kpis[3].title))
+        self.assertIn("待核对", self.text(frame.kpis[4].title))
+        self.assertEqual(frame.rows[1]._points[1].y, -174)
 
     def test_sales_has_shared_daily_mini_chart_and_goal_progress_without_losing_controls(self):
         start = self.lua.eval("time({year=1970,month=1,day=24,hour=0,min=0,sec=0})")
