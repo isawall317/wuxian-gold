@@ -1,5 +1,5 @@
--- 无限千金（WuxianCraft）0.24.0：统一窗口壳 + 功能页表格/按钮工作台 + 复盘生产子页签
--- 0.24.0：移除全局双行经营状态条；统一页眉（短副标题/右下页面摘要/紧凑AH异常提示）与页脚；选品8列决策表+选中行操作条；销售9列流水+悬停卡；复盘新增经营/生产子页签（生产图表迁入）；无新增存档/事件/轮询/自动动作。
+-- 无限千金（WuxianCraft）0.25.0：统一价格可信度 + 备料独立信号 + 今日机会/进度/待处理与选品库存历史
+-- 0.25.0：统一价格新鲜度/异常价口径（自己的搜索/扫描≤24h，咕咕快照按 Data observedCst；旧价/异常价仅参考不生成机会）；备料目标按产物新鲜价与原料7日参考封顶1.5×并拆分可降本/可补货/可倒卖；今日页三块（机会/进度/待处理）；选品补库存可做、最近FIFO成本与最近销售；无新增轮询/自动动作。
 -- 0.22.2：生产悬停卡原料成本条为数值栏留宽（label 150 / value 118），金额与占比不再截断；其他卡片保持默认 52/88。
 -- 0.22.1：修复生产投料把 operationID=0（含 <=0、空串与 "0"）当成有效操作键；一律视为缺失并回退同秒匹配。
 -- 0.22.0：生产页复用现有卡片池展示批次成本、投料构成与差异，不新增写库或自动动作。
@@ -193,9 +193,9 @@ local function AgeStr(t)
 	if not t then return "时间未知" end
 	local s = math.max(0, time() - t)
 	if s < 45 then return "刚刚" end
-	if s < 3600 then return ("%d分钟前"):format(math.floor(s / 60)) end
-	if s < 86400 then return ("%d小时前"):format(math.floor(s / 3600)) end
-	return ("%d天前"):format(math.floor(s / 86400))
+	if s < 3600 then return ("%d 分钟前"):format(math.floor(s / 60)) end
+	if s < 86400 then return ("%d 小时前"):format(math.floor(s / 3600)) end
+	return ("%d 天前"):format(math.floor(s / 86400))
 end
 
 local function AgeShort(s)
@@ -204,6 +204,112 @@ local function AgeShort(s)
 	if s < 86400 then return ("%d时"):format(math.floor(s / 3600)) end
 	return ("%d天"):format(math.floor(s / 86400))
 end
+
+-- ============================ 0.25.0 统一价格可信度 ============================
+-- 新鲜：自己搜索/扫描 <=24h，或咕咕静态快照按 Data 的 observedCst <=24h。
+-- 旧价/异常价仍可展示作参考，但 usable=false，不生成任何机会/目标/可降本信号。
+local PRICE_FRESH_MAX = 24 * 3600
+local PRICE_OUTLIER_FACTOR = 3
+local function PriceNum(value)
+	if type(value) == "boolean" then return nil end
+	local ok, number = pcall(tonumber, value)
+	if not ok or type(number) ~= "number" or number ~= number
+		or number == math.huge or number == -math.huge then return nil end
+	return number
+end
+
+local function PriceAgeText(seconds)
+	seconds = PriceNum(seconds)
+	if seconds == nil then return "时间未知" end
+	seconds = math.max(0, seconds)
+	if seconds < 45 then return "刚刚" end
+	if seconds < 3600 then return ("%d 分钟前"):format(math.floor(seconds / 60)) end
+	if seconds < 86400 then return ("%d 小时前"):format(math.floor(seconds / 3600)) end
+	return ("%d 天前"):format(math.floor(seconds / 86400))
+end
+
+local function PriceAgeShort(seconds)
+	seconds = PriceNum(seconds)
+	if seconds == nil then return "时间未知" end
+	seconds = math.max(0, seconds)
+	if seconds < 45 then return "刚刚" end
+	if seconds < 3600 then return ("%d分"):format(math.floor(seconds / 60)) end
+	if seconds < 86400 then return ("%d时"):format(math.floor(seconds / 3600)) end
+	return ("%d天"):format(math.floor(seconds / 86400))
+end
+
+local function ParseMarketTime(text)
+	if type(text) ~= "string" then return nil end
+	local y, mo, d, h, mi, sec = text:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[ T](%d%d):(%d%d):?(%d*)")
+	if not y then return nil end
+	if type(time) ~= "function" then return nil end
+	local ok, epoch = pcall(time, { year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+		hour = tonumber(h), min = tonumber(mi), sec = tonumber(sec) or 0 })
+	epoch = ok and PriceNum(epoch) or nil
+	return epoch and epoch > 0 and epoch or nil
+end
+
+local function PriceQuality(rec, now)
+	now = PriceNum(now) or (type(time) == "function" and time() or 0)
+	rec = type(rec) == "table" and rec or nil
+	local out = { state = "missing", usable = false, fresh = false, stale = false, outlier = false,
+		missing = true, price = nil, source = nil, sourceName = "缺价", sourceLabel = "缺价",
+		shortLabel = "缺价", age = nil, ageText = "时间未知", shortAge = "时间未知" }
+	local price = rec and PriceNum(rec.p) or nil
+	if not price or price <= 0 then return out end
+	out.price, out.missing = price, false
+	out.source = rec.src or "none"
+	local ref = PriceNum(rec.ref)
+	if ref and ref > 0 then out.ref = ref end
+	local observedAt = PriceNum(rec.t) or PriceNum(rec.observedAt)
+	if not observedAt and rec.observedCst then observedAt = ParseMarketTime(rec.observedCst) end
+	out.observedAt = observedAt
+	out.age = observedAt and math.max(0, now - observedAt) or nil
+	out.ageText = PriceAgeText(out.age)
+	out.shortAge = PriceAgeShort(out.age)
+	out.fresh = out.age ~= nil and out.age <= PRICE_FRESH_MAX
+	out.stale = not out.fresh
+	if out.ref then
+		out.outlier = price > out.ref * PRICE_OUTLIER_FACTOR or price < out.ref / PRICE_OUTLIER_FACTOR
+	end
+	out.state = out.outlier and "outlier" or (out.fresh and "fresh" or "stale")
+	out.usable = out.state == "fresh"
+	local source = out.source
+	out.sourceName = source == "ah" and "搜索" or source == "scan" and "扫描"
+		or source == "scan0" and "无挂单" or source == "gg" and "快照" or "未知来源"
+	if out.state == "outlier" then
+		out.sourceLabel = "异常价 · " .. out.sourceName .. " · " .. out.ageText
+		out.shortLabel = "异常价"
+	elseif out.state == "stale" then
+		out.sourceLabel = "旧价 · " .. out.sourceName .. " · " .. out.ageText
+		out.shortLabel = "旧价·" .. out.sourceName .. "·" .. out.ageText
+	else
+		out.sourceLabel = out.sourceName .. " · " .. out.ageText
+		out.shortLabel = out.sourceName .. "·" .. out.shortAge
+	end
+	return out
+end
+
+local function PriceSourceLabel(recOrSource, observedAt, now)
+	if type(recOrSource) == "table" then return PriceQuality(recOrSource, now).sourceLabel end
+	local src = type(recOrSource) == "string" and recOrSource or "none"
+	if src == "none" then return "缺价" end
+	return PriceQuality({ p = 1, src = src, t = PriceNum(observedAt) }, now).sourceLabel
+end
+local function UsablePrice(pm, id, now)
+	local rec = type(pm) == "table" and pm[id] or nil
+	local quality = rec and (rec.quality or PriceQuality(rec, now)) or PriceQuality(nil, now)
+	if quality.usable and quality.price then return quality.price, rec, quality end
+	return nil, rec, quality
+end
+ns.UsablePrice = UsablePrice
+ns.PriceQuality = PriceQuality
+ns.PriceAgeText = PriceAgeText
+ns.PriceAgeShort = PriceAgeShort
+ns.ParseMarketTime = ParseMarketTime
+ns.PriceSourceLabel = PriceSourceLabel
+ns.priceFreshMax = PRICE_FRESH_MAX
+ns.priceOutlierFactor = PRICE_OUTLIER_FACTOR
 
 local function TimeHM(t)
 	if not t then return "?" end
@@ -872,7 +978,14 @@ local function BuildPriceMap(ah)
 	local S = GetScanner()
 	local own = GetDB().live[ah]
 	local now = time()
+	local observedCst = MarketObserved(ah)
+	local snapshotAt = ParseMarketTime(observedCst)
 	local meta = pm.meta
+	meta.snapshotText, meta.snapshotAt = observedCst, snapshotAt
+	meta.snapshotAge = snapshotAt and math.max(0, now - snapshotAt) or nil
+	meta.snapshotAgeText = snapshotAt and PriceAgeText(math.max(0, now - snapshotAt)) or "时间未知"
+	meta.snapshotFresh = snapshotAt ~= nil and (now - snapshotAt) <= PRICE_FRESH_MAX or false
+	local metaCounts = { total = 0, priced = 0, usable = 0, fresh = 0, stale = 0, outlier = 0, missing = 0 }
 	local dfmap = pm.df
 	local priceItems = {}
 	for id, it in pairs(d.items) do priceItems[id] = it end
@@ -916,16 +1029,21 @@ local function BuildPriceMap(ah)
 		end
 		local rec
 		if liveT then
-			rec = { p = liveP, q = liveQ or 0, p2 = liveP2, t = liveT, src = liveSrc, absent = absent }
+			rec = { p = liveP, q = liveQ or 0, p2 = liveP2, t = liveT, src = liveSrc, absent = absent,
+				observedAt = liveT }
 		end
 		local mi = MarketItem(id, ah)
 		if mi then
 			if not rec then
-				rec = { p = tonumber(mi.p) or 0, q = tonumber(mi.qty) or 0, src = "gg" }
+				rec = { p = tonumber(mi.p) or 0, q = tonumber(mi.qty) or 0, src = "gg",
+					observedAt = snapshotAt, observedCst = observedCst }
 			elseif not rec.p then
 				rec.p = tonumber(mi.p) or 0
 				rec.pfrom = "gg"
+				rec.observedAt = rec.observedAt or snapshotAt
 			end
+			local mref = PriceNum(mi.ref)
+			if mref and mref > 0 then rec.ref = mref end
 		end
 		local out = rec or { p = 0, q = 0, src = "none" }
 		pm[id] = out
@@ -936,7 +1054,17 @@ local function BuildPriceMap(ah)
 				if not meta.scanT or out.t > meta.scanT then meta.scanT = out.t end
 			end
 		end
+		local q = PriceQuality(out, now)
+		out.quality, out.state, out.fresh, out.outlier, out.usable = q, q.state, q.fresh, q.outlier, q.usable
+		out.age, out.ageText, out.observedAt, out.ref = q.age, q.ageText, q.observedAt or out.observedAt, q.ref
+		metaCounts.total = metaCounts.total + 1
+		if out.p and out.p > 0 then metaCounts.priced = metaCounts.priced + 1 end
+		if q.usable then metaCounts.usable = metaCounts.usable + 1; metaCounts.fresh = metaCounts.fresh + 1
+		elseif q.state == "outlier" then metaCounts.outlier = metaCounts.outlier + 1
+		elseif q.state == "stale" then metaCounts.stale = metaCounts.stale + 1
+		else metaCounts.missing = metaCounts.missing + 1 end
 	end
+	meta.counts = metaCounts
 	return pm
 end
 
@@ -1014,11 +1142,20 @@ local function HistoryOf(id, ah)
 end
 ns.HistoryOf = HistoryOf
 
--- 趋势：指定拍卖行最新一次 vs 前面最多 10 次（价格=最低挂单价，量=在售量）。
-local function TrendOf(id, ah)
+-- 趋势：最近 7×24h 时间窗内的扫描样本；缺时间戳的旧样本不混入趋势。
+local TREND_WINDOW = 7 * 86400
+local function TrendOf(id, ah, now)
 	ah = NormalizeAH(ah) or GetSelectedAH()
-	local h = HistoryOf(id, ah)
-	if not h or #h < 2 then return nil end
+	local raw = HistoryOf(id, ah)
+	if not raw or #raw < 2 then return nil end
+	now = PriceNum(now) or (type(time) == "function" and time() or 0)
+	local cutoff = now - TREND_WINDOW
+	local h = {}
+	for _, entry in ipairs(raw) do
+		local t = PriceNum(entry.t)
+		if t and t >= cutoff then h[#h + 1] = entry end
+	end
+	if #h < 2 then return nil end
 	local latest = h[#h]
 	local prev = h[#h - 1]
 	local n = #h - 1
@@ -1050,17 +1187,19 @@ local function TrendOf(id, ah)
 		end
 	end
 	return { latest = latest, prev = prev, n = n, avgP = avgP, avgQ = avgQ, pmin = pmin, pmax = pmax,
-		priceChg = priceChg, priceVsAvg = priceVsAvg, qtyChg = qtyChg, qtyVsAvg = qtyVsAvg, ups = ups, downs = downs, ah = ah }
+		priceChg = priceChg, priceVsAvg = priceVsAvg, qtyChg = qtyChg, qtyVsAvg = qtyVsAvg, ups = ups, downs = downs, ah = ah,
+		samples = h, windowDays = 7, windowStart = cutoff, windowCount = #h, scanCount = #raw }
 end
 ns.TrendOf = TrendOf
 
 local function PriceNote(rec)
 	if not rec then return "无价" end
-	if rec.src == "ah" then return "本拍卖行搜索 " .. AgeStr(rec.t) end
-	if rec.src == "scan" then return "本拍卖行扫描 " .. AgeStr(rec.t) end
-	if rec.src == "scan0" then return "本拍卖行无挂单·咕咕兜底" end
 	if rec.src == "none" then return "缺价" end
-	return "咕咕快照（本拍卖行）"
+	local q = rec.quality or PriceQuality(rec)
+	if rec.src == "ah" then return "本拍卖行搜索 " .. q.ageText end
+	if rec.src == "scan" then return "本拍卖行扫描 " .. q.ageText end
+	if rec.src == "scan0" then return "本拍卖行无挂单·咕咕兜底" end
+	return "咕咕快照（本拍卖行）" .. (q.state ~= "fresh" and (" · " .. q.ageText) or "")
 end
 
 -- ============================ 计算与排序 ============================
@@ -1084,7 +1223,8 @@ local function CalculateConservative(input)
 		and days and days >= MIN_TRUST_STOCK_DAYS or false
 	local result = {
 		trusted = trusted,
-		lowConfidence = (tv or 0) > 0 and not trusted,
+		-- 0.25.0：未可信/缺 tv/缺保守日利一律算低置信度，避免出现「可信但保守日利 —」。
+		lowConfidence = true,
 		stockDays = days,
 		trial = 0,
 		trialItems = 0,
@@ -1136,6 +1276,10 @@ local function CalculateConservative(input)
 		result.trial = tv == 0 and 0 or 1
 	end
 	result.trialItems = (result.trial or 0) * out
+	result.lowConfidence = not (trusted and result.daily and result.daily > 0)
+	if result.lowConfidence and not result.reason then
+		result.reason = "保守日销量不足1件"
+	end
 	return result
 end
 ns.CalculateConservative = CalculateConservative
@@ -1814,7 +1958,9 @@ local function EvalResult(e)
 		conservativePrice = e.consPrice, conservativePriceSource = e.consPriceSource,
 		conservativeProfit = e.consProfit, conservativeUnits = e.consUnits,
 		conservativeDaily = e.consDaily, trial = e.trial, trialItems = e.trialItems,
-		lowConfidence = e.lowConfidence,
+		trusted = e.trusted, lowConfidence = e.lowConfidence,
+		priceState = e.priceState, priceAgeText = e.priceAgeText, priceSourceLabel = e.priceSourceLabel,
+		allPricesUsable = e.allPricesUsable, ref = e.ref,
 		conservativeReason = e.consReason }
 end
 
@@ -1852,9 +1998,16 @@ local function EvalAll(pm, ah)
 	for _, r in ipairs(d.rows) do
 		local acc = { live = 0, absent = 0, gg = 0, none = 0, total = 0 }
 		local cost, rev, bad = 0, 0, false
+		local allPricesUsable = true
+		local function checkUsable(rec)
+			local q = rec and (rec.quality or PriceQuality(rec)) or PriceQuality(nil)
+			if q.state ~= "fresh" then allPricesUsable = false end
+			return q
+		end
 		for _, p in ipairs(r.reags or {}) do
 			local rec = pm[p[1]]
 			take(rec, acc)
+			checkUsable(rec)
 			local pr = rec and rec.p
 			if pr and pr > 0 then
 				cost = cost + pr * p[2]
@@ -1865,6 +2018,7 @@ local function EvalAll(pm, ah)
 		for _, p in ipairs(r.prods or {}) do
 			local rec = pm[p[1]]
 			take(rec, acc)
+			checkUsable(rec)
 			local pr = rec and rec.p
 			if pr and pr > 0 then
 				rev = rev + pr * p[2]
@@ -1873,10 +2027,18 @@ local function EvalAll(pm, ah)
 			end
 		end
 		local e = { r = r, ah = ah, total = acc.total, live = acc.live, absent = acc.absent,
-			gg = acc.gg, none = acc.none, ts = acc.ts, tmax = acc.tmax, bad = bad }
+			gg = acc.gg, none = acc.none, ts = acc.ts, tmax = acc.tmax, bad = bad,
+			allPricesUsable = allPricesUsable }
+		local prec = pm[r.item]
+		local pq = prec and (prec.quality or PriceQuality(prec)) or PriceQuality(nil)
+		e.priceQuality = pq
+		e.priceState = pq.state
+		e.priceAgeText = pq.ageText
+		e.priceSourceLabel = pq.sourceLabel
+		local miRef = MarketItem(r.item, ah)
+		e.ref = PriceNum(type(miRef) == "table" and miRef.ref or nil)
 		if not bad then
 			local profit = rev * (1 - fee) - cost
-			local prec = pm[r.item]
 			e.cost = cost
 			e.revenue = rev
 			e.profit = profit
@@ -1911,6 +2073,15 @@ local function EvalAll(pm, ah)
 		e.trial, e.trialItems, e.lowConfidence, e.consReason = cons.trial, cons.trialItems,
 			cons.lowConfidence, cons.reason
 		e.consStockDays = cons.stockDays
+		e.trusted = cons.trusted == true and cons.lowConfidence ~= true and (cons.daily or 0) > 0
+			and allPricesUsable == true and pq.state == "fresh"
+		if not allPricesUsable or pq.state ~= "fresh" then
+			e.lowConfidence = true
+			e.trusted = false
+			if not e.consReason or e.consReason == "" then
+				e.consReason = pq.state == "stale" and "旧价" or pq.state == "outlier" and "异常价" or "价格不可信"
+			end
+		end
 		ev[#ev + 1] = e
 	end
 	return ev
@@ -1937,6 +2108,245 @@ local function GetEval(pm)
 		cache.evalMap = pm
 	end
 	return cache.eval
+end
+
+-- ============================ 0.25.0 今日目标 + 今日机会 ============================
+local DEFAULT_TODAY_TARGET = 10000000 -- 默认 1000 金
+ns.DEFAULT_TODAY_TARGET = DEFAULT_TODAY_TARGET
+function ns.GetTodayTarget()
+	local db = GetDB()
+	local value = PriceNum(type(db) == "table" and db.todayTarget or nil)
+	if not value or value <= 0 then return DEFAULT_TODAY_TARGET end
+	return math.floor(value + 0.5)
+end
+
+function ns.SetTodayTarget(value)
+	local target = PriceNum(value)
+	if not target or target <= 0 then return false, "invalid_target" end
+	target = math.floor(target + 0.5)
+	if target < 100 then return false, "too_small" end
+	GetDB().todayTarget = target
+	return true, target
+end
+
+function ns.SetTodayTargetGold(text)
+	local gold = PriceNum(type(text) == "string" and text:match("^%s*([%d%.]+)%s*$") or text)
+	if not gold or gold <= 0 then return false, "invalid_target" end
+	return ns.SetTodayTarget(math.floor(gold * 10000 + 0.5))
+end
+
+-- 今日机会：只从新鲜、非异常且扣 5% 手续费后仍盈利的已学配方里选；优先现有库存可做。
+-- 最多 3 条，跨已学专业；低置信度/缺数据库存只作为「试单」填充不足的条数，绝不伪装为可信机会。
+function ns.TodayOpportunities(pm, inventory, opts)
+	opts = type(opts) == "table" and opts or {}
+	pm = pm or GetPriceMap(GetSelectedAH())
+	local now = PriceNum(opts.now) or (type(time) == "function" and time() or 0)
+	local maxCount = math.max(0, math.floor(PriceNum(opts.max) or 3))
+	if type(inventory) ~= "table" then
+		inventory = ns.GetInventoryReadOnlyReport and ns.GetInventoryReadOnlyReport({ skipChain = true }) or { items = {} }
+	end
+	local d = EnsureData()
+	local fee = tonumber(d and d.feeRate) or 0.05
+	local invByID = {}
+	for _, row in ipairs(type(inventory.items) == "table" and inventory.items or {}) do
+		if row.itemID then invByID[row.itemID] = row end
+	end
+	local function inventoryAvailable(row)
+		if type(row) ~= "table" then return 0 end
+		local physical = PriceNum(row.physical)
+		if physical ~= nil then return math.max(0, physical) end
+		return math.max(0, PriceNum(row.ledger) or 0)
+	end
+	local meta = type(pm.meta) == "table" and pm.meta or {}
+	local counts = type(meta.counts) == "table" and meta.counts or {}
+	local result = {
+		items = {}, count = 0, empty = true, max = maxCount,
+		snapshotText = meta.snapshotText, snapshotAt = meta.snapshotAt,
+		snapshotFresh = meta.snapshotFresh == true,
+		snapshotAgeText = meta.snapshotAt and PriceAgeText(math.max(0, now - meta.snapshotAt)) or "时间未知",
+		freshCount = tonumber(counts.usable) or 0,
+		staleCount = tonumber(counts.stale) or 0,
+		outlierCount = tonumber(counts.outlier) or 0,
+	}
+	local trusted, trial = {}, {}
+	local reasonCounts = { stale = 0, outlier = 0, missing = 0 }
+	local function noteReason(q)
+		if not q then reasonCounts.missing = reasonCounts.missing + 1
+		elseif q.state == "outlier" then reasonCounts.outlier = reasonCounts.outlier + 1
+		elseif q.state == "stale" then reasonCounts.stale = reasonCounts.stale + 1
+		else reasonCounts.missing = reasonCounts.missing + 1 end
+	end
+	for _, e in ipairs(GetEval(pm)) do
+		if e.known then
+			local r = e.r
+			local outCount = math.max(1, PriceNum(r.out) or 1)
+			local pricesOk, productQuality, productPrice, productRec = true, nil, nil, nil
+			local revenue = 0
+			for _, product in ipairs(r.prods or {}) do
+				local p, rec, q = UsablePrice(pm, product[1], now)
+				if not q or not q.usable or not p then
+					pricesOk = false
+					noteReason(q)
+					break
+				end
+				if product[1] == r.item then
+					productQuality, productPrice, productRec = q, p, rec
+				end
+				revenue = revenue + p * (PriceNum(product[2]) or 0)
+			end
+			if not productQuality then productQuality = e.priceQuality end
+			if not productPrice then productPrice = PriceNum(e.price) or 0 end
+			if not productRec then productRec = pm and pm[r.item] or nil end
+			local totalCost, usedInv, usedMarket = 0, false, false
+			local stockDoable, craftable = true, nil
+			local missing, untracked = {}, {}
+			local marketCost, marketKnown = 0, true
+			local trackedFocusItemID
+			if pricesOk then
+				for _, reagent in ipairs(r.reags or {}) do
+					local id, qty = reagent[1], PriceNum(reagent[2]) or 0
+					local marketPrice, _, marketQ = UsablePrice(pm, id, now)
+					if not marketPrice then
+						marketKnown = false
+					else
+						marketCost = marketCost + qty * marketPrice
+					end
+					local invRow = invByID[id]
+					local have = inventoryAvailable(invRow)
+					local knownCost = invRow and invRow.costComplete == true and PriceNum(invRow.weightedAverage) or nil
+					if invRow then
+						if not trackedFocusItemID then trackedFocusItemID = id end
+						local per = qty > 0 and math.floor(have / qty) or 0
+						if craftable == nil or per < craftable then craftable = per end
+						if have < qty then stockDoable = false end
+					else
+						stockDoable = false
+						craftable = 0
+						untracked[#untracked + 1] = ItemName(id)
+					end
+					local covered = (invRow and knownCost and knownCost > 0 and have > 0) and math.min(qty, have) or 0
+					if covered > 0 then
+						totalCost = totalCost + covered * knownCost
+						usedInv = true
+					end
+					local short = qty - covered
+					if short > 1e-9 then
+						-- 库存完整成本覆盖的部分不需要市场报价新鲜；未覆盖部分才要求新鲜非异常市价。
+						if not marketPrice then
+							pricesOk = false
+							noteReason(marketQ)
+							break
+						end
+						totalCost = totalCost + short * marketPrice
+						usedMarket = true
+					end
+					local missingNeeded = invRow and math.max(0, qty - have) or qty
+					if missingNeeded > 1e-9 then
+						missing[#missing + 1] = { itemID = id, name = ItemName(id), need = missingNeeded,
+							have = invRow and have or 0, tracked = invRow ~= nil }
+					end
+				end
+			end
+			if not stockDoable then craftable = 0 end
+			if pricesOk then
+				local unitRevenue = revenue / outCount
+				local unitCost = totalCost / outCount
+				local unitProfit = unitRevenue * (1 - fee) - unitCost
+				if unitProfit > 1e-9 then
+					local marketQty = PriceNum(e.qty) or (productRec and PriceNum(productRec.q) or 0)
+					local stock = marketQty > 0 and marketQty or (productRec and PriceNum(productRec.q) or 0)
+					local cons = CalculateConservative({ cost = totalCost, revenue = revenue,
+						price = productPrice, qty = marketQty, out = outCount, fee = fee, du = e.du,
+						stock = stock, rank = e.rank, tv = e.tv, known = e.known,
+						nextPrice = productRec and PriceNum(productRec.p2) or nil })
+					local oppTrusted = cons.trusted == true and cons.lowConfidence ~= true
+						and (cons.daily or 0) > 0
+					local missingNames = {}
+					for _, item in ipairs(missing) do
+						missingNames[#missingNames + 1] = ("%s×%s"):format(item.name, tostring(item.need))
+					end
+					local craftOps = stockDoable and math.max(0, craftable or 0) or 0
+					local batch = stockDoable and math.max(1, craftable or 0) or 1
+					local costBasis = usedInv and (usedMarket and "按现有库存成本 + 补料市价" or "按现有库存成本")
+						or "按市价"
+					local item = {
+						itemID = r.item, name = r.name or r.recipe, recipe = r.recipe, prof = r.sk,
+						profName = r.prof, sp = r.sp, known = e.known,
+						confidence = oppTrusted and "trusted" or "trial",
+						trusted = oppTrusted, lowConfidence = not oppTrusted,
+						price = productPrice, priceQuality = productQuality,
+						priceAgeText = productQuality and productQuality.ageText or e.priceAgeText,
+						priceSourceLabel = productQuality and productQuality.sourceLabel or e.priceSourceLabel,
+						priceState = productQuality and productQuality.state or e.priceState,
+						unitCost = unitCost, unitProfit = unitProfit,
+						marketReplacementCost = marketKnown and (marketCost / outCount) or nil,
+						outCount = outCount, batch = batch, batchUnits = batch * outCount,
+						batchProfit = unitProfit * batch * outCount,
+						stockDoable = stockDoable, craftable = craftOps * outCount, craftOps = craftOps,
+						missing = missing, untracked = untracked,
+						focusItemID = (#missing > 0 and missing[1].itemID) or trackedFocusItemID or r.item,
+						missingText = #missingNames > 0 and ("缺料：" .. table.concat(missingNames, "、")) or nil,
+						untrackedText = #untracked > 0 and ("未跟踪：" .. table.concat(untracked, "、")) or nil,
+						costBasis = costBasis, costNote = costBasis,
+						consDaily = cons.daily, reason = cons.reason,
+					}
+					if oppTrusted then
+						trusted[#trusted + 1] = item
+					elseif (cons.trial or 0) > 0 then
+						trial[#trial + 1] = item
+					end
+				end
+			end
+		end
+	end
+	local function order(a, b)
+		if a.stockDoable ~= b.stockDoable then return a.stockDoable == true end
+		if math.abs(a.unitProfit - b.unitProfit) > 1e-9 then return a.unitProfit > b.unitProfit end
+		if math.abs(a.batchProfit - b.batchProfit) > 1e-9 then return a.batchProfit > b.batchProfit end
+		if a.itemID == b.itemID then return tostring(a.recipe or "") < tostring(b.recipe or "") end
+		return (a.itemID or 0) < (b.itemID or 0)
+	end
+	table.sort(trusted, order)
+	table.sort(trial, order)
+	local selected = {}
+	for _, item in ipairs(trusted) do
+		if #selected >= maxCount then break end
+		selected[#selected + 1] = item
+	end
+	local trustedCount = #selected
+	for _, item in ipairs(trial) do
+		if #selected >= maxCount then break end
+		selected[#selected + 1] = item
+	end
+	result.items = selected
+	result.count = #selected
+	result.empty = #selected == 0
+	result.trustedCount = trustedCount
+	result.trialCount = #selected - trustedCount
+	if result.empty then
+		local usable, priced = result.freshCount, tonumber(counts.priced) or 0
+		local reason
+		if usable == 0 then
+			if result.outlierCount > 0 and result.staleCount == 0 then reason = "outlier"
+			elseif result.staleCount > 0 or priced > 0 then reason = "stale"
+			else reason = "missing" end
+		elseif reasonCounts.stale > 0 and reasonCounts.missing == 0 then reason = "stale"
+		elseif reasonCounts.outlier > 0 and reasonCounts.missing == 0 then reason = "outlier"
+		elseif reasonCounts.missing > 0 then reason = "missing"
+		else reason = "none" end
+		result.reason = reason
+		local stamp = meta.snapshotText and ("（快照时间 " .. tostring(meta.snapshotText) .. "）") or ""
+		if reason == "stale" then
+			result.message = ("行情是 %s 的快照%s，先开拍卖行刷新行情"):format(result.snapshotAgeText, stamp)
+		elseif reason == "outlier" then
+			result.message = ("当前只有异常价%s，先开拍卖行刷新行情"):format(stamp)
+		elseif reason == "missing" then
+			result.message = ("缺价或行情不可用%s，先开拍卖行刷新行情"):format(stamp)
+		else
+			result.message = ("当前没有扣 5%% 手续费后仍盈利的新鲜可信机会%s"):format(stamp)
+		end
+	end
+	return result
 end
 
 -- 手续费固定 5%；本金按铜保存，折扣和最低垫留在用户 DB，不写回生成数据。
@@ -1981,9 +2391,25 @@ local function EvalVendors(pm, settings, ah)
 		e.source = vendor.source
 		e.measured = vendor.price
 		e.priceSource = rec and rec.src or "none"
-		e.priceNote = rec and PriceNote(rec) or "无价"
+		local quality = rec and (rec.quality or PriceQuality(rec)) or PriceQuality(nil)
+		e.priceQuality = quality
+		e.priceFresh = quality.fresh == true
+		e.priceStale = quality.stale == true
+		e.priceOutlier = quality.outlier == true
+		e.priceUsable = quality.usable == true
+		e.priceAgeText = quality.ageText
+		e.priceNote = quality.sourceLabel
 		e.secondPrice = rec and rec.p2
 		e.rank = tonumber(mi.tr) or 0
+		-- 0.25.0：旧价/异常价不生成可做/日利/首批机会，只保留参考展示。
+		if not quality.usable then
+			e.risk = "red"
+			e.daily, e.dailyProfit, e.conservativeDaily = nil, nil, nil
+			e.trialGroups, e.trialItems, e.trialCost = 0, 0, 0
+			e.lowConfidence = true
+			e.reason = quality.state == "outlier" and "异常价，不生成机会"
+				or quality.state == "stale" and "旧价，不生成机会" or "缺价"
+		end
 		if e.source == "measured" then sum.measured = sum.measured + 1 end
 		if e.risk ~= "red" and e.trialGroups > 0 then sum.doable = sum.doable + 1 end
 		if e.risk ~= "red" and e.daily then sum.daily = sum.daily + e.daily end
@@ -2019,6 +2445,13 @@ ns.EvalVendors = EvalVendors
 
 local function RowSource(e, now)
 	if e.bad then return "无价", "gg" end
+	local pq = e.priceQuality
+	if pq then
+		if pq.state == "outlier" then return pq.sourceLabel, "old" end
+		if pq.state == "stale" then return pq.sourceLabel, "old" end
+		if pq.state == "missing" then return "缺价", "gg" end
+		if pq.state == "fresh" then return pq.sourceLabel, "fresh" end
+	end
 	if e.live >= e.total then
 		local age = now - (e.ts or now)
 		return AgeShort(age), age <= 300 and "fresh" or (age <= 3600 and "ok" or "old")
@@ -2077,12 +2510,12 @@ ns.view.onlyTrial = ns.view.onlyTrial == true
 
 local function Filtered(ev)
 	local view = ns.view
-	if not cache.bySk[view.prof] then
+	if view.prof ~= "_all" and not cache.bySk[view.prof] then
 		view.prof = cache.profs[1] and cache.profs[1].sk or nil
 	end
 	local rows, all = {}, {}
 	for _, e in ipairs(ev) do
-		if e.r.sk == view.prof then
+		if view.prof == "_all" or e.r.sk == view.prof then
 			all[#all + 1] = e
 			if ((not view.onlyProfit) or ((e.profit or -1) > 0))
 				and ((not view.onlyActive) or ((e.rank or 0) >= ACTIVE_RANK))
@@ -2310,25 +2743,108 @@ end
 
 local function cardSourceColor(rec, now)
 	if not rec then return RED end
+	local q = rec.quality or PriceQuality(rec, now)
+	if q.state == "missing" then return RED end
+	if q.state == "outlier" or q.state == "stale" then return ORANGE end
 	if rec.src == "ah" then return GREEN end
-	if rec.src == "scan" then
-		local age = now - (rec.t or now)
-		if age <= 300 then return GREEN end
-		if age <= 3600 then return SOFT end
-		return GREY
-	end
+	if rec.src == "scan" then return q.age and q.age <= 300 and GREEN or SOFT end
 	if rec.src == "scan0" then return ORANGE end
-	if rec.src == "none" then return RED end
 	return { 0.62, 0.62, 0.62 }
 end
 
 local function cardPriceShort(rec, now)
 	if not rec then return "缺价" end
-	if rec.src == "ah" then return "搜索" .. AgeShort(math.max(0, now - (rec.t or now))) end
-	if rec.src == "scan" then return "扫描" .. AgeShort(math.max(0, now - (rec.t or now))) end
+	local q = rec.quality or PriceQuality(rec, now)
+	if q.state == "missing" then return "缺价" end
+	if q.state == "outlier" then return "异常价" end
+	if q.state == "stale" then return "旧价" .. q.shortAge end
+	if rec.src == "ah" then return "搜索" .. q.shortAge end
+	if rec.src == "scan" then return "扫描" .. q.shortAge end
 	if rec.src == "scan0" then return "无挂·咕咕" end
-	if rec.src == "none" then return "缺价" end
 	return "咕咕"
+end
+
+local function CompactDateTime(t)
+	if type(t) ~= "number" or type(date) ~= "function" then return nil end
+	local ok, text = pcall(date, "%m-%d %H:%M", t)
+	return ok and text or nil
+end
+
+-- 0.25.0 选品悬停的历史/库存洞察：只在悬停时懒计算，不进冷启动/表格渲染。
+function ns.CraftInsight(itemID, rec, eval)
+	itemID = PriceNum(itemID)
+	if not itemID then return nil end
+	local out = { craftable = 0, missing = {}, untracked = {}, trackedCount = 0 }
+	local inventory = ns.GetInventoryReadOnlyReport and ns.GetInventoryReadOnlyReport({ skipChain = true }) or nil
+	local byID = {}
+	for _, row in ipairs(type(inventory) == "table" and inventory.items or {}) do
+		local id = PriceNum(row.itemID)
+		if id then byID[id] = row end
+	end
+	local recipe = rec and rec.reags and rec or (eval and eval.r) or nil
+	if recipe and type(recipe.reags) == "table" then
+		local craftable
+		for _, reagent in ipairs(recipe.reags) do
+			local id, qty = PriceNum(reagent[1]), math.max(1, PriceNum(reagent[2]) or 1)
+			local row = byID[id]
+			if row then
+				out.trackedCount = out.trackedCount + 1
+				local have = PriceNum(row.physical)
+				if have == nil then have = PriceNum(row.ledger) or 0 end
+				have = math.max(0, have)
+				local per = math.floor(have / qty)
+				if craftable == nil or per < craftable then craftable = per end
+				if have < qty then
+					out.missing[#out.missing + 1] = { itemID = id, name = row.name or ItemName(id),
+						need = qty - have, have = have, tracked = true }
+				end
+			else
+				craftable = 0
+				out.untracked[#out.untracked + 1] = { itemID = id, name = ItemName(id) }
+				out.missing[#out.missing + 1] = { itemID = id, name = ItemName(id), need = qty, have = 0, tracked = false }
+			end
+		end
+		out.craftOps = craftable or 0
+		out.craftable = (craftable or 0) * math.max(1, PriceNum(recipe.out) or 1)
+	end
+	local production = ns.GetProductionReadOnlyReport and ns.GetProductionReadOnlyReport() or nil
+	for _, run in ipairs(type(production) == "table" and production.runs or {}) do
+		if PriceNum(run.itemID) == itemID then
+			local t = PriceNum(run.time) or 0
+			if not out.latestRun or t >= (PriceNum(out.latestRun.time) or 0) then out.latestRun = run end
+			if run.costComplete == true and PriceNum(run.unitCost) and
+				(not out.latestCompleteRun or t >= (PriceNum(out.latestCompleteRun.time) or 0)) then
+				out.latestCompleteRun = run
+			end
+		end
+	end
+	local business = ns.GetBusinessReadOnlyReport and ns.GetBusinessReadOnlyReport() or nil
+	for _, sale in ipairs(type(business) == "table" and business.sales or {}) do
+		if PriceNum(sale.itemID) == itemID then
+			local t = PriceNum(sale.time) or 0
+			if not out.lastSale or t >= (PriceNum(out.lastSale.time) or 0) then out.lastSale = sale end
+		end
+	end
+	local now = type(time) == "function" and time() or 0
+	out.latestRunAgeText = out.latestRun and PriceAgeText(math.max(0, now - (PriceNum(out.latestRun.time) or now))) or nil
+	out.latestRunDateText = out.latestRun and CompactDateTime(PriceNum(out.latestRun.time)) or nil
+	out.latestCompleteRunAgeText = out.latestCompleteRun and PriceAgeText(math.max(0, now - (PriceNum(out.latestCompleteRun.time) or now))) or nil
+	out.latestCompleteRunDateText = out.latestCompleteRun and CompactDateTime(PriceNum(out.latestCompleteRun.time)) or nil
+	out.lastSaleAgeText = out.lastSale and PriceAgeText(math.max(0, now - (PriceNum(out.lastSale.time) or now))) or nil
+	out.lastSaleDateText = out.lastSale and CompactDateTime(PriceNum(out.lastSale.time)) or nil
+	local price = PriceNum(rec and rec.p) or (eval and PriceNum(eval.price)) or 0
+	local data = rawget(_G, "WuxianCraftData") or {}
+	local fee = PriceNum(data.feeRate) or 0.05
+	out.netPrice = price > 0 and price * (1 - fee) or nil
+	if out.latestCompleteRun and out.netPrice and PriceNum(out.latestCompleteRun.unitCost)
+		and out.latestCompleteRun.unitCost > out.netPrice + 1e-9 then
+		out.warnCost = true
+	end
+	if out.lastSale and out.lastSale.costComplete == true and out.lastSale.profit ~= nil
+		and PriceNum(out.lastSale.profit) and out.lastSale.profit < 0 then
+		out.warnLoss = true
+	end
+	return out
 end
 
 function ns.ShowRowTooltip(row, e, pm)
@@ -2790,9 +3306,11 @@ function ns.ShowRowTooltip(row, e, pm)
 		local t = e.targets or {}
 		local valuation = e.valuation or {}
 		local invCells = ns.Inventory and ns.Inventory.DecisionCells and ns.Inventory.DecisionCells(e)
-		local buyKey = invCells and invCells.buyKey or "missing_target"
-		local statusColor = buyKey == "buy" and GREEN
-			or buyKey == "watch" and ORANGE or RED
+		local buyKey = invCells and invCells.buyKey or "missing"
+		local statusColor
+		if buyKey == "lower" or buyKey == "none" then statusColor = GREEN
+		elseif buyKey == "restock" or buyKey == "resale" or buyKey == "stale" then statusColor = ORANGE
+		else statusColor = RED end
 		c.badges:SetText(ColorHex(statusColor)
 			.. (invCells and invCells.badges or ("[" .. (e.status or "待核对") .. "]")) .. "|r")
 		c.badges:ClearAllPoints()
@@ -2825,7 +3343,8 @@ function ns.ShowRowTooltip(row, e, pm)
 			"差异 " .. differenceText, differenceColor)
 		metric(CARD_PAD + tileW + gap, tileW, "目标买价", shortMoney(e.target),
 			"当前 " .. shortMoney(e.currentPrice), GOLD)
-		local buySub = invCells and (invCells.buyLabel .. " · " .. invCells.stockLabel)
+		local buySub = invCells
+			and ((invCells.state == "stale" and "先开拍卖行刷新行情" or invCells.buyLabel) .. " · " .. invCells.stockLabel)
 			or (e.status or "待核对")
 		metric(CARD_PAD + 2 * (tileW + gap), CARD_INNER - 2 * (tileW + gap), "可做次数",
 			qty(e.craftCount), buySub, statusColor)
@@ -2895,9 +3414,14 @@ function ns.ShowRowTooltip(row, e, pm)
 						qty(bestRecipe.use), money(bestRecipe.otherCost), qty(math.max(0, #t.recipes - 1))))
 			y = y - 15
 		end
-		if (t.skipped or 0) > 0 then
+		if (t.skipped or 0) > 0 or (t.excludedAbnormal or 0) > 0 then
 			T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE,
-				("另有 %d 条关联配方因缺价跳过；未知不按 0"):format(t.skipped))
+				("跳过 %d 条（缺价/旧价/异常价）· 剔除异常目标 %d 条 · 封顶≤1.5×参考 %s")
+					:format(t.skipped or 0, t.excludedAbnormal or 0, money(t.cap)))
+			y = y - 15
+		elseif t.cap then
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
+				("目标封顶 ≤1.5×参考 %s（超过视为异常并排除）"):format(money(t.cap)))
 			y = y - 15
 		end
 
@@ -3114,15 +3638,16 @@ function ns.ShowRowTooltip(row, e, pm)
 			(e.lowConfidence or e.risk == "red") and ORANGE or C_FAINT)
 		local vah = NormalizeAH(e.ah) or GetSelectedAH()
 		local vhist = HistoryOf(e.item, vah)
-		local vtrend = vhist and #vhist >= 2 and TrendOf(e.item, vah) or nil
-		section("趋势 / 历史", ("最近 %d/%d 次"):format(vhist and #vhist or 0, HIST_MAX))
+		local vtrend = TrendOf(e.item, vah)
+		section("近7天趋势 / 历史", vtrend and ("近7天 %d 次（总参 %d）"):format(vtrend.windowCount, #vhist)
+			or ("近7天样本不足（共 %d 次）"):format(vhist and #vhist or 0))
 		if not vhist or #vhist == 0 then
 			line("暂无同拍卖行历史同步；本次为 " .. (e.source == "measured" and "实测" or "估算")
 				.. " · " .. AgeStr(e.observedAt or now), C_FAINT)
 		elseif not vtrend then
 			local last = vhist[#vhist]
-			line(("历史 1 次 · 最近同步 %s · 价 %s · 在售 %s；样本不足不判趋势")
-				:format(AgeStr(e.observedAt or now),
+			line(("近7天样本不足，不判趋势；最近同步 %s · 价 %s · 在售 %s")
+				:format(AgeStr(last.t or e.observedAt or now),
 					(last.p or 0) > 0 and MoneyStr(last.p) or "无挂单", tostring(last.q or 0)), C_FAINT)
 		else
 			local lp = vtrend.latest and vtrend.latest.p or 0
@@ -3220,7 +3745,8 @@ function ns.ShowRowTooltip(row, e, pm)
 	-- ①-b 保守估算：旧「日利潜」保留为乐观上限，这里给可行动的保守口径与试单量。
 	if not e.bad then
 		section("保守估算 / 建议试单", e.lowConfidence and "低可信" or nil)
-		local cDaily = e.consDaily and ShortMoney(e.consDaily) or "—"
+		local cDaily = (not e.lowConfidence and e.trusted ~= false and e.consDaily and e.consDaily > 0)
+			and ShortMoney(e.consDaily) or "数据不足"
 		local cUnits = e.consUnits and (tostring(e.consUnits) .. " 件/日") or "—"
 		local cTrial = (e.trial or 0) > 0
 			and (tostring(e.trial) .. " 次 / " .. tostring(e.trialItems or 0) .. " 件") or "不建议"
@@ -3309,12 +3835,17 @@ function ns.ShowRowTooltip(row, e, pm)
 	section("配方 / 概要", AH_LABEL[e.ah or GetSelectedAH()] .. "拍卖行")
 	local sl, sc = RowSource(e, now)
 	local srcCol = SRC_COLOR[sc] or GREY
+	local pq = e.priceQuality
 	local srcTxt
-	if sc == "fresh" or sc == "ok" then srcTxt = "全部实时 · " .. tostring(sl)
-	elseif sc == "old" then srcTxt = "实时较旧 · " .. tostring(sl)
+	if pq then
+		srcTxt = pq.sourceLabel
+		srcCol = pq.state == "fresh" and (pq.source == "ah" and GREEN or SOFT)
+			or (pq.state == "stale" or pq.state == "outlier") and ORANGE or RED
+	elseif sc == "fresh" or sc == "ok" then srcTxt = "全部实时 · " .. tostring(sl)
+	elseif sc == "old" then srcTxt = "旧价/较旧 · " .. tostring(sl)
 	elseif sc == "part" then srcTxt = "部分实时 / 缺价"
 	elseif sc == "absent" then srcTxt = "整服无挂单"
-	elseif sc == "gg" then srcTxt = "咕咕兜底价（本拍卖行）"
+	elseif sc == "gg" then srcTxt = "咕咕快照（本拍卖行）"
 	else srcTxt = "缺价" end
 	local function kv(x, yy, label, val, col, valW)
 		T(x, yy, 52, fonts.small, C_DIM, label)
@@ -3332,6 +3863,89 @@ function ns.ShowRowTooltip(row, e, pm)
 		kv(CARD_PAD, y, "技能", ("黄%d / 灰%d"):format(r.y or 0, r.g or 0)); kv(238, y, "价源", srcTxt, srcCol, 170); y = y - 19
 	else
 		kv(CARD_PAD, y, "技能", ("黄%d / 灰%d"):format(r.y or 0, r.g or 0)); kv(238, y, "价源", srcTxt, srcCol, 170); y = y - 19
+	end
+
+	-- ③-b 库存 / 历史（0.25.0：悬停时懒计算；缺价/未跟踪不当作 0）
+	local ins = ns.CraftInsight and ns.CraftInsight(r.item, r, e) or nil
+	if ins then
+		section("库存 / 历史")
+		local invLine
+		if (ins.trackedCount or 0) == 0 and #ins.untracked > 0 then
+			local names = {}
+			for _, item in ipairs(ins.untracked) do names[#names + 1] = item.name end
+			invLine = "库存可做 0 件 · 相关原料均未跟踪（未跟踪：" .. table.concat(names, "、") .. "）"
+		else
+			invLine = ("库存可做 %d 件"):format(ins.craftable or 0)
+			if #ins.untracked > 0 then
+				local names = {}
+				for _, item in ipairs(ins.untracked) do names[#names + 1] = item.name end
+				invLine = invLine .. " · 未跟踪：" .. table.concat(names, "、")
+			end
+		end
+		T(CARD_PAD, y, CARD_INNER, fonts.small, (ins.craftable or 0) > 0 and GREEN or C_DIM, invLine)
+		y = y - 17
+		if #ins.missing > 0 then
+			local names = {}
+			for _, item in ipairs(ins.missing) do
+				names[#names + 1] = ("%s×%s"):format(item.name, tostring(item.need))
+			end
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM, "缺料：" .. table.concat(names, "、"))
+			y = y - 17
+		end
+		local function whenText(dateText, ageText)
+			if dateText and ageText then return dateText .. "（" .. ageText .. "）" end
+			return dateText or ageText or "时间未知"
+		end
+		if ins.latestRun then
+			if ins.latestCompleteRun and ins.latestCompleteRun.unitCost then
+				local sameRun = not ins.latestRun or not ins.latestCompleteRun
+					or ins.latestRun.id == ins.latestCompleteRun.id
+				local label = sameRun and "最近制作" or "最近完整制作"
+				local txt = ("%s %s · 单件 FIFO 成本 %s"):format(label,
+					whenText(ins.latestCompleteRunDateText, ins.latestCompleteRunAgeText),
+					MoneyStr(ins.latestCompleteRun.unitCost))
+				T(CARD_PAD, y, CARD_INNER, fonts.small, ins.warnCost and ORANGE or C_DIM, txt)
+				y = y - 17
+				if ins.warnCost then
+					T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE,
+						("成本警告：高于当前扣费净价 %s"):format(MoneyStr(ins.netPrice or 0)))
+					y = y - 17
+				end
+			else
+				T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
+					("最近制作 %s · 成本未完整（不计单件成本）"):format(
+						whenText(ins.latestRunDateText, ins.latestRunAgeText)))
+				y = y - 17
+			end
+		else
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_FAINT, "最近制作 —（暂无该产物制作记录）")
+			y = y - 17
+		end
+		if ins.lastSale then
+			local qty = PriceNum(ins.lastSale.quantity) or 0
+			local gross = PriceNum(ins.lastSale.gross) or 0
+			local unit = qty > 0 and gross / qty or nil
+			local txt = ("最近销售 %s · 单价 %s ×%s"):format(
+				whenText(ins.lastSaleDateText, ins.lastSaleAgeText),
+				unit and MoneyStr(unit) or "—", tostring(qty))
+			T(CARD_PAD, y, CARD_INNER, fonts.small, ins.warnLoss and ORANGE or C_DIM, txt)
+			y = y - 17
+			if ins.warnLoss then
+				T(CARD_PAD, y, CARD_INNER, fonts.small, ORANGE,
+					("亏损警告：最近成交亏损 %s"):format(MoneyStr(ins.lastSale.profit or 0)))
+				y = y - 17
+			end
+		else
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_FAINT, "最近销售 —（销售流水无记录）")
+			y = y - 17
+		end
+		local refPrice = e.ref
+		if refPrice and refPrice > 0 then
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_DIM,
+				("7日参考 %s%s"):format(MoneyStr(refPrice),
+					pq and pq.state == "outlier" and " · 当前价偏离参考超3倍，已排除" or ""))
+			y = y - 17
+		end
 	end
 
 	-- ④ 材料 / 售价 表格（名称 | 数量 | 小计 | 价源 | 较上次）
@@ -3389,41 +4003,50 @@ function ns.ShowRowTooltip(row, e, pm)
 		tableRow("售价 " .. ItemName(p[1]), "×" .. tostring(p[2]), pr * p[2], p[1], true)
 	end
 
-	-- ⑤ 趋势（最新 / 较上次 / 均值 / 区间 / 最近同步）
+	-- ⑤ 近7天趋势（只使用最近 7×24h 时间窗样本；样本不足不冒充趋势）
 	local hist = HistoryOf(r.item, e.ah)
+	local tr = TrendOf(r.item, e.ah)
 	if hist and #hist >= 2 then
-		local tr = e.tr or TrendOf(r.item, e.ah)
-		section(("趋势 · 最近 %d 次同步"):format(#hist))
-		T(200, y - 1, 128, fonts.small, C_FAINT, "最新", "RIGHT")
-		T(336, y - 1, 128, fonts.small, C_FAINT, "较上次", "RIGHT")
-		y = y - 19
-		local last = hist[#hist]
-		local lp, lq = last.p or 0, last.q or 0
-		local pChg = tr and tr.priceChg or nil
-		local qChg = tr and tr.qtyChg or nil
-		-- 价
-		local pTxt, pCol = "—", C_FAINT
-		if lp > 0 and pChg then
-			pTxt = ShortPct(pChg) .. (pChg > 0 and " ▲" or (pChg < 0 and " ▼" or ""))
-			pCol = pChg > 0 and GREEN or (pChg < 0 and RED or GREY)
-		end
-		T(CARD_PAD, y - 2, 22, fonts.body, C_DIM, "价")
-		T(200, y - 2, 128, fonts.body, lp > 0 and C_WHITE or RED, lp > 0 and MoneyStr(lp) or "无挂单", "RIGHT")
-		T(336, y - 2, 128, fonts.body, pCol, pTxt, "RIGHT")
-		sparkRow(function(h) return h.p end, y, hist, GREEN, RED)
-		y = y - 22
-		-- 量
-		local qTxt, qCol = "—", C_FAINT
-		if qChg then
-			qTxt = ShortPct(qChg) .. (qChg > 0 and " ▲" or (qChg < 0 and " ▼" or ""))
-			qCol = qChg > 0 and ORANGE or (qChg < 0 and SOFT or GREY)
-		end
-		T(CARD_PAD, y - 2, 22, fonts.body, C_DIM, "量")
-		T(200, y - 2, 128, fonts.body, C_WHITE, ("%d 件"):format(lq), "RIGHT")
-		T(336, y - 2, 128, fonts.body, qCol, qTxt, "RIGHT")
-		sparkRow(function(h) return h.q end, y, hist, ORANGE, SOFT)
-		y = y - 22
-		if tr then
+		local samples = tr and tr.samples or nil
+		section(tr and ("近7天趋势 · %d 次扫描（总 %d 次）"):format(#samples, #hist)
+			or ("近7天趋势 · 样本不足（共 %d 次）"):format(#hist))
+		if not tr or not samples or #samples < 2 then
+			local last = hist[#hist]
+			T(CARD_PAD, y, CARD_INNER, fonts.small, C_FAINT,
+				("近7天样本不足，不判趋势；最近同步 %s %s/%d"):format(
+					AgeShort(math.max(0, now - (last.t or now))),
+					(last.p or 0) > 0 and MoneyStr(last.p) or "无", last.q or 0))
+			y = y - 18
+		else
+			T(200, y - 1, 128, fonts.small, C_FAINT, "最新", "RIGHT")
+			T(336, y - 1, 128, fonts.small, C_FAINT, "较上次", "RIGHT")
+			y = y - 19
+			local last = samples[#samples]
+			local lp, lq = last.p or 0, last.q or 0
+			local pChg = tr.priceChg
+			local qChg = tr.qtyChg
+			-- 价
+			local pTxt, pCol = "—", C_FAINT
+			if lp > 0 and pChg then
+				pTxt = ShortPct(pChg) .. (pChg > 0 and " ▲" or (pChg < 0 and " ▼" or ""))
+				pCol = pChg > 0 and GREEN or (pChg < 0 and RED or GREY)
+			end
+			T(CARD_PAD, y - 2, 22, fonts.body, C_DIM, "价")
+			T(200, y - 2, 128, fonts.body, lp > 0 and C_WHITE or RED, lp > 0 and MoneyStr(lp) or "无挂单", "RIGHT")
+			T(336, y - 2, 128, fonts.body, pCol, pTxt, "RIGHT")
+			sparkRow(function(h) return h.p end, y, samples, GREEN, RED)
+			y = y - 22
+			-- 量
+			local qTxt, qCol = "—", C_FAINT
+			if qChg then
+				qTxt = ShortPct(qChg) .. (qChg > 0 and " ▲" or (qChg < 0 and " ▼" or ""))
+				qCol = qChg > 0 and ORANGE or (qChg < 0 and SOFT or GREY)
+			end
+			T(CARD_PAD, y - 2, 22, fonts.body, C_DIM, "量")
+			T(200, y - 2, 128, fonts.body, C_WHITE, ("%d 件"):format(lq), "RIGHT")
+			T(336, y - 2, 128, fonts.body, qCol, qTxt, "RIGHT")
+			sparkRow(function(h) return h.q end, y, samples, ORANGE, SOFT)
+			y = y - 22
 			local p1 = {}
 			if tr.priceVsAvg then p1[#p1 + 1] = "价 " .. ShortPct(tr.priceVsAvg) end
 			if tr.qtyVsAvg then p1[#p1 + 1] = "量 " .. ShortPct(tr.qtyVsAvg) end
@@ -3440,24 +4063,24 @@ function ns.ShowRowTooltip(row, e, pm)
 				T(94, y, 370, fonts.small, C_DIM, table.concat(p2, " · "))
 				y = y - 18
 			end
-		end
-		local parts, txt = {}, ""
-		for i = #hist, math.max(1, #hist - 2), -1 do
-			local h = hist[i]
-			local one = ("%s %s/%d"):format(AgeShort(math.max(0, now - (h.t or now))),
-				(h.p or 0) > 0 and MoneyStr(h.p) or "无", h.q or 0)
-			local cand = #parts == 0 and one or (txt .. " · " .. one)
-			if Fits(c, fonts.small, cand, 370) == cand then
-				parts[#parts + 1] = one
-				txt = cand
-			else
-				break
+			local parts, txt = {}, ""
+			for i = #samples, math.max(1, #samples - 2), -1 do
+				local h = samples[i]
+				local one = ("%s %s/%d"):format(AgeShort(math.max(0, now - (h.t or now))),
+					(h.p or 0) > 0 and MoneyStr(h.p) or "无", h.q or 0)
+				local cand = #parts == 0 and one or (txt .. " · " .. one)
+				if Fits(c, fonts.small, cand, 370) == cand then
+					parts[#parts + 1] = one
+					txt = cand
+				else
+					break
+				end
 			end
-		end
-		if txt ~= "" then
-			T(CARD_PAD, y, 76, fonts.small, C_FAINT, "最近同步")
-			T(94, y, 370, fonts.small, C_FAINT, txt)
-			y = y - 18
+			if txt ~= "" then
+				T(CARD_PAD, y, 76, fonts.small, C_FAINT, "最近同步")
+				T(94, y, 370, fonts.small, C_FAINT, txt)
+				y = y - 18
+			end
 		end
 	end
 
@@ -3853,6 +4476,46 @@ local function SelectPickRow(row)
 	ns.UpdatePickActionBar()
 end
 
+-- 0.25.0 今日机会卡动作：选中制造配方并跳到对应页（只改界面与选中，不打开制作面板/不搜索）。
+function ns.FocusCraftItem(itemID, sk, sp)
+	itemID, sk, sp = PriceNum(itemID), PriceNum(sk), PriceNum(sp)
+	local w = ns.window
+	if not w then return false, "no_window" end
+	if not itemID then return false, "invalid_item" end
+	local pm = GetPriceMap(GetSelectedAH())
+	local ev = GetEval(pm)
+	local target
+	for _, e in ipairs(ev) do
+		if e.r and e.r.item == itemID and (not sk or sk == 0 or e.r.sk == sk)
+			and (not sp or sp == 0 or (PriceNum(e.r.sp) or 0) == sp) then
+			target = e
+			break
+		end
+	end
+	if not target then
+		for _, e in ipairs(ev) do
+			if e.r and e.r.item == itemID then target = e; break end
+		end
+	end
+	if not target then return false, "not_found" end
+	ns.SetMode("craft")
+	ns.view.prof = target.r.sk
+	local rows = Filtered(ev)
+	local index
+	for i, e in ipairs(rows) do if e == target then index = i; break end end
+	if not index then
+		ns.view.onlyProfit, ns.view.onlyActive, ns.view.onlyTrial, ns.view.onlyMine = false, false, false, false
+		rows = Filtered(ev)
+		for i, e in ipairs(rows) do if e == target then index = i; break end end
+	end
+	if not index then return false, "not_found" end
+	ns.view.page = math.max(1, math.ceil(index / ROWS_PER_PAGE))
+	ns.pickSelection = ns.pickSelection or {}
+	ns.pickSelection.craft = PickKey("craft", target)
+	ns.Render()
+	return true, target
+end
+
 function ns.SetMode(mode)
 	mode = MODE_ALIAS[mode] or mode
 	ns.mode = MODE_VALID[mode] and mode or "today"
@@ -3881,7 +4544,8 @@ function ns.SetMode(mode)
 		if vendor then h:Show() else h:Hide() end
 	end
 	for _, item in ipairs({ w.tabBar, w.filter, w.filterLabel, w.filterActive, w.filterActiveLabel,
-		w.filterMine, w.filterMineLabel, w.filterTrial, w.filterTrialLabel }) do
+		w.filterMine, w.filterMineLabel, w.filterTrial, w.filterTrialLabel,
+		w.filterAllProf, w.filterAllProfLabel }) do
 		if item then
 			if craft then item:Show() else item:Hide() end
 		end
@@ -3929,7 +4593,7 @@ function ns.SetPageSummary(text, tip)
 	end
 end
 
-local WINDOW_VER = "0.24.0"
+local WINDOW_VER = "0.25.0"
 local function MakeWindow()
 	local w = ns.window
 	if w and w._craftVer ~= WINDOW_VER then
@@ -4129,6 +4793,29 @@ local function MakeWindow()
 		lbl:SetTextColor(0.9, 0.9, 0.9)
 		w.filterMine = cb
 		w.filterMineLabel = lbl
+	end
+
+	-- 全部职业（跨专业查看制造配方；简单 toggle，不改变默认专业页签）
+	if not w.filterAllProf then
+		local cb = CreateFrame("CheckButton", nil, w, "UICheckButtonTemplate")
+		cb:SetSize(20, 20)
+		cb:SetPoint("TOPRIGHT", w, "TOPRIGHT", -338, -56)
+		cb:SetScript("OnClick", function(self)
+			if ns.ClearPickSelection then ns.ClearPickSelection("craft") end
+			if self:GetChecked() == true then
+				ns.view.prof = "_all"
+			elseif ns.view.prof == "_all" then
+				ns.view.prof = cache.profs[1] and cache.profs[1].sk or nil
+			end
+			ns.view.page = 1
+			ns.Render()
+		end)
+		local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		lbl:SetPoint("RIGHT", cb, "LEFT", -2, 0)
+		lbl:SetText("全部职业")
+		lbl:SetTextColor(0.9, 0.9, 0.9)
+		w.filterAllProf = cb
+		w.filterAllProfLabel = lbl
 	end
 
 	-- 只看可试（建议试单 1-3 件；冲突/未知需求也可能给 1 件验证，不新增列，放在筛选区第二行右侧）
@@ -4479,9 +5166,9 @@ function ns.RenderAHSelector()
 		local info = ns.auctionHouse or ns.DetectAuctionHouse()
 		local hint = ""
 		if info and info.source == "fallback" then
-			hint = info.ah and ("⚠位置未知·回退" .. AH_LABEL[info.ah]) or "⚠位置未知·无阵营"
+			hint = info.ah and ("位置未知·回退" .. AH_LABEL[info.ah]) or "位置未知·无阵营"
 		elseif not info or info.source == "unknown" or not info.ah then
-			hint = "⚠拍卖行未识别"
+			hint = "注意：拍卖行未识别"
 		end
 		if hint ~= "" then
 			FitText(w.ahHint, hint, 160)
@@ -4558,7 +5245,13 @@ local function FillVendorRow(row, e)
 			TightMoney(a, true) .. "/" .. p .. TightMoney(b, true)
 	end
 	local cr, cg, cb = QualityColor(e.q or 1)
-	local stockMark = e.source ~= "measured" and "估算·未测" or (e.limited and "实测·限量" or "实测·不限量")
+	local stockMark = e.source ~= "measured" and "种子待实测·估算" or (e.limited and "实测·限量" or "实测·不限量")
+	local pq = e.priceQuality
+	if pq and pq.state == "stale" then stockMark = stockMark .. "·旧价" .. tostring(pq.shortAge or "?")
+	elseif pq and pq.state == "outlier" then stockMark = stockMark .. "·异常" .. tostring(pq.shortAge or "?")
+	elseif pq and pq.state == "fresh" then
+		stockMark = stockMark .. "·" .. tostring(pq.sourceName or "?") .. tostring(pq.shortAge or "?")
+	elseif pq and pq.state == "missing" then stockMark = stockMark .. "·缺价" end
 	row.nameFull = e.name or ""
 	local fullNameText = ("%s(%d) %s"):format(e.name, e.stack, stockMark)
 	put("name", fullNameText, { cr, cg, cb })
@@ -4586,7 +5279,11 @@ local function FillVendorRow(row, e)
 		TightMoney(e.breakEven) .. "/" .. padCompact .. pctFull,
 		TightMoney(e.breakEven, true) .. "/" .. padBare .. pctTight)
 	put("units", (e.units and ShortQty(e.units) or "—") .. "/" .. ShortQty(e.qty))
-	put("consDaily", e.daily and ShortMoney(e.daily) or "—", e.daily and GREEN or GREY)
+	if e.trusted ~= false and not e.lowConfidence and e.daily and e.daily > 0 then
+		put("consDaily", ShortMoney(e.daily), GREEN)
+	else
+		put("consDaily", "数据不足", e.lowConfidence and RED or GREY)
+	end
 	local riskCol, riskName = RED, "红"
 	if e.risk == "yellow" then riskCol, riskName = ORANGE, "黄" elseif e.risk == "green" then riskCol, riskName = GREEN, "绿" end
 	put("batch", e.trialGroups .. "组·" .. riskName, riskCol)
@@ -4603,15 +5300,21 @@ local function RenderVendor(w)
 	for key, cb in pairs(w.vendorFilters) do cb:SetChecked(ns.vendorView[key] == true) end
 	local eval = ns.GetVendorEval(pm, settings, ah)
 	local sum = eval.summary
-	FitText(w.sub, "选品 · 商人套利", 270)
+	local vmeta = type(pm) == "table" and type(pm.meta) == "table" and pm.meta or {}
+	local vSnapText = tostring(vmeta.snapshotText or "时间未知")
+	local vSnapAge = tostring(vmeta.snapshotAgeText or "时间未知")
+	local vSnapFresh = vmeta.snapshotFresh == true
+	FitText(w.sub, "选品 · 商人套利 · 快照" .. vSnapAge, 270)
 	if ns.SetPageSummary then
 		ns.SetPageSummary(("可做 %d/%d · 保守日利 %s · 首批占用 %s"):format(
-				sum.doable, sum.total, ShortMoney(sum.daily), ShortMoney(sum.occupied)), {
+				sum.doable, sum.total, sum.doable > 0 and ShortMoney(sum.daily) or "数据不足", ShortMoney(sum.occupied)), {
 			title = "商人套利摘要",
 			lines = {
 				("可信容量 %s · 日操作 %.1f组 · 距1000G %s"):format(
 					ShortMoney(sum.capacity), sum.dailyGroups or 0, ShortMoney(sum.gap)),
-				("实测 %d/%d · 首批仅验证成交，不自动购买；选中行后点「拍卖行搜索」。"):format(
+				("行情快照 %s（%s）· %s"):format(vSnapText, vSnapAge,
+					vSnapFresh and "新鲜" or "较旧；先开拍卖行刷新行情/更新数据"),
+				("实测 %d/%d（其余为种子估算）· 旧价/异常价不做机会；首批仅验证成交，不自动购买。"):format(
 					sum.measured or 0, sum.total),
 				"首批只验证成交，不是满仓、复利或承诺收益；押金/上架费/撤单损耗未计。",
 				IdentityText(),
@@ -4664,8 +5367,18 @@ local function RenderVendor(w)
 		w.pickSelectedEval = selectedEval
 	end
 	if ns.UpdatePickActionBar then ns.UpdatePickActionBar() end
-	local source = sum.measured > 0 and ("实测 %d/%d"):format(sum.measured, sum.total) or "种子待实测"
-	FitText(w.note, ("商人 %d 种（%s）· 首批仅验证成交，不自动购买；选中行后点「拍卖行搜索」"):format(sum.total, source), 990)
+	local latestMeasured
+	for _, row in ipairs(eval.rows or {}) do
+		local at = tonumber(row.observedAt)
+		if row.source == "measured" and at and (not latestMeasured or at > latestMeasured) then latestMeasured = at end
+	end
+	local source = sum.measured > 0
+		and (("实测 %d/%d"):format(sum.measured, sum.total)
+			.. (latestMeasured and (" · 最近实测 " .. PriceAgeText(math.max(0, time() - latestMeasured))) or ""))
+		or "种子待实测（估算）"
+	local vStale = vSnapFresh and "" or " · 旧价·先开拍卖行刷新行情"
+	FitText(w.note, ("行情快照 %s（%s）%s · 商人 %d 种（%s）· 首批仅验证成交，不自动购买；选中行后点「拍卖行搜索」"):format(
+		vSnapText, vSnapAge, vStale, sum.total, source), 990)
 	w.pageText:SetText(("第 %d / %d 页 · 显示 %d 种"):format(view.page, view.pages, #rows))
 end
 
@@ -4703,6 +5416,7 @@ function ns.Render(force)
 	if w.filterActive then w.filterActive:SetChecked(ns.view.onlyActive == true) end
 	if w.filterTrial then w.filterTrial:SetChecked(ns.view.onlyTrial == true) end
 	if w.filterMine then w.filterMine:SetChecked(ns.view.onlyMine == true) end
+	if w.filterAllProf then w.filterAllProf:SetChecked(ns.view.prof == "_all") end
 
 	local ah = GetSelectedAH()
 	local pm = GetPriceMap(ah)
@@ -4714,9 +5428,11 @@ function ns.Render(force)
 	local now = time()
 	if view.sort == "trend" or view.sort == "src" then view.sort, view.desc = "profit", true end
 
-	local profName = tostring(view.prof or "")
-	for _, p in ipairs(cache.profs or {}) do
-		if p.sk == view.prof then profName = p.name end
+	local profName = view.prof == "_all" and "全部职业" or tostring(view.prof or "")
+	if view.prof ~= "_all" then
+		for _, p in ipairs(cache.profs or {}) do
+			if p.sk == view.prof then profName = p.name end
+		end
 	end
 	local total = #all
 	local profitCount = 0
@@ -4731,26 +5447,31 @@ function ns.Render(force)
 	local srcInfo = #parts > 0 and table.concat(parts, " · ") or ("咕咕 " .. tostring(pm.observed or "未抓"))
 	local histN = SyncCount(GetDB(), pm.ah)
 	local craftSummary = ns.Dashboard and ns.Dashboard.CraftSummary and ns.Dashboard.CraftSummary(all) or { maxDaily = 0 }
-	local bestText, summaryText = "", "暂无盈利配方"
+	local bestText, summaryText = "", "暂无实时机会"
 	if craftSummary.profitBest then
 		local best = craftSummary.profitBest
+		local dailyText = best.consDaily and best.consDaily > 0 and ShortMoney(best.consDaily) or "数据不足"
 		bestText = ("最赚 %s · 单件利 %s · 保守日利 %s · 利润率 %s · 可试 %s件 ｜ ")
 			:format(best.r and best.r.name or "—", MoneyStr(best.profit),
-				best.consDaily and ShortMoney(best.consDaily) or "—",
-				ShortPct(best.roi), tostring(best.trialItems or "—"))
+				dailyText, ShortPct(best.roi), tostring(best.trialItems or "—"))
 		summaryText = ("最赚 %s · 保守日利 %s · 可试 %s件"):format(
-			best.r and best.r.name or "—", best.consDaily and ShortMoney(best.consDaily) or "—",
-			tostring(best.trialItems or "—"))
+			best.r and best.r.name or "—", dailyText, tostring(best.trialItems or "—"))
+	else
+		bestText = "暂无实时机会（需新鲜非异常价 + 可信保守日利）｜ "
 	end
-	local craftMeta = (IdentityText() .. " · %s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条"):format(
-		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total)
+	local snapText = meta.snapshotText and ("快照 " .. tostring(meta.snapshotText)
+		.. "（" .. tostring(meta.snapshotAgeText or "时间未知") .. "）") or "快照时间未知"
+	local craftMeta = (IdentityText() .. " · %s · 实时 %d/%d 种（%s）· 同步记录 %d/%d 次 · 手续费 %d%% · 盈利 %d/%d 条 · %s"):format(
+		profName, liveN, trackedN, srcInfo, histN, HIST_MAX, math.floor((d.feeRate or 0.05) * 100 + 0.5), profitCount, total, snapText)
 	FitText(w.sub, "选品 · 制造配方 · " .. profName, 270)
 	if ns.SetPageSummary then
 		ns.SetPageSummary(summaryText, {
 			title = "选品摘要",
 			lines = {
 				bestText .. craftMeta,
-				"当前表 8 列：物品|成本|售价|利润|利润率|在售|活跃|保守日利；趋势/价源/公式/原料见悬停卡。",
+				("行情%s · 旧价/异常价只作参考，不生成目标/可买/最赚信号；旧价先开拍卖行刷新行情。"):format(
+					meta.snapshotFresh and "新鲜" or "较旧"),
+				"当前表 8 列：物品|成本|售价|利润|利润率|在售|活跃|保守日利；库存可做/最近FIFO成本/最近销售/7日参考见悬停卡。",
 				"点击行只选中并高亮，再用操作条「拍卖行搜索」或「看配方」；不自动搜索/打开制作面板。",
 				("保守日利为可信估算；可试单最多%d件。"):format(TRIAL_MAX),
 			},
@@ -4809,8 +5530,28 @@ function ns.Render(force)
 			else
 				FitCellText(fs.cost, COL_W.cost, MoneyStr(e.cost), TightMoney(e.cost))
 				fs.cost:SetTextColor(0.85, 0.85, 0.85)
-				FitCellText(fs.price, COL_W.price, MoneyStr(e.price), TightMoney(e.price))
-				fs.price:SetTextColor(1, 1, 1)
+				local priceText, priceCol = MoneyStr(e.price), { 1, 1, 1 }
+				local priceCompact, priceUltra = TightMoney(e.price), TightMoney(e.price, true)
+				local pq = e.priceQuality
+				if pq and pq.state == "stale" then
+					local marker = "旧价" .. tostring(pq.shortAge or "?")
+					priceText, priceCompact, priceUltra = marker .. " " .. priceText, marker .. TightMoney(e.price), "旧价" .. TightMoney(e.price, true)
+					priceCol = ORANGE
+				elseif pq and pq.state == "outlier" then
+					local marker = "异常" .. tostring(pq.shortAge or "?")
+					priceText, priceCompact, priceUltra = marker .. " " .. priceText, marker .. TightMoney(e.price), "异常" .. TightMoney(e.price, true)
+					priceCol = ORANGE
+				elseif pq and pq.state == "missing" then
+					priceText, priceCompact, priceUltra = "缺价", "缺价", "缺价"
+					priceCol = RED
+				elseif pq and pq.state == "fresh" then
+					local marker = tostring(pq.sourceName or "") .. tostring(pq.shortAge or "")
+					priceText = marker .. " " .. priceText
+					priceCompact = marker .. TightMoney(e.price)
+					priceUltra = tostring(pq.sourceName or "") .. TightMoney(e.price, true)
+				end
+				FitCellText(fs.price, COL_W.price, priceText, priceCompact, priceUltra)
+				fs.price:SetTextColor(priceCol[1], priceCol[2], priceCol[3])
 				local pr = e.profit or 0
 				local pc = pr > 0 and GREEN or RED
 				FitCellText(fs.profit, COL_W.profit, MoneyStr(pr), TightMoney(pr))
@@ -4838,10 +5579,10 @@ function ns.Render(force)
 				fs.active:SetTextColor(GREY[1], GREY[2], GREY[3])
 			end
 			local consTxt, consCol
-			if e.consDaily and e.consDaily > 0 then
+			if not e.lowConfidence and e.trusted ~= false and e.consDaily and e.consDaily > 0 then
 				consTxt, consCol = ConservativeCellText(e.consDaily, e.trial), GREEN
 			else
-				consTxt, consCol = ConservativeCellText(nil, e.trial), e.lowConfidence and RED or GREY
+				consTxt, consCol = "数据不足", e.lowConfidence and RED or GREY
 			end
 			fs.consDaily:SetText(consTxt)
 			fs.consDaily:SetTextColor(consCol[1], consCol[2], consCol[3])
@@ -4868,8 +5609,11 @@ function ns.Render(force)
 	if ns.UpdatePickActionBar then ns.UpdatePickActionBar() end
 
 	w.pageText:SetText(("第 %d / %d 页"):format(view.page, pages))
-	FitText(w.note, ("排序：%s %s · 显示 %d / %d 条 · 保守日利只给可信估算 · 可试单最多%d件 · 悬停看公式/趋势/价源 · 选中行后用操作条"):format(
-		SORT_LABELS[view.sort] or tostring(view.sort), SortDirText(view.sort, view.desc), #rows, total, TRIAL_MAX), 990)
+	local craftSnapAge = tostring(meta.snapshotAgeText or "时间未知")
+	local craftStale = meta.snapshotFresh == true and "" or "·旧价·先开拍卖行刷新行情"
+	FitText(w.note, ("排序：%s %s · 显示 %d/%d · 旧价/异常价仅参考 · 保守日利仅可信 · 快照%s%s · 悬停看详情"):format(
+		SORT_LABELS[view.sort] or tostring(view.sort), SortDirText(view.sort, view.desc), #rows, total,
+		craftSnapAge, craftStale), 990)
 	ns.RenderHeaders()
 end
 
@@ -5572,7 +6316,11 @@ WB:Expose("trend", function(args)
 	if tr then
 		out.trend = { n = tr.n, priceChg = tr.priceChg, qtyChg = tr.qtyChg, priceVsAvg = tr.priceVsAvg,
 			qtyVsAvg = tr.qtyVsAvg, avgP = tr.avgP, avgQ = tr.avgQ, pmin = tr.pmin, pmax = tr.pmax,
-			ups = tr.ups, downs = tr.downs }
+			ups = tr.ups, downs = tr.downs, windowDays = tr.windowDays, windowStart = tr.windowStart,
+			windowCount = tr.windowCount, scanCount = tr.scanCount, samples = {} }
+		for i, sample in ipairs(tr.samples or {}) do
+			out.trend.samples[i] = { t = sample.t, p = sample.p, q = sample.q }
+		end
 	end
 	return out
 end, "某个物品在指定拍卖行的同步历史（最近最多 11 次：时间/最低价/在售量）与趋势；args: {item, ah}")

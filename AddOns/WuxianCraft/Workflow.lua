@@ -1,7 +1,7 @@
--- 无限千金（WuxianCraft）0.24.0：统一窗口壳、生产/复盘分页与经营驾驶舱
+-- 无限千金（WuxianCraft）0.25.0：统一窗口壳、今日机会/进度/待处理、生产/复盘分页与经营驾驶舱
 -- 自动销售同步只写销售/库存流水；流程页仍只读取现有经营/库存报告，不生成生产计划，不触发交易或制作。
 local addonName, ns = ...
-local UI_VER = "0.24.0"
+local UI_VER = "0.25.0"
 local TARGET_COPPER = 10000000
 local STAGE = {
 	today = { "todayFrame", "今日经营 · 从现有账目看下一步" },
@@ -628,38 +628,111 @@ end
 
 local function MakeToday()
 	local f = Page("todayFrame")
-	f.conclusion = DashboardUI.Conclusion(f, 16, -56, 978)
-	f.title, f.summary = f.conclusion.title, f.conclusion.detail
-	f.kpis = {}
-	for index = 1, 4 do f.kpis[index] = DashboardUI.Metric(f, 16 + (index - 1) * 246, -96, 230, 58) end
-	f.daily = DashboardUI.DailyBars(f, 16, -162, 978, 136)
-	Label(f, nil, "行动清单 · 保留原待办口径 · 点击右侧跳转", 20, -302, 970, { 0.98, 0.9, 0.65 })
-	f.todos, f.todoButtons = {}, {}
-	local specs = {
-		{ "stock", "待备料", "inventory", "实盘未知或账实不一致的关注原料；没有计划缺口就不生成采购数。", "去备料" },
-		{ "produce", "待生产", "produce", "当前没有生产计划/MRP 数据；待生产 —，不会伪造生产单。", "去生产" },
-		{ "sales", "待记销售", "business", "Journalator/TSM 自动同步已接入；没有可核对的未记成交队列时保持 —，手工入口仍可兜底。", "去记销售" },
-		{ "review", "待复盘", "review", "未知成本、无销售数据或周转样本不足时提示复盘。", "去复盘" },
-	}
-	for index, spec in ipairs(specs) do
-		local y = -320 - (index - 1) * 32
-		local band = f:CreateTexture(nil, "BACKGROUND")
-		band:SetPoint("TOPLEFT", f, "TOPLEFT", 16, y)
-		band:SetSize(978, 27)
-		band:SetColorTexture(1, 1, 1, 0.025)
-		f.todos[index] = Label(f, nil, spec[2] .. " · " .. spec[4], 24, y - 6, 850)
-		local mode = spec[3]
-		f.todoButtons[mode] = Button(f, spec[5], 882, y - 2, 104, function()
-			ns.SetMode(mode)
-			if mode == "business" and ns.OpenSaleDrawer then ns.OpenSaleDrawer() end
+	f.oppTitle = Label(f, "oppTitle", "今日机会 · 跨已学专业 · 最多3条", 16, -52, 350, { 0.98, 0.9, 0.65 })
+	f.snapshot = Label(f, "snapshot", "行情快照 —", 380, -52, 600, { 0.82, 0.82, 0.82 })
+	f.snapshot:SetJustifyH("RIGHT")
+	local cardW, cardH = 310, 104
+	f.cards = {}
+	local function cardX(index) return 16 + (index - 1) * 323 end
+	for index = 1, 3 do
+		local x = cardX(index)
+		local card = { index = index }
+		card.bg = f:CreateTexture(nil, "BACKGROUND")
+		card.bg:SetPoint("TOPLEFT", f, "TOPLEFT", x, -70)
+		card.bg:SetSize(cardW, cardH)
+		card.bg:SetColorTexture(1, 1, 1, 0.038)
+		card.accent = f:CreateTexture(nil, "ARTWORK")
+		card.accent:SetPoint("TOPLEFT", f, "TOPLEFT", x, -70)
+		card.accent:SetSize(3, cardH)
+		card.accent:SetColorTexture(0.28, 0.62, 0.42, 0.95)
+		card.title = Label(f, nil, "—", x + 9, -75, cardW - 18, { 0.98, 0.95, 0.86 })
+		card.line1 = Label(f, nil, "—", x + 9, -93, cardW - 18)
+		card.line2 = Label(f, nil, "—", x + 9, -110, cardW - 18)
+		card.line3 = Label(f, nil, "—", x + 9, -127, cardW - 18, { 0.82, 0.82, 0.82 })
+		card.recipe = Button(f, "看配方", x + 8, -148, 70, function()
+			local item = f.cards[index].item
+			if item and ns.FocusCraftItem then ns.FocusCraftItem(item.itemID, item.prof, item.sp) end
 		end)
+		card.stock = Button(f, "去备料", x + 84, -148, 70, function()
+			local item = f.cards[index].item
+			if not item then return end
+			local focusID = item.focusItemID or item.itemID
+			local ok = ns.FocusInventoryItem and ns.FocusInventoryItem(focusID)
+			if not ok and ns.SetMode then ns.SetMode("inventory") end
+		end)
+		card.recipe:SetSize(70, 20)
+		card.stock:SetSize(70, 20)
+		f.cards[index] = card
 	end
-	f.todoEmpty = Label(f, "todoEmpty", "—", 20, -448, 970, { 1, 0.75, 0.3 })
-	f.empty = f.todoEmpty
-	f.status = Label(f, "status", "自然日图表与滚动7日分开；无写操作，未知生产/待记销售数量保持 —。", 20, -472, 970)
+	f.oppEmpty = Label(f, "oppEmpty", "—", 20, -94, 958, { 1, 0.75, 0.3 })
+
+	f.progressTitle = Label(f, "progressTitle", "今日进度 · 本地自然日 · 今日净回款 / 利润 / 成本覆盖", 16, -186, 440, { 0.98, 0.9, 0.65 })
+	f.targetLabel = Label(f, nil, "目标(金)", 720, -187, 88, { 0.82, 0.82, 0.82 })
+	f.targetInput = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+	f.targetInput:SetSize(70, 20)
+	f.targetInput:SetPoint("TOPLEFT", f, "TOPLEFT", 812, -183)
+	f.targetInput:SetAutoFocus(false)
+	f.targetInput:SetJustifyH("LEFT")
+	f.targetInput:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+	f.targetInput:SetScript("OnEnterPressed", function(self)
+		self:ClearFocus()
+		local ok = ns.SetTodayTargetGold and ns.SetTodayTargetGold(self:GetText())
+		if ok then ns.Render() else
+			local target = ns.GetTodayTarget and ns.GetTodayTarget() or TARGET_COPPER
+			self:SetText(("%.4f"):format(target / 10000):gsub("0+$", ""):gsub("%.$", ""))
+		end
+	end)
+	f.targetInput:SetScript("OnEditFocusLost", function(self)
+		local ok = ns.SetTodayTargetGold and ns.SetTodayTargetGold(self:GetText())
+		if ok then ns.Render() end
+	end)
+	f.targetButton = Button(f, "设置目标", 886, -182, 74, function()
+		local ok = ns.SetTodayTargetGold and ns.SetTodayTargetGold(f.targetInput:GetText())
+		if ok then ns.Render() else
+			local target = ns.GetTodayTarget and ns.GetTodayTarget() or TARGET_COPPER
+			f.targetInput:SetText(("%.4f"):format(target / 10000):gsub("0+$", ""):gsub("%.$", ""))
+		end
+	end)
+	f.targetButton:SetSize(74, 20)
+	f.kpis = {}
+	for index = 1, 3 do f.kpis[index] = DashboardUI.Metric(f, 16 + (index - 1) * 328, -208, 312, 52) end
+
+	f.todoTitle = Label(f, "todoTitle", "待处理 · 可执行动作（同类合并，不刷屏）", 16, -270, 520, { 0.98, 0.9, 0.65 })
+	f.todoCount = Label(f, "todoCount", "可执行动作 0 项", 760, -270, 200, { 0.82, 0.82, 0.82 })
+	f.todoCount:SetJustifyH("RIGHT")
+	f.todoRows = {}
+	for index = 1, 3 do
+		local y = -288 - (index - 1) * 28
+		local row = CreateFrame("Frame", nil, f)
+		row:SetPoint("TOPLEFT", f, "TOPLEFT", 16, y)
+		row:SetSize(970, 24)
+		row.bg = row:CreateTexture(nil, "BACKGROUND")
+		row.bg:SetAllPoints(); row.bg:SetColorTexture(1, 1, 1, 0.025); row.bg:Hide()
+		local label = Label(f, nil, "—", 24, y - 5, 850)
+		local lastY = y - 5
+		row.label = label
+		local button = Button(f, "去备料", 882, y - 2, 104, function() end)
+		button:SetSize(104, 20)
+		row.button = button
+		f.todoRows[index] = row
+	end
+	f.todoEmpty = Label(f, "todoEmpty", "无待办", 20, -376, 970, { 0.85, 0.85, 0.85 })
+	f.status = Label(f, "status", "今日=本地自然日；近7自然日含今日；未知成本不按 0；不自动买卖。", 20, -400, 970)
+	f.note = Label(f, "note", "机会仅来自新鲜非异常价、已学配方且扣5%手续费后盈利；库存可做优先，低置信度只作试单填充。", 20, -422, 970)
+	f.empty = f.oppEmpty
+	f.lines = {}
+	for _, card in ipairs(f.cards) do
+		f.lines[#f.lines + 1] = card.title
+		f.lines[#f.lines + 1] = card.line1
+		f.lines[#f.lines + 1] = card.line2
+		f.lines[#f.lines + 1] = card.line3
+	end
+	f.lines[#f.lines + 1] = f.oppEmpty
+	f.lines[#f.lines + 1] = f.snapshot
+	f.lines[#f.lines + 1] = f.todoCount
+	for _, row in ipairs(f.todoRows) do f.lines[#f.lines + 1] = row.label end
 	return f
 end
-
 local PRODUCTION_COL = {
 	time = { key = "time", title = "时间", x = 0, w = 94, sortable = true },
 	name = { key = "name", title = "产物", x = 100, w = 170 },
@@ -804,7 +877,7 @@ local function MakeReview()
 	f.skus, f.lots = {}, {}
 	f.quality = Label(f, "quality", "数据质量 · —", 20, -430, 970, { 1, 0.75, 0.3 })
 	f.note = Label(f, "note", "SKU / 库龄/周转只读；实现利润=净回款-已匹配FIFO成本；未知成本不按0；押金/上架费未计；TSM 手续费与 AH 为推导值。", 20, -452, 970)
-	f.status = Label(f, "status", "近7自然日与滚动7日分开；周转至少需要跨3个自然日样本；未知字段显示 —。", 20, -474, 970)
+	f.status = Label(f, "status", "今日=本地自然日；近7自然日含今日（与销售/今日一致）；周转至少需要跨3个自然日样本；未知字段显示 —。", 20, -474, 970)
 
 	local panel = CreateFrame("Frame", nil, f)
 	panel:SetAllPoints(f)
@@ -999,14 +1072,20 @@ function Dashboard.ProductionSummary(report)
 	return out
 end
 
+-- 0.25.0：最赚/日利冠军只从可信且有正保守日利的已评估配方中选；否则返回空（UI 显示暂无实时机会）。
 function Dashboard.CraftSummary(evaluations)
-	local out = { profitBest = nil, dailyBest = nil, maxDaily = 0 }
+	local out = { profitBest = nil, dailyBest = nil, maxDaily = 0, trustedCount = 0 }
 	for _, row in ipairs(type(evaluations) == "table" and evaluations or {}) do
-		if not row.bad and (not out.profitBest or (tonumber(row.profit) or -math.huge) > (tonumber(out.profitBest.profit) or -math.huge)) then
-			out.profitBest = row
+		local valid = type(row) == "table" and row.trusted == true and row.lowConfidence ~= true
+			and not row.bad and (tonumber(row.profit) or 0) > 0 and (tonumber(row.consDaily) or 0) > 0
+		if valid then
+			out.trustedCount = out.trustedCount + 1
+			if not out.profitBest or (tonumber(row.profit) or -math.huge) > (tonumber(out.profitBest.profit) or -math.huge) then
+				out.profitBest = row
+			end
+			if not out.dailyBest or row.consDaily > (tonumber(out.dailyBest.consDaily) or -math.huge) then out.dailyBest = row end
+			out.maxDaily = math.max(out.maxDaily, tonumber(row.consDaily) or 0)
 		end
-		if not row.bad and row.consDaily and (not out.dailyBest or row.consDaily > (tonumber(out.dailyBest.consDaily) or -math.huge)) then out.dailyBest = row end
-		out.maxDaily = math.max(out.maxDaily, tonumber(row.consDaily) or 0)
 	end
 	return out
 end
@@ -1038,45 +1117,237 @@ local function SetSummary(text, tip)
 	if ns.SetPageSummary then ns.SetPageSummary(text, tip) end
 end
 
+local function TargetGoldText(value)
+	local text = ("%.4f"):format((tonumber(value) or 0) / 10000)
+	text = text:gsub("0+$", ""):gsub("%.$", "")
+	return text
+end
+
+local function WorkflowSyncText(business)
+	local sync = type(business) == "table" and type(business.salesSync) == "table" and business.salesSync or nil
+	if sync and sync.available then
+		local resultText = sync.ok == true and "成功" or "失败/部分失败"
+		return ("最近自动同步 %s（%s · %s）"):format(tostring(sync.timeText or "时间未知"), resultText,
+			tostring(sync.source or "—"))
+	end
+	if sync and sync.text then return tostring(sync.text) end
+	return "最近自动同步：本次会话尚未同步"
+end
+
+local function WorkflowCoverage(business)
+	local coverage = type(business) == "table" and type(business.costCoverage) == "table" and business.costCoverage or nil
+	if coverage then
+		return tonumber(coverage.pct), tonumber(coverage.knownQuantity) or 0, tonumber(coverage.unknownQuantity) or 0
+	end
+	local all = type(business) == "table" and type(business.all) == "table" and business.all or {}
+	local quantity = tonumber(all.quantity) or 0
+	local unknown = tonumber(all.unknownQuantity) or 0
+	local known = math.max(0, quantity - unknown)
+	return quantity > 0 and known / quantity * 100 or nil, known, unknown
+end
+
+local function WorkflowUnknownSkus(business, limit)
+	limit = math.max(1, math.floor(tonumber(limit) or 3))
+	if type(business) == "table" and type(business.unknownCostSkus) == "table" then
+		local rows = {}
+		for index, row in ipairs(business.unknownCostSkus) do
+			if index > limit then break end
+			rows[#rows + 1] = row
+		end
+		local count = tonumber(business.unknownCostSkuCount) or #business.unknownCostSkus
+		return rows, count
+	end
+	local rows, total = {}, 0
+	for _, sku in ipairs(type(business) == "table" and type(business.skus) == "table" and business.skus or {}) do
+		if (tonumber(sku.unknownQuantity) or 0) > 0 or sku.costComplete == false then
+			total = total + 1
+			rows[#rows + 1] = sku
+		end
+	end
+	table.sort(rows, function(a, b)
+		local an, bn = tonumber(a.net) or -math.huge, tonumber(b.net) or -math.huge
+		if an ~= bn then return an > bn end
+		return (tonumber(a.quantity) or 0) > (tonumber(b.quantity) or 0)
+	end)
+	for index = #rows, limit + 1, -1 do rows[index] = nil end
+	return rows, total
+end
+
 local function RenderToday(f, business, inventory)
 	local stock = InventorySummary(inventory)
 	local quality = QualityCount(business, inventory)
 	local today = business.today or {}
-	local calendar = ns.Business.CalendarReport(business.sales, business.generatedAt or time(), 7)
-	local conclusion = ns.Business.TodayConclusion(today, TARGET_COPPER)
+	local now = time()
+	local target = ns.GetTodayTarget and ns.GetTodayTarget() or TARGET_COPPER
+	local conclusion = ns.Business.TodayConclusion(today, target)
 	local progress = conclusion.progress
-	f.conclusion:Render(conclusion)
-	f.kpis[1]:Render({ title = "今日净回款 · 目标1000金", value = Money(today.net),
-		sub = progress.pct and ("进度 %.1f%% · %s"):format(progress.pct, progress.met and (progress.exceeded and "已超额" or "已达标") or ("差额 " .. Money(progress.gap))) or "目标不可用",
+	local opp = ns.TodayOpportunities and ns.TodayOpportunities(nil, inventory, { now = now, max = 3 })
+		or { items = {}, empty = true, message = "暂无实时机会" }
+	if f.snapshot then
+		local snap = opp.snapshotText
+		local age = opp.snapshotAgeText or "时间未知"
+		local fresh = opp.freshCount or 0
+		local stale = opp.staleCount or 0
+		local outlier = opp.outlierCount or 0
+		local txt
+		if snap then
+			txt = ("行情快照 %s（%s）· 新鲜%d 旧%d 异常%d"):format(tostring(snap), tostring(age), fresh, stale, outlier)
+		else
+			txt = ("行情快照时间未知 · 新鲜%d 旧%d 异常%d"):format(fresh, stale, outlier)
+		end
+		if opp.snapshotFresh == false or fresh == 0 then
+			txt = txt .. " · 先开拍卖行刷新行情"
+		end
+		Fit(f.snapshot, txt, 600)
+	end
+	-- ① 今日机会（最多3条；可信优先，低置信度只作试单填充）
+	local shown = 0
+	for index, card in ipairs(f.cards or {}) do
+		local item = opp.items and opp.items[index]
+		card.item = item
+		if item then
+			shown = shown + 1
+			card.bg:Show(); card.accent:Show()
+			local trusted = item.confidence == "trusted"
+			card.accent:SetColorTexture(trusted and 0.28 or 0.78, trusted and 0.62 or 0.56, trusted and 0.42 or 0.18, 0.95)
+			local prefix = trusted and "[可信]" or "[试单]"
+			Fit(card.title, ("%s %s · %s"):format(prefix, item.name or "?", item.profName or "?"), 292)
+			local function QtyText(v)
+				v = tonumber(v) or 0
+				if math.abs(v - math.floor(v + 0.5)) < 1e-9 then return tostring(math.floor(v + 0.5)) end
+				return ("%.2f"):format(v)
+			end
+			local line1
+			if item.stockDoable then
+				line1 = ("可做 %d 件 · %s"):format(tonumber(item.craftable) or 0, tostring(item.costBasis or "按现有库存成本"))
+			else
+				local parts, hasUntracked = {}, false
+				for _, m in ipairs(item.missing or {}) do
+					local tag = m.tracked == false and "(未跟踪)" or ""
+					if m.tracked == false then hasUntracked = true end
+					parts[#parts + 1] = ("%s×%s%s"):format(tostring(m.name or "?"), QtyText(m.need), tag)
+				end
+				local missingText = #parts > 0 and ("缺料：" .. table.concat(parts, "、"))
+					or tostring(item.missingText or item.untrackedText or "缺料/未跟踪")
+				if not hasUntracked and item.untracked and #item.untracked > 0 then
+					missingText = missingText .. " · 未跟踪：" .. table.concat(item.untracked, "、")
+				end
+				line1 = ("可做 0 件 · %s"):format(missingText)
+			end
+			Fit(card.line1, line1, 292)
+			local batches = tonumber(item.batch) or 1
+			local units = tonumber(item.batchUnits) or (batches * (tonumber(item.outCount) or 1))
+			Fit(card.line2, ("单件净利 %s · 建议批次 %d 件 到手 %s"):format(
+				Money(item.unitProfit), units, Money(item.batchProfit)), 292)
+			local age = tostring(item.priceAgeText or "时间未知")
+			local sourceLabel = tostring(item.priceSourceLabel or "")
+			if sourceLabel == "" then sourceLabel = age
+			elseif not string.find(sourceLabel, age, 1, true) then sourceLabel = sourceLabel .. " · " .. age end
+			local repl = tonumber(item.marketReplacementCost)
+			Fit(card.line3, ("市价重置 %s · 现价 %s · %s"):format(
+				repl and ShortMoney(repl) or "—", ShortMoney(item.price), sourceLabel), 292)
+			card.title:Show(); card.line1:Show(); card.line2:Show(); card.line3:Show()
+			card.recipe:Show(); card.stock:Show()
+		else
+			card.bg:Hide(); card.accent:Hide()
+			card.title:Hide(); card.line1:Hide(); card.line2:Hide(); card.line3:Hide()
+			card.recipe:Hide(); card.stock:Hide()
+		end
+	end
+	if shown == 0 then
+		local msg = opp.message or "暂无实时机会：先开拍卖行刷新行情或补齐价格"
+		Fit(f.oppEmpty, msg, 958)
+		f.oppEmpty:Show()
+	else
+		f.oppEmpty:Hide()
+	end
+
+	-- ② 今日进度：净回款/目标、已知利润/成本覆盖、成交与成本状态；目标可编辑并持久化。
+	local coverage = (tonumber(today.quantity) or 0) > 0
+		and math.max(0, today.quantity - (tonumber(today.unknownQuantity) or 0)) / today.quantity * 100 or nil
+	f.kpis[1]:Render({ title = ("今日净回款 · 目标%s"):format(Money(target)), value = Money(today.net),
+		sub = progress.pct and ("进度 %.1f%% · %s"):format(progress.pct,
+			progress.met and (progress.exceeded and "已超额" or "已达标") or ("差额 " .. Money(progress.gap))) or "目标不可用",
 		tone = conclusion.tone, ratio = progress.ratio })
-	local coverage = (tonumber(today.quantity) or 0) > 0 and
-		math.max(0, today.quantity - (tonumber(today.unknownQuantity) or 0)) / today.quantity * 100 or nil
 	f.kpis[2]:Render({ title = "今日已知利润 · 成本覆盖", value = Money(today.knownProfit),
 		sub = coverage and ("覆盖 %.1f%% · %s"):format(coverage, today.costComplete == false and "成本未完整" or "成本完整") or "覆盖 — · 暂无成交",
 		tone = today.costComplete == false and "warning" or "profit", ratio = coverage and coverage / 100 or nil })
-	local estimate = stock.valueIncomplete and stock.conservativeValue <= 0 and "—" or Money(stock.conservativeValue)
-	local valueNote = stock.valueIncomplete and (" · 缺价" .. (stock.conservativeValue > 0 and "部分" or "全部")) or ""
-	f.kpis[3]:Render({ title = "库存占用 · 估值与风险", value = "已知" .. Money(stock.knownCost),
-		sub = ("估值 %s%s · 风险 %d"):format(estimate, valueNote, stock.stockTodos + (stock.incomplete and 1 or 0)),
-		tone = stock.stockTodos > 0 and "serious" or "net",
-		ratio = stock.costCoveragePct and stock.costCoveragePct / 100 or nil })
-	local todoCount = stock.stockTodos + quality
-	f.kpis[4]:Render({ title = "今日待办 · 最优先动作", value = tostring(todoCount),
-		sub = stock.stockTodos > 0 and "先去备料核对实盘" or quality > 0 and "先去复盘数据质量" or "无待办 · 可去选品",
-		tone = todoCount > 0 and "warning" or "good" })
-	f.daily:Render(calendar, { target = TARGET_COPPER })
-	local texts = {
-		("待备料 %d 项 · 实盘未知或账实不一致的关注原料；没有生产计划缺口，不生成采购建议。"):format(stock.stockTodos),
-		"待生产 — · 暂无生产计划/MRP 数据，不编造生产单；可去选品查看配方。",
-		"待记销售 — · 暂无可推导的待记销售队列；自动同步已接入，手工入口兜底。",
-		("待复盘 %d 项 · 未知成本、无数据或周转样本不足；进入只读复盘检查。"):format(quality),
-	}
-	for index, text in ipairs(texts) do Fit(f.todos[index], text, 850) end
-	Fit(f.todoEmpty, todoCount == 0 and "无待办 · 可去选品查看现有评估，或等待自动同步。"
-		or (stock.stockTodos > 0 and "优先：去备料核对实盘/账实差异；不会自动生成采购数。"
-			or "优先：去复盘检查未知成本、无销售数据或周转样本。"), 970)
-end
+	local todayCount = tonumber(today.count) or 0
+	f.kpis[3]:Render({ title = "今日成交 · 成本状态", value = ("%d 笔 / %d 件"):format(todayCount, tonumber(today.quantity) or 0),
+		sub = todayCount == 0 and "暂无成交 · 等待自动同步或首单入账"
+			or (today.costComplete == false and "成本未完整 · 未知成本不按0" or "成本完整 · 利润可计算"),
+		tone = today.costComplete == false and "warning" or "net" })
+	if f.targetInput and not (f.targetInput.HasFocus and f.targetInput:HasFocus()) then
+		f.targetInput:SetText(TargetGoldText(target))
+	end
 
+	-- ③ 待处理：合并未观测银行库存为 1 条动作；待复盘；未知成本 SKU 覆盖与 Top3（标「成本未知」）。
+	local coveragePct, knownQty, unknownQty = WorkflowCoverage(business)
+	local unknownSkus, unknownSkuCount = WorkflowUnknownSkus(business, 3)
+	local bankLoaded = ns.inventoryBankLoaded == true
+	local rows = f.todoRows or {}
+	local actions = 0
+	local function hideRow(row)
+		row.label:Hide(); row.button:Hide(); if row.bg then row.bg:Hide() end
+	end
+	local function showRow(index, text, buttonText, mode, color)
+		local row = rows[index]
+		if not row then return end
+		Fit(row.label, text, 850)
+		row.label:SetTextColor((color and color[1]) or 0.82, (color and color[2]) or 0.82, (color and color[3]) or 0.82)
+		row.label:Show()
+		if row.bg then row.bg:Show() end
+		if buttonText then
+			row.button:SetText(buttonText)
+			row.button:SetScript("OnClick", function()
+				ns.SetMode(mode)
+				if mode == "business" and ns.OpenSaleDrawer then ns.OpenSaleDrawer() end
+			end)
+			row.button:Show()
+			actions = actions + 1
+		else
+			row.button:Hide()
+		end
+	end
+	if stock.stockTodos > 0 then
+		if not bankLoaded then
+			showRow(1, ("打开银行完成实盘核对（%d 项）· 未观测/账实不一致合并为 1 条可执行动作"):format(stock.stockTodos),
+				"去备料", "inventory", { 1, 0.85, 0.4 })
+		else
+			showRow(1, ("核对实盘差异（%d 项）· 银行已打开，剩余差异/待盘合并为 1 条"):format(stock.stockTodos),
+				"去备料", "inventory", { 1, 0.85, 0.4 })
+		end
+	else
+		showRow(1, "实盘核对：已完成（0 项待核对）", nil, "inventory", { 0.45, 0.8, 0.5 })
+	end
+	if quality > 0 then
+		showRow(2, ("待复盘 %d 项 · 未知成本/无数据/周转样本不足；去只读复盘检查"):format(quality),
+			"去复盘", "review", { 1, 0.85, 0.4 })
+	else
+		showRow(2, "待复盘：无数据质量问题", nil, "review", { 0.45, 0.8, 0.5 })
+	end
+	local covText = coveragePct and ("成本覆盖 %.1f%%（已知%d/未知%d件）"):format(coveragePct, knownQty, unknownQty)
+		or "成本覆盖 —（暂无成交）"
+	local topText = ""
+	if unknownSkuCount > 0 then
+		local parts = {}
+		for _, sku in ipairs(unknownSkus) do
+			parts[#parts + 1] = ("%s%s"):format(
+				tostring(sku.name or ("物品#" .. tostring(sku.itemID or "?"))), ShortMoney(sku.net))
+		end
+		topText = (" · 未知成本SKU %d个%s"):format(unknownSkuCount,
+			#parts > 0 and (" · Top：" .. table.concat(parts, "/") .. "(成本未知)") or "")
+		showRow(3, covText .. topText, "去销售", "business", { 1, 0.85, 0.4 })
+	else
+		if coveragePct == 100 then covText = covText .. " · 无未知成本SKU" end
+		showRow(3, covText, nil, "business", { 0.82, 0.82, 0.82 })
+	end
+	Fit(f.todoCount, ("可执行动作 %d 项"):format(actions), 200)
+	Fit(f.todoEmpty, actions == 0 and "暂无待处理动作 · 可去选品查看配方或等待自动同步" or "", 970)
+	f.todoEmpty:Show()
+	Fit(f.status, ("今日=本地自然日；近7自然日含今日（与销售/复盘一致）· %s"):format(
+		WorkflowSyncText(business)), 970)
+end
 local PRODUCTION_CHIP_KEYS = { "all", "recent", "incomplete", "instock" }
 local PRODUCTION_NOTE = "只读归档 · 制作完成自动入账；成本按消耗批次FIFO；未完整不计单件趋势/不按0；在库仅剩余批次；仅当前角色；0.15.0前无记录。"
 
@@ -1258,7 +1529,7 @@ local function RenderReview(f, business, inventory)
 		tone = coverage.unknownQuantity > 0 and "warning" or "profit" })
 	f.ranking:Render(ranking)
 	f.age:Render(ages)
-	Fit(f.summaries[1], "今日/7日见上方 · 累计 · " .. SummaryText(all), 492)
+	Fit(f.summaries[1], "近7自然日含今日 · 累计 · " .. SummaryText(all), 492)
 	local quality = {}
 	if (all.count or 0) == 0 then quality[#quality + 1] = "暂无销售数据" end
 	local unknown = false
@@ -1276,7 +1547,24 @@ local function RenderReview(f, business, inventory)
 	end
 	if insufficient then quality[#quality + 1] = "周转样本不足" end
 	if ranking.unknownCount > 0 then quality[#quality + 1] = ("排行排除未知成本SKU %d个"):format(ranking.unknownCount) end
-	Fit(f.quality, "数据质量 · " .. (#quality > 0 and table.concat(quality, "；") or "未发现当前报告可识别的数据质量问题"), 970)
+	local coveragePct, knownQty, unknownQty = WorkflowCoverage(business)
+	local unknownSkus, unknownSkuCount = WorkflowUnknownSkus(business, 3)
+	local covText = coveragePct and ("成本覆盖 %.1f%%（已知%d/未知%d件）"):format(coveragePct, knownQty, unknownQty)
+		or "成本覆盖 —"
+	local topParts = {}
+	for _, sku in ipairs(unknownSkus) do
+		topParts[#topParts + 1] = ("%s%s"):format(
+			tostring(sku.name or ("物品#" .. tostring(sku.itemID or "?"))), ShortMoney(sku.net))
+	end
+	local obs = covText
+	if unknownSkuCount > 0 then
+		obs = obs .. (" · 未知成本SKU %d个%s"):format(unknownSkuCount,
+			#topParts > 0 and (" · Top：" .. table.concat(topParts, "/") .. "(成本未知)") or " · Top：—")
+	end
+	local reasonText = #quality > 0 and table.concat(quality, "；") or "未发现当前报告可识别的数据质量问题"
+	Fit(f.quality, "数据质量 · " .. obs .. " · " .. reasonText, 970)
+	Fit(f.status, ("近7自然日=含今日7天（同今日/销售）；样本不足不估 · %s"):format(
+		WorkflowSyncText(business)), 970)
 end
 
 local function RenderReviewProduction(f)

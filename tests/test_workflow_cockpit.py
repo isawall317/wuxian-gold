@@ -172,10 +172,10 @@ class WorkflowCockpitTests(unittest.TestCase):
     def test_empty_today_and_production_do_not_invent_counts(self):
         self.command("today")
         today = self.text(self.ns.window.todayFrame)
-        for expected in ("待备料", "待生产", "待记销售", "待复盘", "暂无生产计划", "暂无可推导的待记销售"):
+        for expected in ("今日机会", "行情快照", "今日进度", "待处理", "实盘核对", "待复盘", "成本覆盖"):
             self.assertIn(expected, today)
-        self.assertNotIn("待生产 0", today)
-        self.assertNotIn("待记销售 0", today)
+        for forbidden in ("待备料 0", "待生产 0", "待记销售 0", "待复盘 0"):
+            self.assertNotIn(forbidden, today)
         self.command("produce")
         production = self.text(self.ns.window.produceFrame)
         self.assertIn("暂无制作记录", production)
@@ -184,27 +184,41 @@ class WorkflowCockpitTests(unittest.TestCase):
         self.assertEqual(self.ns.mode, "craft")
 
     def test_today_todo_buttons_have_complete_labels_and_route_to_their_stages(self):
+        report = self.lua.table(
+            today=self.lua.table(count=1, quantity=2, net=1900, knownCOGS=900, knownProfit=1000,
+                                 unknownQuantity=1, profit=None, costComplete=False),
+            week=self.lua.table(count=1, quantity=2, net=1900, knownCOGS=900, knownProfit=1000,
+                                unknownQuantity=1, profit=None, costComplete=False),
+            all=self.lua.table(count=1, quantity=2, net=1900, knownCOGS=900, knownProfit=1000,
+                               unknownQuantity=1, profit=None, costComplete=False),
+            sales=self.lua.table(), skus=self.lua.table(self.lua.table(
+                itemID=13468, name="黑莲花", quantity=2, net=1900, knownCOGS=900,
+                knownProfit=1000, unknownQuantity=1, profit=None, costComplete=False)),
+            inventory=self.lua.table(), staleDays=30)
+        inventory = self.lua.table(items=self.lua.table(self.lua.table(
+            itemID=13468, name="黑莲花", ledger=4, holdingCost=None, knownCost=300,
+            costComplete=False, physical=None, difference=None)))
+        self.lua.globals().businessFixture = report
+        self.lua.globals().inventoryFixture = inventory
+        self.lua.execute("ns.GetBusinessReadOnlyReport = function() return businessFixture end; ns.GetInventoryReadOnlyReport = function() return inventoryFixture end")
         self.command("today")
-        frame = self.ns.window.todayFrame
-        expected = {
-            "去备料": "inventory", "去生产": "produce", "去记销售": "business", "去复盘": "review",
-        }
-        buttons = {}
-        for label in expected:
-            matches = [obj for obj in self.values(self.lua.globals().uiObjects)
-                       if obj._kind == "Button" and self.lua.eval("rawequalRef(...)", obj._parent, frame)
-                       and obj.GetText(obj) == label]
-            if len(matches) == 1:
-                buttons[label] = matches[0]
-        self.assertEqual(set(buttons), set(expected))
-        for label, mode in expected.items():
+        rows = self.ns.window.todayFrame.todoRows
+        expected = [("去备料", "inventory"), ("去复盘", "review"), ("去销售", "business")]
+        for index, (label, mode) in enumerate(expected, 1):
             with self.subTest(label=label):
-                self.command("today")
-                self.click(buttons[label])
+                self.assertEqual(self.text_row_button(rows[index].button), label)
+                self.assertTrue(rows[index].button.IsShown(rows[index].button))
+                self.click(rows[index].button)
                 self.assertEqual(self.ns.mode, mode)
                 if mode == "business":
                     self.assertTrue(self.ns.window.businessFrame.saleDrawer.IsShown(
                         self.ns.window.businessFrame.saleDrawer))
+                self.command("today")
+
+    @staticmethod
+    def text_row_button(button):
+        value = button.GetText(button)
+        return value.decode("utf-8") if isinstance(value, bytes) else value
 
     def test_workflow_rebuild_hides_stale_status_and_pick_tab_controls(self):
         for entry in ("apply", "status", "render"):
@@ -229,7 +243,7 @@ class WorkflowCockpitTests(unittest.TestCase):
                 self.assertFalse(old_status.IsShown(old_status))
                 for button in self.values(old_tabs):
                     self.assertFalse(button.IsShown(button))
-                self.assertEqual(window._workflowVer, "0.24.0")
+                self.assertEqual(window._workflowVer, "0.25.0")
 
     def test_status_and_workflow_pages_never_initialize_saved_variables(self):
         for command in ("今日", "生产", "复盘"):
@@ -270,7 +284,7 @@ class WorkflowCockpitTests(unittest.TestCase):
         self.command("review")
         frame = self.ns.window.reviewFrame
         text = self.text(frame)
-        for expected in ("今日", "7日", "累计", "SKU", "库龄/周转", "数据质量", "未知成本", "样本不足",
+        for expected in ("今日", "近7自然日", "累计", "SKU", "库龄/周转", "数据质量", "未知成本", "样本不足",
                          "实现利润=净回款-已匹配FIFO成本"):
             self.assertIn(expected, text)
         self.assertNotIn("−", text)

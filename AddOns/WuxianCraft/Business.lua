@@ -1,4 +1,4 @@
--- 无限千金（WuxianCraft）0.24.0：制作成本/历次记录纯派生与经营 FIFO 报告
+-- 无限千金（WuxianCraft）0.25.0：制作成本/历次记录纯派生与经营 FIFO 报告（近7自然日/同步与成本覆盖可观测）
 -- 自动事件链只读 Journalator 与 TradeSkillMasterDB；不买卖、不挂单、不修改任何第三方数据。
 local addonName, ns = ...
 local WB = ns.WB or { Expose = function() end }
@@ -848,20 +848,32 @@ function ns.ImportTSMSales(trigger)
 		skippedReasons = mapped.skipped }
 end
 
+local FormatLocalDate
+
 -- 自动同步固定先 Journalator 后 TSM；二者都只读，失败只计数，不回滚或改写另一来源。
 function ns.SyncAutomaticSales(trigger)
 	trigger = trigger or "event"
 	local journalator = ns.ImportJournalatorSales(trigger)
 	local tsm = ns.ImportTSMSales(trigger)
-	local result = { ok = true, trigger = trigger, at = Now(), journalator = journalator, tsm = tsm,
+	local at = Now()
+	local result = { ok = true, trigger = trigger, at = at, journalator = journalator, tsm = tsm,
 		added = (journalator.added or 0) + (tsm.added or 0),
 		duplicates = (journalator.duplicates or 0) + (tsm.duplicates or 0),
 		skipped = (journalator.skipped or 0) + (tsm.skipped or 0),
 		failed = (journalator.failed or 0) + (tsm.failed or 0) }
-	ns.businessAutoSync = result
-	local text = ("自动同步：Journalator +%d · TSM +%d · 重复 %d · 跳过 %d%s"):format(
+	result.success = journalator.ok ~= false and tsm.ok ~= false
+	result.ok = true
+	result.source = "Journalator+TSM"
+	local okStamp, stamp = false, nil
+	if at then okStamp, stamp = FormatLocalDate("%m-%d %H:%M", at) end
+	if not okStamp or not stamp then stamp = "时间未知" end
+	local resultText = result.success and "成功" or "部分失败"
+	local text = ("自动同步：Journalator +%d · TSM +%d · 重复 %d · 跳过 %d%s · %s · 来源 %s · 时间 %s"):format(
 		journalator.added or 0, tsm.added or 0, result.duplicates, result.skipped,
-		result.failed > 0 and (" · 失败 " .. tostring(result.failed)) or "")
+		result.failed > 0 and (" · 失败 " .. tostring(result.failed)) or "",
+		resultText, result.source, stamp)
+	result.text = text
+	ns.businessAutoSync = result
 	ns.businessAutoSyncText = text
 	ns.businessStatus = text
 	if type(ns.SetBusinessStatus) == "function" then
@@ -876,12 +888,28 @@ function ns.SyncAutomaticSales(trigger)
 end
 
 -- ============================ 只读实现利润与库存反馈 ============================
+FormatLocalDate = function(fmt, at)
+	local fn = rawget(_G, "date")
+	if type(fn) == "function" then
+		local ok, value = pcall(fn, fmt, at)
+		if ok and value ~= nil then return true, value end
+	end
+	return false, nil
+end
+
 local function DayStart(at)
-	local ok, parts = pcall(date, "*t", at)
+	local ok, parts = FormatLocalDate("*t", at)
 	if not ok or type(parts) ~= "table" then return nil end
-	local okStart, start = pcall(time, { year = parts.year, month = parts.month, day = parts.day,
-		hour = 0, min = 0, sec = 0 })
-	return okStart and Finite(start) or nil
+	local fields = { year = parts.year, month = parts.month, day = parts.day, hour = 0, min = 0, sec = 0 }
+	local start
+	if type(rawget(_G, "time")) == "function" then
+		local okStart, value = pcall(time, fields)
+		value = okStart and Finite(value) or nil
+		local skewed = value ~= nil and at ~= nil and (value > at
+			or (value == at and ((parts.hour or 0) ~= 0 or (parts.min or 0) ~= 0 or (parts.sec or 0) ~= 0)))
+		if value ~= nil and not skewed then start = value end
+	end
+	return Finite(start) or nil
 end
 
 local function EmptySummary()
@@ -908,14 +936,28 @@ local function Accumulate(summary, sale)
 	end
 end
 
+-- 口径统一（0.25.0）：today=本地自然日；week=含今日的近7个自然日（与 CalendarReport 相同窗口）；all=截至 now+1天。
 function Business.SummarizeSales(sales, period, now)
 	now = now or Now()
 	local summary = EmptySummary()
 	if period ~= "all" and not now then summary.profit, summary.marginPct = nil, nil; return summary end
-	local start = period == "today" and DayStart(now) or period == "week" and (now - 7 * 86400) or nil
+	local day = period ~= "all" and DayStart(now) or nil
+	local start, finish
+	if period == "today" then
+		start, finish = day, day and (day + 86400)
+	elseif period == "week" then
+		start, finish = day and (day - 6 * 86400), day and (day + 86400)
+	end
+	if period ~= "all" and not start then summary.profit, summary.marginPct = nil, nil; return summary end
 	for _, sale in ipairs(type(sales) == "table" and sales or {}) do
 		local at = Finite(sale.time)
-		if at and (not start or at >= start) and (period == "all" or at <= now + 86400) then Accumulate(summary, sale) end
+		local inRange
+		if period == "all" then
+			inRange = at and at <= now + 86400
+		else
+			inRange = at and at >= start and at < finish
+		end
+		if inRange then Accumulate(summary, sale) end
 	end
 	if summary.count == 0 then summary.profit, summary.marginPct = nil, nil end
 	return summary
@@ -954,7 +996,7 @@ function Business.CalendarReport(sales, now, dayCount)
 	for index = 1, dayCount do
 		local at = start and (start + (index - dayCount) * 86400) or nil
 		local ok, label = false, nil
-		if at then ok, label = pcall(date, "%m-%d", at) end
+		if at then ok, label = FormatLocalDate("%m-%d", at) end
 		local day = EmptySummary()
 		day.start, day.label, day.today, day.profit, day.marginPct = at, ok and label or "—", at == start, nil, nil
 		out.days[index] = day
@@ -997,12 +1039,12 @@ end
 local function ProductionStamp(value)
 	value = Finite(value)
 	if not value then return "—" end
-	local ok, text = pcall(date, "%m-%d %H:%M", value)
+	local ok, text = FormatLocalDate("%m-%d %H:%M", value)
 	return ok and text or "—"
 end
 
 local function ProductionDayLabel(value)
-	local ok, text = pcall(date, "%m-%d", value)
+	local ok, text = FormatLocalDate("%m-%d", value)
 	return ok and text or "—"
 end
 
@@ -1587,13 +1629,74 @@ function Business.InventoryFeedback(lots, sales, now)
 	return out
 end
 
+-- 0.25.0 可观测性：最近自动同步时间/结果/来源、成本覆盖、未知成本 SKU Top（仅增字段，旧字段口径不变）。
+local function SalesSyncObservation(now)
+	local sync = type(ns.businessAutoSync) == "table" and ns.businessAutoSync or nil
+	if not sync then
+		return { available = false, at = nil, ok = nil, success = nil, source = "—",
+			text = "最近自动同步：本次会话尚未同步（可等待事件或点「导入卖家成交」）", ageText = "—" }
+	end
+	local journalator = type(sync.journalator) == "table" and sync.journalator or {}
+	local tsm = type(sync.tsm) == "table" and sync.tsm or {}
+	local at = Finite(sync.at) or Finite(sync.observedAt) or now
+	local ok = journalator.ok ~= false and tsm.ok ~= false
+	local age = (at and now and at <= now) and (now - at) or nil
+	local ageText = age and ns.PriceAgeText and ns.PriceAgeText(age) or "时间未知"
+	local okStamp, stamp = false, nil
+	if at then okStamp, stamp = FormatLocalDate("%m-%d %H:%M", at) end
+	if not okStamp or not stamp then stamp = "时间未知" end
+	return { available = true, at = at, ok = ok, success = ok,
+		source = sync.source or "Journalator+TSM", trigger = sync.trigger,
+		journalator = { ok = journalator.ok, added = journalator.added or 0, reason = journalator.reason },
+		tsm = { ok = tsm.ok, added = tsm.added or 0, reason = tsm.reason },
+		added = sync.added or 0, failed = sync.failed or 0,
+		age = age, ageText = ageText, timeText = stamp,
+		text = ns.businessAutoSyncText or sync.text }
+end
+
+local function UnknownCostSkus(skus, limit)
+	limit = math.max(1, math.floor(tonumber(limit) or 5))
+	local rows = {}
+	for _, sku in ipairs(type(skus) == "table" and skus or {}) do
+		local unknown = Finite(sku.unknownQuantity) or 0
+		if unknown > 0 or sku.costComplete == false then
+			rows[#rows + 1] = { itemID = sku.itemID, name = sku.name, quantity = sku.quantity,
+				unknownQuantity = unknown, net = sku.net, knownCOGS = sku.knownCOGS,
+				knownProfit = sku.knownProfit, costCoveragePct = sku.costCoveragePct,
+				costComplete = false, costUnknown = true, label = "成本未知" }
+		end
+	end
+	table.sort(rows, function(a, b)
+		local an, bn = Finite(a.net) or -math.huge, Finite(b.net) or -math.huge
+		if an ~= bn then return an > bn end
+		local aq, bq = Finite(a.quantity) or 0, Finite(b.quantity) or 0
+		if aq ~= bq then return aq > bq end
+		return (Finite(a.itemID) or 0) < (Finite(b.itemID) or 0)
+	end)
+	local total = #rows
+	for index = #rows, limit + 1, -1 do rows[index] = nil end
+	return rows, total
+end
+
 local function BuildReport(char, inventoryChar)
 	local now = Now()
-	return { version = BUSINESS_VERSION, generatedAt = now, today = Business.SummarizeSales(char.sales, "today", now),
-		week = Business.SummarizeSales(char.sales, "week", now), all = Business.SummarizeSales(char.sales, "all", now),
-		skus = Business.SKUReport(char.sales), sales = char.sales, saleOut = char.saleOut,
-		inventory = Business.InventoryFeedback(inventoryChar.lots, char.sales, now),
-		staleDays = STALE_DAYS, depositIncluded = false }
+	local sales = char.sales
+	local skus = Business.SKUReport(sales)
+	local today = Business.SummarizeSales(sales, "today", now)
+	local week = Business.SummarizeSales(sales, "week", now)
+	local all = Business.SummarizeSales(sales, "all", now)
+	local knownQty = math.max(0, (Finite(all.quantity) or 0) - (Finite(all.unknownQuantity) or 0))
+	local unknownQty = math.max(0, Finite(all.unknownQuantity) or 0)
+	local totalQty = knownQty + unknownQty
+	local unknownSkus, unknownSkuCount = UnknownCostSkus(skus, 5)
+	return { version = BUSINESS_VERSION, generatedAt = now, today = today, week = week, all = all,
+		skus = skus, sales = sales, saleOut = char.saleOut,
+		inventory = Business.InventoryFeedback(inventoryChar.lots, sales, now),
+		staleDays = STALE_DAYS, depositIncluded = false,
+		salesSync = SalesSyncObservation(now),
+		costCoverage = { knownQuantity = knownQty, unknownQuantity = unknownQty,
+			totalQuantity = totalQty, pct = totalQty > 0 and knownQty / totalQty * 100 or nil },
+		unknownCostSkus = unknownSkus, unknownCostSkuCount = unknownSkuCount }
 end
 
 function ns.GetBusinessReport()

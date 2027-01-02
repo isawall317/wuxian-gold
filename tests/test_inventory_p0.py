@@ -51,7 +51,7 @@ WuxianCraftData = {
         [600] = { name = "单料成品", q = 2, ilvl = 60 },
     },
     markets = {
-        horde = { market = "forever.pvp.horde.cn", observedCst = "h", items = {
+        horde = { market = "forever.pvp.horde.cn", observedCst = "2026-12-27 06:00:00", items = {
             [13468] = { p = 1000, qty = 20, tr = 90 },
             [200] = { p = 5000, qty = 10, tr = 90 },
             [300] = { p = 200, qty = 10, tr = 90 },
@@ -59,7 +59,7 @@ WuxianCraftData = {
             [500] = { p = 0, qty = 0, tr = 0 },
             [600] = { p = 1000, qty = 10, tr = 90 },
         } },
-        alliance = { market = "forever.pvp.alliance.cn", observedCst = "a", items = {
+        alliance = { market = "forever.pvp.alliance.cn", observedCst = "2026-12-27 06:00:00", items = {
             [13468] = { p = 2000, qty = 20, tr = 90 },
             [200] = { p = 8000, qty = 10, tr = 90 },
             [300] = { p = 400, qty = 10, tr = 90 },
@@ -67,7 +67,7 @@ WuxianCraftData = {
             [500] = { p = 0, qty = 0, tr = 0 },
             [600] = { p = 2000, qty = 10, tr = 90 },
         } },
-        neutral = { market = "forever.pvp.neutral.cn", observedCst = "n", items = {} },
+        neutral = { market = "forever.pvp.neutral.cn", observedCst = "2026-12-27 06:00:00", items = {} },
     },
     rows = {
         { item = 200, name = "成品甲", recipe = "成品甲", q = 2, sk = 171, prof = "炼金术",

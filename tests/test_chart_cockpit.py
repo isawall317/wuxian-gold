@@ -86,18 +86,23 @@ class DashboardModelTests(unittest.TestCase):
         self.assertEqual(model["previousWeek"]["count"], 2)
         self.assertEqual(model["previousWeek"]["net"], 900)
 
-    def test_calendar_week_does_not_relabel_the_existing_rolling_week(self):
+    def test_week_semantics_are_unified_as_seven_natural_days_including_today(self):
         self.lua.execute(r"""
             local noon = time({year=2026, month=12, day=27, hour=12, min=0, sec=0})
+            local start = time({year=2026, month=12, day=21, hour=0, min=0, sec=0})
             local sales = {
-                {time=noon-6*86400-43200, itemID=1, quantity=1, net=100, gross=110, fee=10,
+                {time=start, itemID=1, quantity=1, net=100, gross=110, fee=10,
+                 knownCOGS=20, unknownQuantity=0, costComplete=true},
+                {time=start-1, itemID=2, quantity=1, net=900, gross=990, fee=90,
                  knownCOGS=20, unknownQuantity=0, costComplete=true},
             }
             rolling = ns.Business.SummarizeSales(sales, "week", noon)
             natural = ns.Business.CalendarReport(sales, noon, 7)
         """)
         self.assertEqual(self.lua.globals().rolling["count"], 1)
-        self.assertEqual(self.lua.globals().natural["week"]["count"], 0)
+        self.assertEqual(self.lua.globals().natural["week"]["count"], 1)
+        self.assertEqual(self.lua.globals().natural["week"]["net"], 100)
+        self.assertEqual(self.lua.globals().rolling["net"], 100)
 
     def test_no_sale_conclusion_has_priority_over_goal_and_never_requires_manual_entry(self):
         result = self.business.TodayConclusion(self.lua.table(count=0, net=0, costComplete=True), 10000000)
@@ -259,12 +264,19 @@ class DashboardWidgetTests(unittest.TestCase):
         for index, label in enumerate(expected, 1):
             self.assertIn(label, self.text(chart["bars"][index]["hit"]["detail"]))
 
-    def test_craft_summary_daily_best_uses_same_bad_row_filter_as_profit_best(self):
+    def test_craft_summary_daily_best_uses_same_trusted_row_filter_as_profit_best(self):
         summary = self.ns.Dashboard.CraftSummary(self.lua.table(
-            self.lua.table(name="bad", bad=True, consDaily=900, profit=999),
-            self.lua.table(name="valid", bad=False, consDaily=100, profit=200)))
+            self.lua.table(name="bad", bad=True, trusted=True, consDaily=900, profit=999),
+            self.lua.table(name="untrusted", bad=False, trusted=False, consDaily=800, profit=800),
+            self.lua.table(name="low", bad=False, trusted=True, lowConfidence=True, consDaily=700, profit=700),
+            self.lua.table(name="valid", bad=False, trusted=True, consDaily=100, profit=200)))
         self.assertEqual(self.text(summary["dailyBest"]["name"]), "valid")
         self.assertEqual(self.text(summary["profitBest"]["name"]), "valid")
+        self.assertEqual(summary["trustedCount"], 1)
+        empty = self.ns.Dashboard.CraftSummary(self.lua.table(
+            self.lua.table(name="untrusted", bad=False, trusted=False, consDaily=800, profit=800)))
+        self.assertIsNone(empty["profitBest"])
+        self.assertIsNone(empty["dailyBest"])
 
     def test_daily_chart_highest_day_uses_net_not_profit(self):
         self.lua.execute(r"""

@@ -344,12 +344,11 @@ class InventoryUXTests(unittest.TestCase):
         texts = [obj.GetText(obj) for obj in self.card_text_objects(card)]
         joined = "\n".join(texts)
         first_line = card.texts[1].fs.GetText(card.texts[1].fs)
-        self.assertIn("可买", first_line, "the first inventory detail line must be the row conclusion")
-        self.assertIn("现价低于目标", first_line)
-        self.assertIn("按目标买会抬高综合成本", first_line)
+        self.assertIn("待核对", first_line, "the first inventory detail line must be the row conclusion")
+        self.assertIn("成本未知", first_line)
         for expected in ("实盘 / 台账", "差异", "目标买价", "可做次数", "成本完整",
                          "批次结构", "产业链", "叶子", "成本占比", "未知",
-                         "最优成品", "成品甲", "#13468", "待核对"):
+                         "下游示例", "成品甲", "#13468", "待核对", "快照 · 刚刚"):
             self.assertIn(expected, joined)
         self.assertTrue(any(text.endswith("…") for text in texts), "long item name should be truncated")
         self.assertNotIn("成本占比 0.0%", joined, "missing share must not become zero")
@@ -431,7 +430,7 @@ class InventoryUXTests(unittest.TestCase):
 
     def assert_rebuilt_inventory_frame(self, window, old_frame):
         self.assertFalse(self.lua.eval("rawequalRef(...)", window.inventoryFrame, old_frame))
-        self.assertEqual(window._inventoryVer, "0.24.0")
+        self.assertEqual(window._inventoryVer, "0.25.0")
         self.assertFalse(old_frame.IsShown(old_frame))
         self.assertEqual(len(window.inventoryFrame.rows), 12)
 
@@ -488,7 +487,7 @@ class InventoryUXTests(unittest.TestCase):
         self.assertEqual(collisions, [])
 
         button_texts = {obj.GetText(obj) for obj in controls if obj._kind == "Button"}
-        for expected in ("添加", "移除", "置顶", "记采购…", "期初/盘点…", "更多 ▾"):
+        for expected in ("添加", "移除", "置顶", "记采购…", "期初/盘点…", "更多 ▼"):
             self.assertIn(expected, button_texts)
         self.assertEqual(self.ns.window.inventoryCursorButton.GetText(self.ns.window.inventoryCursorButton),
                          "填入光标物品")
@@ -507,10 +506,10 @@ class InventoryUXStaticTests(unittest.TestCase):
             main = handle.read()
         with io.open(TOC_PATH, "r", encoding="utf-8") as handle:
             toc = handle.read()
-        self.assertIn('UI_VER = "0.24.0"', inventory)
-        self.assertIn('WINDOW_VER = "0.24.0"', main)
-        self.assertIn("## Version: 0.24.0", toc)
-        self.assertIn("0.24.0", toc.split("\n", 4)[2])
+        self.assertIn('UI_VER = "0.25.0"', inventory)
+        self.assertIn('WINDOW_VER = "0.25.0"', main)
+        self.assertIn("## Version: 0.25.0", toc)
+        self.assertIn("0.25.0", toc.split("\n", 4)[2])
         self.assertIn("function ns.ClickInventoryRow", inventory)
         click_source = inventory.split("function ns.ClickInventoryRow", 1)[1].split("\nfunction ", 1)[0]
         for forbidden in ("C_Timer", "OpenRecipe", "OpenTradeSkill", "CraftRecipe", "RecraftRecipe",

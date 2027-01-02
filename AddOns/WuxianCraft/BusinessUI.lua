@@ -1,8 +1,8 @@
--- 无限千金（WuxianCraft）0.24.0：销售紧凑流水表、悬停卡与按需右侧「记成交」抽屉
+-- 无限千金（WuxianCraft）0.25.0：销售紧凑流水表、悬停卡与按需右侧「记成交」抽屉（近7自然日/同步与成本覆盖可观测）
 -- 自动同步只更新状态并调度已有渲染；不搜索、不制作、不买卖、不挂单、不发送邮件。
 local addonName, ns = ...
 local Inventory = ns.Inventory
-local UI_VER = "0.24.0"
+local UI_VER = "0.25.0"
 local BUSINESS_ROWS = 12
 local TABLE_WIDTH = 994
 local COMPACT_WIDTH = 690
@@ -226,7 +226,7 @@ function ns.MakeBusinessUI(w)
 		ns.Render()
 	end, "手动再同步 Journalator seller 发票；与事件后的自动同步共用同一映射、提交和去重实现")
 	f.importButton:SetFrameLevel(2)
-	f.moreButton = Button(f, "更多 ▾", 262, -45, 84, function()
+	f.moreButton = Button(f, "更多 ▼", 262, -45, 84, function()
 		if not f.moreMenu then return end
 		if f.moreMenu:IsShown() then f.moreMenu:Hide() else f.moreMenu:Show() end
 	end, "自动同步状态、多周期摘要与费用/AH 推导口径（只读）")
@@ -427,19 +427,65 @@ function ns.ApplyBusinessMode(w, shown)
 	end
 end
 
+local function SyncLine(report)
+	local sync = type(report) == "table" and type(report.salesSync) == "table" and report.salesSync or nil
+	if sync and sync.available then
+		return ("自动同步 %s · %s · 来源 %s · 新增 %d%s"):format(
+			tostring(sync.timeText or "时间未知"), sync.ok == true and "成功" or "失败/部分失败",
+			tostring(sync.source or "—"), tonumber(sync.added) or 0,
+			(tonumber(sync.failed) or 0) > 0 and (" · 失败 " .. tostring(sync.failed)) or "")
+	end
+	return "最近自动同步：本次会话尚未同步（事件后先 Journalator 再 TSM）"
+end
+
+local function CoverageLine(report)
+	local coverage = type(report) == "table" and type(report.costCoverage) == "table" and report.costCoverage or nil
+	local pct, known, unknown = nil, 0, 0
+	if coverage then
+		pct, known, unknown = tonumber(coverage.pct), tonumber(coverage.knownQuantity) or 0, tonumber(coverage.unknownQuantity) or 0
+	else
+		local all = type(report) == "table" and type(report.all) == "table" and report.all or {}
+		local qty, unk = tonumber(all.quantity) or 0, tonumber(all.unknownQuantity) or 0
+		known, unknown = math.max(0, qty - unk), unk
+		pct = qty > 0 and known / qty * 100 or nil
+	end
+	local head = pct and ("成本覆盖 %.1f%%（已知 %d / 未知 %d 件）"):format(pct, known, unknown) or "成本覆盖 —（暂无成交）"
+	local skus = type(report) == "table" and type(report.unknownCostSkus) == "table" and report.unknownCostSkus or {}
+	local count = type(report) == "table" and tonumber(report.unknownCostSkuCount) or #skus
+	if count and count > 0 then
+		local parts = {}
+		for index = 1, math.min(3, #skus) do
+			local sku = skus[index]
+			parts[#parts + 1] = ("%s(净额 %s，成本未知)"):format(
+				tostring(sku.name or ("物品#" .. tostring(sku.itemID or "?"))), Money(sku.net))
+		end
+		head = head .. (" · 未知成本SKU %d 个%s"):format(count,
+			#parts > 0 and (" Top：" .. table.concat(parts, "、")) or "")
+	elseif pct and pct >= 100 - 1e-9 then
+		head = head .. " · 无未知成本SKU"
+	end
+	return head
+end
+
 function ns.RenderBusiness(w, reports)
 	if not w.businessFrame or w._businessVer ~= UI_VER then ns.MakeBusinessUI(w) end
 	local report = reports and reports.business or ns.GetBusinessReport()
 	local summaries = { report.today, report.week, report.all }
 	local today, week, all = summaries[1] or {}, summaries[2] or {}, summaries[3] or {}
-	local progress = ns.Business.GoalProgress(today.net or 0, ns.Dashboard and ns.Dashboard.TARGET_COPPER)
-	local periods = ("今日 %s（%s）· 已知利润 %s ｜ 滚动7日 %s ｜ 累计 %s")
-		:format(Money(today.net), progress.pct and ("%.1f%%"):format(progress.pct) or "—",
+	local target = ns.GetTodayTarget and ns.GetTodayTarget()
+		or (ns.Dashboard and ns.Dashboard.TARGET_COPPER) or ns.DEFAULT_TODAY_TARGET
+	local progress = ns.Business.GoalProgress(today.net or 0, target)
+	local periods = ("今日 %s（目标%s · %s）· 已知利润 %s ｜ 近7自然日 %s ｜ 累计 %s")
+		:format(Money(today.net), Money(target), progress.pct and ("%.1f%%"):format(progress.pct) or "—",
 			Money(today.knownProfit), Money(week.net), Money(all.net))
-	local syncText = tostring(ns.businessAutoSyncText or ns.businessStatus or "自动同步状态尚未生成")
-	local autoSyncLine = syncText:match("^自动同步") and syncText or ("自动同步：" .. syncText)
+	local autoSyncLine = SyncLine(report)
+	local coverageLine = CoverageLine(report)
 	if w.businessFrame.moreSyncLabel then Fit(w.businessFrame.moreSyncLabel, autoSyncLine, 478) end
 	if w.businessFrame.moreSummaryLabel then Fit(w.businessFrame.moreSummaryLabel, periods, 540) end
+	if w.businessFrame.moreFeeLabel then Fit(w.businessFrame.moreFeeLabel, coverageLine, 540) end
+	if w.businessFrame.moreNoteLabel then
+		Fit(w.businessFrame.moreNoteLabel, "TSM*=手续费/AH按费率推断；近7自然日含今日；点行开抽屉不搜索。", 540)
+	end
 	local sales = {}
 	for _, sale in ipairs(report.sales) do sales[#sales + 1] = sale end
 	table.sort(sales, function(a, b) return (a.time or 0) > (b.time or 0) end)
@@ -467,14 +513,16 @@ function ns.RenderBusiness(w, reports)
 			lines = {
 				periods,
 				autoSyncLine,
-				"TSM*=手续费与AH按费率/角色阵营推断；导入来自 Journalator；手工按输入。",
+				coverageLine,
+				"今日=本地自然日；近7自然日=含今日7个自然日；TSM*=手续费与AH按费率/角色阵营推断。",
 				"点击行选中物品并打开右侧抽屉，不触发搜索或任何交易；完整字段见悬停卡。",
 			},
 		})
 	end
 	if w.note then
-		Fit(w.note, ("今日 %s · 7日 %s · 累计 %s · TSM*=手续费/AH推导 · 点行开抽屉，不搜索 · 详细口径见「更多」")
-			:format(Money(today.net), Money(week.net), Money(all.net)), 990)
+		Fit(w.note, ("今日 %s · 近7自然日 %s · 累计 %s · %s · %s")
+			:format(Money(today.net), Money(week.net), Money(all.net), coverageLine,
+				autoSyncLine:sub(1, 24) .. " · 详细口径见「更多」"), 990)
 	end
 	if w.pageText then w.pageText:SetText(("第 %d / %d 页 · 成交 %d 笔"):format(view.page, view.pages, #sales)) end
 end

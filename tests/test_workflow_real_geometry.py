@@ -504,7 +504,7 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                     rows[itemID] = {
                         itemID = itemID, name = "原料", physical = nil, ledger = 0, difference = nil,
                         status = "可买/偏低", currentPrice = 90, target = 100, craftCount = 1,
-                        holdingCost = nil, knownCost = 0, costComplete = false,
+                        weightedAverage = 200, holdingCost = nil, knownCost = 0, costComplete = false,
                     }
                 end
                 inventoryCountFixture = {items = rows}
@@ -513,8 +513,9 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         """)
         frame = self.ns.window.inventoryFrame
         specs = {
-            "all": ("全部", 302, 96), "todo": ("待核对", 404, 112),
-            "buy": ("可买", 522, 94), "unknown": ("成本未知", 624, 124),
+            "all": ("全部", 302, 90), "lower": ("可降本", 396, 116),
+            "restock": ("可补货", 516, 116), "todo": ("待核对", 636, 116),
+            "unknown": ("成本未知", 756, 130),
         }
         self.assertEqual(frame.moreButton._points[1].x, 902)
         for count in (114, 9999):
@@ -657,50 +658,50 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         main, sub = cells(rows[13468])
         self.assertEqual(main, {"name": "★黑莲花", "qty": "台账 15 件", "cost": "9金50银97铜/件",
                                 "target": "7金67银19铜", "price": "8金54银"})
-        self.assertEqual(sub, {"name": "[观望] 待核对", "qty": "实盘未观测·银行未载",
-                               "cost": "占用 142金64银52铜", "target": "低于综合成本 19%·可降本",
-                               "price": "高于目标 11%"})
+        self.assertEqual(sub, {"name": "[可降本][待核对]", "qty": "实盘未观测·银行未载",
+                               "cost": "占用 142金64银52铜", "target": "自制·低于成本 19%·可降本",
+                               "price": "搜索·刚刚·高11%"})
         self.assertFalse(rows[13468].nameTruncated)
         self.assertEqual(rows[13468].nameFull, "黑莲花")
 
         main, sub = cells(rows[13469])
         self.assertEqual(main, {"name": "水晶瓶", "qty": "台账 26 件", "cost": "4银43铜/件",
                                 "target": "21银5铜", "price": "4银43铜"})
-        self.assertEqual(sub, {"name": "[可买] 已盘", "qty": "实盘 26 · 平",
-                               "cost": "占用 1金15银18铜", "target": "高于综合成本 375%·追价抬成本",
-                               "price": "低于目标 79%"})
+        self.assertEqual(sub, {"name": "[可补货][已盘]", "qty": "实盘 26 · 平",
+                               "cost": "占用 1金15银18铜", "target": "自制·高于成本 375%·抬成本",
+                               "price": "搜索·刚刚·低79%"})
 
         main, sub = cells(rows[13470])
         self.assertEqual(main, {"name": "梦叶草", "qty": "台账 397 件", "cost": "8银68铜/件",
                                 "target": "10银78铜", "price": "8银98铜"})
-        self.assertEqual(sub, {"name": "[可买] 已盘", "qty": "实盘 397 · 平",
-                               "cost": "占用 34金46银30铜", "target": "高于综合成本 24%·追价抬成本",
-                               "price": "低于目标 17%"})
+        self.assertEqual(sub, {"name": "[补货·抬成本 3%][已盘]", "qty": "实盘 397 · 平",
+                               "cost": "占用 34金46银30铜", "target": "自制·高于成本 24%·抬成本",
+                               "price": "搜索·刚刚·低17%"})
 
         main, sub = cells(rows[13471])
         self.assertEqual(main, {"name": "太阳草", "qty": "台账 245 件", "cost": "5银84铜/件",
                                 "target": "13银31铜", "price": "5银16铜"})
-        self.assertEqual(sub, {"name": "[可买] 已盘", "qty": "实盘 245 · 平",
-                               "cost": "占用 14金31银56铜", "target": "高于综合成本 128%·追价抬成本",
-                               "price": "低于目标 61%"})
+        self.assertEqual(sub, {"name": "[可降本][可补货][已盘]", "qty": "实盘 245 · 平",
+                               "cost": "占用 14金31银56铜", "target": "自制·高于成本 128%·抬成本",
+                               "price": "搜索·刚刚·低61%"})
 
         main, sub = cells(rows[13472])
         self.assertTrue(main["name"].startswith("黑莲花") and main["name"].endswith("…"))
         self.assertTrue(rows[13472].nameTruncated)
         self.assertEqual(rows[13472].nameFull, "黑莲花·非常长的原料名称用于验证五列主表名称列在真实字体下安全截断并可悬停查看完整名称")
-        self.assertEqual(sub["name"], "[可买] 待核对")
+        self.assertEqual(sub["name"], "[可补货][待核对]")
         self.assertEqual(main["qty"], "台账 1.2亿 件")
         self.assertEqual(sub["qty"], "实盘 1.2亿 · 差 +1")
         self.assertEqual(main["cost"], "9.9万金/件")
         self.assertEqual(sub["cost"], "占用 1.2亿金")
         self.assertEqual(main["target"], "11.9万金")
-        self.assertEqual(sub["target"], "高于综合成本 20%·追价抬成本")
+        self.assertEqual(sub["target"], "自制·高于成本 20%·抬成本")
         self.assertEqual(main["price"], "9.9万金")
-        self.assertEqual(sub["price"], "低于目标 17%")
+        self.assertEqual(sub["price"], "搜索·刚刚·低17%")
 
         main, sub = cells(rows[13473])
         self.assertTrue(main["name"].endswith("…"))
-        self.assertEqual(sub["name"], "[缺价] 待核对 成本未知")
+        self.assertEqual(sub["name"], "[缺价][待核对][成本未知]")
         self.assertEqual(main["qty"], "台账 0 件")
         self.assertEqual(sub["qty"], "实盘未观测")
         self.assertEqual(main["cost"], "成本未知")
@@ -708,7 +709,7 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
         self.assertEqual(main["target"], "—")
         self.assertEqual(sub["target"], "成本未知，无法判断降本")
         self.assertEqual(main["price"], "缺价")
-        self.assertEqual(sub["price"], "无目标价")
+        self.assertEqual(sub["price"], "缺价")
 
         for item_id, row in rows.items():
             main, sub = cells(row)
@@ -840,12 +841,13 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                         if self.overlap(first, second):
                             collisions.append((first_name, second_name))
                 self.assertEqual(collisions, [])
-                if mode in ("today", "review"):
-                    frame = self.ns.window.todayFrame if mode == "today" else self.ns.window.reviewFrame
-                    for swatch, labels in ((frame.daily.legendNet,
-                                            (frame.daily.legendNetText, frame.daily.title, frame.daily.subtitle)),
-                                           (frame.daily.legendProfit,
-                                            (frame.daily.legendProfitText, frame.daily.title, frame.daily.subtitle))):
+                if mode == "review":
+                    frame = self.ns.window.reviewFrame
+                    daily = frame.daily
+                    for swatch, labels in ((daily.legendNet,
+                                            (daily.legendNetText, daily.title, daily.subtitle)),
+                                           (daily.legendProfit,
+                                            (daily.legendProfitText, daily.title, daily.subtitle))):
                         self.assertTrue(self.effectively_visible(swatch), "daily legend swatch must be visible")
                         swatch_rect = self.rect(swatch)
                         self.assertGreaterEqual(swatch_rect[0], outer[0])
@@ -856,26 +858,30 @@ class RealFontWorkflowGeometryTests(unittest.TestCase):
                                              "daily legend swatch must not cover title or legend text")
                         label_rect = self.rect(labels[0])
                         self.assertGreaterEqual(label_rect[0] - swatch_rect[2], 2)
-                    if mode == "review":
-                        frame.composition.Render(frame.composition, self.lua.table(
-                            count=1, gross=1000, knownProfit=400,
-                            segments=self.lua.table(
-                                self.lua.table(label="成本", value=500, pct=50),
-                                self.lua.table(label="费用", value=100, pct=10),
-                                self.lua.table(label="已知利润", value=400, pct=40))))
-                        for slot in self.values(frame.composition.segments):
-                            self.assertTrue(self.effectively_visible(slot.swatch),
-                                            "composition swatch must be visible for every segment")
-                            swatch_rect, label_rect = self.rect(slot.swatch), self.rect(slot.label)
-                            self.assertFalse(self.overlap(swatch_rect, label_rect),
-                                             "composition swatch must not cover its label")
-                            self.assertGreaterEqual(swatch_rect[0], outer[0])
-                            self.assertLessEqual(swatch_rect[2], outer[2])
-                            self.assertGreaterEqual(label_rect[0] - swatch_rect[2], 2)
+                    frame.composition.Render(frame.composition, self.lua.table(
+                        count=1, gross=1000, knownProfit=400,
+                        segments=self.lua.table(
+                            self.lua.table(label="成本", value=500, pct=50),
+                            self.lua.table(label="费用", value=100, pct=10),
+                            self.lua.table(label="已知利润", value=400, pct=40))))
+                    for slot in self.values(frame.composition.segments):
+                        self.assertTrue(self.effectively_visible(slot.swatch),
+                                        "composition swatch must be visible for every segment")
+                        swatch_rect, label_rect = self.rect(slot.swatch), self.rect(slot.label)
+                        self.assertFalse(self.overlap(swatch_rect, label_rect),
+                                         "composition swatch must not cover its label")
+                        self.assertGreaterEqual(swatch_rect[0], outer[0])
+                        self.assertLessEqual(swatch_rect[2], outer[2])
+                        self.assertGreaterEqual(label_rect[0] - swatch_rect[2], 2)
                     for metric in self.values(frame.kpis):
                         for field in (metric.value, metric.sub):
                             self.assertNotIn("…", field.GetText(field), "KPI key values must not be truncated: " + field.GetText(field))
                     self.assertNotIn("…", frame.conclusion.title.GetText(frame.conclusion.title))
+                elif mode == "today":
+                    frame = self.ns.window.todayFrame
+                    for metric in self.values(frame.kpis):
+                        for field in (metric.value, metric.sub):
+                            self.assertNotIn("…", field.GetText(field), "KPI key values must not be truncated: " + field.GetText(field))
 
     def install_production_geometry_fixture(self):
         self.command("生产")
